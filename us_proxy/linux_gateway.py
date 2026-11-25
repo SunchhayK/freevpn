@@ -637,18 +637,22 @@ class LinuxVpnGateway:
             by_prov.setdefault(s.provider, []).append(s)
         items = []
         for prov in vpn_providers.list_providers():
-            group = by_prov.get(prov.id, [])
+            pid = prov["id"] if isinstance(prov, dict) else prov.id
+            pname = prov["name"] if isinstance(prov, dict) else prov.name
+            pdesc = prov.get("description", "") if isinstance(prov, dict) else prov.description
+            preq = bool(prov.get("requires_auth", False) if isinstance(prov, dict) else prov.requires_auth)
+            group = by_prov.get(pid, [])
             countries = {s.country_code.upper() for s in group if s.country_code}
             items.append(
                 {
-                    "id": prov.id,
-                    "name": prov.name,
-                    "description": prov.description,
-                    "requires_auth": prov.requires_auth,
-                    "available": prov.id not in errors,
+                    "id": pid,
+                    "name": pname,
+                    "description": pdesc,
+                    "requires_auth": preq,
+                    "available": pid not in errors,
                     "server_count": len(group),
                     "country_count": len(countries),
-                    "error": errors.get(prov.id),
+                    "error": errors.get(pid),
                 }
             )
         return {"ok": True, "providers": items}
