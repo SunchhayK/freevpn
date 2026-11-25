@@ -631,7 +631,7 @@ class LinuxVpnGateway:
     # -- discovery -----------------------------------------------------------
 
     def list_providers(self) -> Dict[str, Any]:
-        servers, errors = vpn_providers.fetch_all_servers(cache_dir=self.cache_dir)
+        servers, errors = vpn_providers.fetch_all_servers()
         by_prov: Dict[str, List[vpn_providers.VpnServer]] = {}
         for s in servers:
             by_prov.setdefault(s.provider, []).append(s)
@@ -654,10 +654,8 @@ class LinuxVpnGateway:
         return {"ok": True, "providers": items}
 
     def list_countries(self, *, provider: Optional[str] = None) -> Dict[str, Any]:
-        prov_list = [provider] if provider and provider != "all" else None
-        countries, errors = vpn_providers.list_all_countries(
-            providers=prov_list, cache_dir=self.cache_dir
-        )
+        prov = provider if provider and provider != "all" else None
+        countries, errors = vpn_providers.list_all_countries(provider=prov)
         return {
             "ok": True,
             "countries": countries,
@@ -672,9 +670,9 @@ class LinuxVpnGateway:
         limit: int = 25,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
-        prov_list = [provider] if provider and provider != "all" else None
+        prov = provider if provider and provider != "all" else None
         servers, errors = vpn_providers.fetch_all_servers(
-            country=target, providers=prov_list, cache_dir=self.cache_dir
+            country=target, provider=prov, limit=max(1, int(limit))
         )
         items = [s.to_dict() for s in servers[: max(1, int(limit))]]
         return {
@@ -861,9 +859,9 @@ class LinuxVpnGateway:
             self._stop_openvpn_process()
             self._apply_firewall(vpn_running=False)
 
-            prov_list = [provider] if provider and provider != "all" else None
+            prov = provider if provider and provider != "all" else None
             servers, _errors = vpn_providers.fetch_all_servers(
-                country=target, providers=prov_list, cache_dir=self.cache_dir
+                country=target, provider=prov
             )
             if not servers:
                 self._state["connecting"] = False
