@@ -123,6 +123,10 @@
     const st = state.status;
     const running = Boolean(st.running);
     const busy = state.busy || Boolean(st.connecting);
+    if (running && st.country && state.selectedCountry !== st.country) {
+      state.selectedCountry = st.country;
+      localStorage.setItem("freevpn_country", st.country);
+    }
     const code = (running && st.country) ? st.country : state.selectedCountry;
     const countryObj = state.countries.find((c) => c.code === code);
     const countryName = (running && st.country_name) || (countryObj && countryObj.name) || code;
