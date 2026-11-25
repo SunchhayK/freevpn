@@ -1,0 +1,394 @@
+import Foundation
+import XCTest
+@testable import FreeVPNCore
+
+actor MockCLIState {
+    var recordedArgs: [[String]] = []
+    var running = false
+    var firewall = false
+    var country = ""
+    var countryName = ""
+    var provider = ""
+    var providerName = ""
+    var ip = ""
+    var serverId = ""
+    var rotateCount = 0
+    var helperInstalled = false
+    var helperUpToDate = false
+
+    func setHelperState(installed: Bool, upToDate: Bool) {
+        helperInstalled = installed
+        helperUpToDate = upToDate
+    }
+
+    func record(_ args: [String]) {
+        recordedArgs.append(args)
+    }
+
+    func handle(_ args: [String]) -> Data {
+        record(args)
+        guard args.count >= 2, args[0] == "vpn" else {
+            return Data("{\"ok\":false,\"error\":\"bad args\"}".utf8)
+        }
+        switch args[1] {
+        case "providers":
+            return Data("""
+            {
+              "ok": true,
+              "providers": [
+                {"id": "vpngate", "name": "VPNGate", "description": "Relay", "requires_auth": false, "available": true, "server_count": 30, "country_count": 10, "error": null},
+                {"id": "riseup", "name": "RiseupVPN", "description": "EIP", "requires_auth": false, "available": true, "server_count": 8, "country_count": 4, "error": null}
+              ]
+            }
+            """.utf8)
+        case "countries":
+            return Data("""
+            {
+              "ok": true,
+              "countries": [
+                {"code": "US", "name": "United States", "region": "Americas", "servers": 20, "providers": ["vpngate", "riseup"], "best_ping_ms": 25, "best_speed_mbps": 100.0},
+                {"code": "JP", "name": "Japan", "region": "Asia-Pacific", "servers": 18, "providers": ["vpngate"], "best_ping_ms": 95, "best_speed_mbps": 140.0}
+              ],
+              "providers_queried": ["vpngate", "riseup"],
+              "provider_errors": {}
+            }
+            """.utf8)
+        case "list":
+            let cc = value(after: "--country", in: args) ?? "US"
+            let prov = value(after: "--provider", in: args) ?? "vpngate"
+            let provName = prov == "riseup" ? "RiseupVPN" : "VPNGate"
+            return Data("""
+            {
+              "ok": true,
+              "country": "\(cc)",
+              "country_name": "\(cc == "JP" ? "Japan" : "United States")",
+              "servers": [
+                {
+                  "id": "srv-\(cc.lowercased())-\(prov)-1",
+                  "provider": "\(prov)",
+                  "provider_name": "\(provName)",
+                  "hostname": "node1.\(prov).\(cc.lowercased()).opengw.net",
+                  "ip": "198.51.100.11",
+                  "port": 1194,
+                  "proto": "udp",
+                  "country_code": "\(cc)",
+                  "country_name": "\(cc == "JP" ? "Japan" : "United States")",
+                  "city": "Metro",
+                  "score": 9000,
+                  "ping_ms": 30,
+                  "speed_mbps": 90.0,
+                  "sessions": 5,
+                  "uptime": 3600
+                }
+              ]
+            }
+            """.utf8)
+        case "start":
+            let cc = value(after: "--country", in: args) ?? "US"
+            let prov = value(after: "--provider", in: args) ?? "vpngate"
+            let noKS = args.contains("--no-killswitch")
+            running = true
+            firewall = !noKS
+            country = cc
+            countryName = cc == "JP" ? "Japan" : "United States"
+            provider = prov
+            providerName = prov == "riseup" ? "RiseupVPN" : "VPNGate"
+            serverId = value(after: "--server-id", in: args) ?? "auto"
+            ip = cc == "JP" ? "203.0.113.77" : "198.51.100.42"
+            return statusJSON(started: true)
+        case "stop":
+            let was = running
+            running = false
+            firewall = false
+            return Data("""
+            {"ok": true, "stopped": true, "was_running": \(was), "firewall": false, "error": null}
+            """.utf8)
+        case "rotate":
+            rotateCount += 1
+            ip = "198.51.100.\(50 + rotateCount)"
+            return statusJSON(started: nil)
+        case "speedtest":
+            return Data("""
+            {"ok": true, "download_mbps": 88.5, "latency_ms": 27.1, "ip": "198.51.100.42", "country_code": "US", "error": null}
+            """.utf8)
+        case "status":
+            let noEgress = args.contains("--no-egress")
+            return statusJSON(started: nil, omitEgressIP: noEgress)
+        case "helper":
+            let sub = args.count > 2 ? args[2] : "status"
+            switch sub {
+            case "install":
+                helperInstalled = true
+                helperUpToDate = true
+            case "uninstall":
+                helperInstalled = false
+                helperUpToDate = false
+            default:
+                break
+            }
+            return Data("""
+            {
+              "ok": true,
+              "installed": \(helperInstalled),
+              "up_to_date": \(helperUpToDate),
+              "version": "2.3.0",
+              "helper_path": "/usr/local/libexec/us-proxy-helper",
+              "sudoers_path": "/etc/sudoers.d/us-proxy",
+              "error": null
+            }
+            """.utf8)
+        default:
+            return Data("{\"ok\":false,\"error\":\"unknown\"}".utf8)
+        }
+    }
+
+    private func value(after flag: String, in args: [String]) -> String? {
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    private func statusJSON(started: Bool?, omitEgressIP: Bool = false) -> Data {
+        let startedField = started.map { ", \"started\": \($0)" } ?? ""
+        let egressLabel = running ? (omitEgressIP ? "UNKNOWN" : country) : "DOWN"
+        let reportedIP = omitEgressIP ? "" : ip
+        let reportedCity = omitEgressIP ? "" : "Test City"
+        return Data("""
+        {
+          "ok": true,
+          "running": \(running),
+          "pid": \(running ? "9999" : "null"),
+          "country": "\(country)",
+          "country_name": "\(countryName)",
+          "provider": "\(provider)",
+          "provider_name": "\(providerName)",
+          "server": "\(ip):1194",
+          "remote": "\(ip)",
+          "hostname": "vpn.test.net",
+          "ip": "\(reportedIP)",
+          "city": "\(reportedCity)",
+          "egress": "\(egressLabel)",
+          "firewall": \(firewall),
+          "dns": "1.1.1.1",
+          "tunnel_if": "utun99",
+          "connected_at": \(running ? "1700000000.0" : "null"),
+          "ping_ms": \(running ? "25" : "null"),
+          "speed_mbps": \(running ? "95.0" : "null"),
+          "bytes_in": 1000,
+          "bytes_out": 500,
+          "servers": [],
+          "helper_installed": \(helperInstalled),
+          "error": null\(startedField)
+        }
+        """.utf8)
+    }
+}
+
+final class MockCLIExecutor: CLIExecuting {
+    let state = MockCLIState()
+
+    func execute(arguments: [String]) async throws -> CLIOutput {
+        let data = await state.handle(arguments)
+        return CLIOutput(exitCode: 0, stdout: data, stderr: Data())
+    }
+}
+
+@MainActor
+final class VPNStoreTests: XCTestCase {
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suiteName = "com.usproxy.freevpn.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return defaults
+    }
+
+    func testInitialLoadPopulatesProvidersCountriesAndStatus() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.loadInitialData()
+
+        XCTAssertEqual(store.providers.count, 2)
+        XCTAssertEqual(store.countries.count, 2)
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+    }
+
+    func testConnectSwitchDisconnectAndNoKillSwitchFlags() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+
+        store.killSwitchEnabled = false
+        await store.connect(countryCode: "US", providerId: "riseup", serverId: "srv-us-1")
+
+        XCTAssertTrue(store.status.running)
+        XCTAssertEqual(store.phase, .connected)
+        XCTAssertEqual(store.status.country, "US")
+        XCTAssertEqual(store.status.provider, "riseup")
+        XCTAssertFalse(store.status.firewall)
+
+        // Switching to JP while connected must pass --switch
+        store.killSwitchEnabled = true
+        await store.connect(countryCode: "JP", providerId: "vpngate", serverId: nil)
+        XCTAssertEqual(store.status.country, "JP")
+        XCTAssertTrue(store.status.firewall)
+
+        let recorded = await cli.state.recordedArgs
+        let startUS = recorded.first { $0.prefix(2) == ["vpn", "start"] && $0.contains("US") }
+        XCTAssertNotNil(startUS)
+        XCTAssertTrue(startUS?.contains("--no-killswitch") == true)
+        XCTAssertTrue(startUS?.contains("--server-id") == true)
+        XCTAssertFalse(startUS?.contains("--switch") == true)
+
+        let startJP = recorded.first { $0.prefix(2) == ["vpn", "start"] && $0.contains("JP") }
+        XCTAssertNotNil(startJP)
+        XCTAssertTrue(startJP?.contains("--switch") == true)
+
+        await store.disconnect()
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+    }
+
+    func testRotateAndSpeedTest() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.connect(countryCode: "US", providerId: "vpngate", serverId: nil)
+        let firstIP = store.status.displayIP
+
+        await store.rotate()
+        XCTAssertNotEqual(store.status.displayIP, firstIP)
+        XCTAssertEqual(store.phase, .connected)
+
+        await store.runSpeedTest()
+        XCTAssertEqual(store.speedTestResult?.downloadMbps, 88.5)
+        XCTAssertEqual(store.speedTestResult?.latencyMs, 27.1)
+    }
+
+    func testLazyServerListCachesPerCountry() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.toggleExpandedCountry("JP")
+        XCTAssertEqual(store.expandedCountryCode, "JP")
+        XCTAssertEqual(store.serversByCountry["JP"]?.count, 1)
+
+        // Collapse and expand again -> should use cache
+        await store.toggleExpandedCountry("JP")
+        XCTAssertNil(store.expandedCountryCode)
+        await store.toggleExpandedCountry("JP")
+
+        let listCalls = await cli.state.recordedArgs.filter { $0.prefix(2) == ["vpn", "list"] }
+        XCTAssertEqual(listCalls.count, 1)
+    }
+
+    func testFavoritesPersistenceAndMenuBarSpeedLabel() async {
+        let defaults = makeIsolatedDefaults()
+        let cli = MockCLIExecutor()
+        let meter = TrafficMeter(interfaceReader: { _ in nil })
+        let store = VPNStore(cli: cli, trafficMeter: meter, defaults: defaults, isPreviewMode: true)
+
+        store.toggleFavorite("jp")
+        XCTAssertTrue(store.isFavorite("JP"))
+
+        let storeReloaded = VPNStore(cli: cli, defaults: defaults, isPreviewMode: true)
+        XCTAssertTrue(storeReloaded.isFavorite("JP"))
+
+        await store.connect(countryCode: "US", providerId: "vpngate", serverId: nil)
+        store.barSpeedEnabled = true
+        meter.seedPreviewSamples(
+            [TrafficSample(id: 1, downloadBytesPerSec: 1_572_864, uploadBytesPerSec: 524_288)],
+            totalIn: 1_572_864,
+            totalOut: 524_288
+        )
+        XCTAssertEqual(store.menuBarLabelText, "US ↓1.5M ↑512K")
+
+        store.barSpeedEnabled = false
+        XCTAssertEqual(store.menuBarLabelText, "US")
+    }
+
+    func testNoEgressPollPreservesIPAndCity() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.connect(countryCode: "US", providerId: "vpngate", serverId: nil)
+        XCTAssertEqual(store.status.displayIP, "198.51.100.42")
+        XCTAssertEqual(store.status.city, "Test City")
+
+        // Fast --no-egress poll returns running:true, pid:9999, ip:"", city:""
+        await store.refreshStatus(checkEgress: false)
+        XCTAssertEqual(store.status.displayIP, "198.51.100.42")
+        XCTAssertEqual(store.status.city, "Test City")
+    }
+
+    func testSelectProviderRefreshesExpandedCountryServers() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.toggleExpandedCountry("US")
+        XCTAssertEqual(store.serversByCountry["US"]?.first?.provider, "vpngate")
+
+        store.selectProvider("riseup")
+        // Wait briefly for the spawned refresh Task to complete
+        for _ in 0..<20 {
+            if store.serversByCountry["US"]?.first?.provider == "riseup" {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(store.serversByCountry["US"]?.first?.provider, "riseup")
+    }
+
+    func testEnableAndDisableOneClickHelper() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.loadInitialData()
+        XCTAssertFalse(store.isOneClickEnabled)
+        XCTAssertEqual(store.helperStatus?.installed, false)
+
+        await store.enableOneClick()
+        XCTAssertTrue(store.isOneClickEnabled)
+        XCTAssertEqual(store.helperStatus?.installed, true)
+        XCTAssertEqual(store.helperStatus?.upToDate, true)
+        XCTAssertNil(store.lastError)
+
+        await store.disableOneClick()
+        XCTAssertFalse(store.isOneClickEnabled)
+        XCTAssertEqual(store.helperStatus?.installed, false)
+        XCTAssertNil(store.lastError)
+    }
+
+    func testNeedsHelperUpdateAndAutoRefreshOnStatusMismatch() async {
+        let cli = MockCLIExecutor()
+        await cli.state.setHelperState(installed: true, upToDate: false)
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.loadInitialData()
+        XCTAssertTrue(store.needsHelperUpdate)
+        XCTAssertFalse(store.isOneClickEnabled)
+
+        // Updating via enableOneClick transitions to up-to-date
+        await store.enableOneClick()
+        XCTAssertFalse(store.needsHelperUpdate)
+        XCTAssertTrue(store.isOneClickEnabled)
+
+        // Uninstalling clears needsHelperUpdate
+        await store.disableOneClick()
+        XCTAssertFalse(store.needsHelperUpdate)
+        XCTAssertFalse(store.isOneClickEnabled)
+
+        // External CLI helper change (status reports helper_installed: true while cached isOneClickEnabled is false)
+        await cli.state.setHelperState(installed: true, upToDate: true)
+        await store.refreshStatus(checkEgress: false)
+        for _ in 0..<20 {
+            if store.isOneClickEnabled {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(store.isOneClickEnabled)
+        XCTAssertFalse(store.needsHelperUpdate)
+        let helperStatusCalls = await cli.state.recordedArgs.filter { $0.prefix(2) == ["vpn", "helper"] && $0.contains("status") }
+        XCTAssertGreaterThanOrEqual(helperStatusCalls.count, 2)
+    }
+}

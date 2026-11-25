@@ -1,0 +1,700 @@
+import Foundation
+
+// MARK: - Providers (`vpn providers --json`)
+
+public struct ProvidersResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let providers: [ProviderInfo]
+    public let error: String?
+
+    public init(ok: Bool, providers: [ProviderInfo], error: String? = nil) {
+        self.ok = ok
+        self.providers = providers
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, providers, error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        providers = try container.decodeIfPresent([ProviderInfo].self, forKey: .providers) ?? []
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct ProviderInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let name: String
+    public let description: String
+    public let requiresAuth: Bool
+    public let available: Bool
+    public let serverCount: Int
+    public let countryCount: Int
+    public let error: String?
+
+    public init(
+        id: String,
+        name: String,
+        description: String = "",
+        requiresAuth: Bool = false,
+        available: Bool = true,
+        serverCount: Int = 0,
+        countryCount: Int = 0,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.requiresAuth = requiresAuth
+        self.available = available
+        self.serverCount = serverCount
+        self.countryCount = countryCount
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, description, available, error
+        case requiresAuth = "requires_auth"
+        case serverCount = "server_count"
+        case countryCount = "country_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
+        requiresAuth = try container.decodeIfPresent(Bool.self, forKey: .requiresAuth) ?? false
+        available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? true
+        serverCount = try container.decodeIfPresent(Int.self, forKey: .serverCount) ?? 0
+        countryCount = try container.decodeIfPresent(Int.self, forKey: .countryCount) ?? 0
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+// MARK: - Countries (`vpn countries --json`)
+
+public struct CountriesResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let countries: [CountryInfo]
+    public let providersQueried: [String]
+    public let providerErrors: [String: String]
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        countries: [CountryInfo],
+        providersQueried: [String] = [],
+        providerErrors: [String: String] = [:],
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.countries = countries
+        self.providersQueried = providersQueried
+        self.providerErrors = providerErrors
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, countries, error
+        case providersQueried = "providers_queried"
+        case providerErrors = "provider_errors"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        countries = try container.decodeIfPresent([CountryInfo].self, forKey: .countries) ?? []
+        providersQueried = try container.decodeIfPresent([String].self, forKey: .providersQueried) ?? []
+        providerErrors = try container.decodeIfPresent([String: String].self, forKey: .providerErrors) ?? [:]
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
+    public var id: String { code.uppercased() }
+    public let code: String
+    public let name: String
+    public let region: String
+    public let servers: Int
+    public let providers: [String]
+    public let bestPingMs: Int?
+    public let bestSpeedMbps: Double?
+
+    public init(
+        code: String,
+        name: String,
+        region: String,
+        servers: Int,
+        providers: [String] = [],
+        bestPingMs: Int? = nil,
+        bestSpeedMbps: Double? = nil
+    ) {
+        self.code = code
+        self.name = name
+        self.region = region
+        self.servers = servers
+        self.providers = providers
+        self.bestPingMs = bestPingMs
+        self.bestSpeedMbps = bestSpeedMbps
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case code, name, region, servers, providers
+        case bestPingMs = "best_ping_ms"
+        case bestSpeedMbps = "best_speed_mbps"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        code = try container.decode(String.self, forKey: .code)
+        name = try container.decode(String.self, forKey: .name)
+        region = try container.decodeIfPresent(String.self, forKey: .region) ?? "Other"
+        servers = try container.decodeIfPresent(Int.self, forKey: .servers) ?? 0
+        providers = try container.decodeIfPresent([String].self, forKey: .providers) ?? []
+        bestPingMs = try container.decodeIfPresent(Int.self, forKey: .bestPingMs)
+        bestSpeedMbps = try container.decodeIfPresent(Double.self, forKey: .bestSpeedMbps)
+    }
+}
+
+// MARK: - Servers (`vpn list --country <CC> --json`)
+
+public struct ServersResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let country: String
+    public let countryName: String
+    public let servers: [ServerInfo]
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        country: String,
+        countryName: String,
+        servers: [ServerInfo],
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.country = country
+        self.countryName = countryName
+        self.servers = servers
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, country, servers, error
+        case countryName = "country_name"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        country = try container.decodeIfPresent(String.self, forKey: .country) ?? ""
+        countryName = try container.decodeIfPresent(String.self, forKey: .countryName) ?? ""
+        servers = try container.decodeIfPresent([ServerInfo].self, forKey: .servers) ?? []
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let provider: String
+    public let providerName: String
+    public let hostname: String
+    public let ip: String
+    public let port: Int
+    public let proto: String
+    public let countryCode: String
+    public let countryName: String
+    public let city: String
+    public let score: Int
+    public let pingMs: Int?
+    public let speedMbps: Double?
+    public let sessions: Int
+    public let uptime: Int
+
+    public init(
+        id: String,
+        provider: String,
+        providerName: String,
+        hostname: String,
+        ip: String,
+        port: Int,
+        proto: String,
+        countryCode: String,
+        countryName: String,
+        city: String = "",
+        score: Int = 0,
+        pingMs: Int? = nil,
+        speedMbps: Double? = nil,
+        sessions: Int = 0,
+        uptime: Int = 0
+    ) {
+        self.id = id
+        self.provider = provider
+        self.providerName = providerName
+        self.hostname = hostname
+        self.ip = ip
+        self.port = port
+        self.proto = proto
+        self.countryCode = countryCode
+        self.countryName = countryName
+        self.city = city
+        self.score = score
+        self.pingMs = pingMs
+        self.speedMbps = speedMbps
+        self.sessions = sessions
+        self.uptime = uptime
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, provider, hostname, ip, port, proto, city, score, sessions, uptime
+        case providerName = "provider_name"
+        case countryCode = "country_code"
+        case countryName = "country_name"
+        case pingMs = "ping_ms"
+        case speedMbps = "speed_mbps"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        provider = try container.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        providerName = try container.decodeIfPresent(String.self, forKey: .providerName) ?? provider
+        hostname = try container.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
+        port = try container.decodeIfPresent(Int.self, forKey: .port) ?? 1194
+        proto = try container.decodeIfPresent(String.self, forKey: .proto) ?? "udp"
+        countryCode = try container.decodeIfPresent(String.self, forKey: .countryCode) ?? ""
+        countryName = try container.decodeIfPresent(String.self, forKey: .countryName) ?? ""
+        city = try container.decodeIfPresent(String.self, forKey: .city) ?? ""
+        score = try container.decodeIfPresent(Int.self, forKey: .score) ?? 0
+        pingMs = try container.decodeIfPresent(Int.self, forKey: .pingMs)
+        speedMbps = try container.decodeIfPresent(Double.self, forKey: .speedMbps)
+        sessions = try container.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
+        uptime = try container.decodeIfPresent(Int.self, forKey: .uptime) ?? 0
+    }
+}
+
+// MARK: - Status / Start / Rotate (`vpn status|start|rotate --json`)
+
+public struct ActiveServerEndpoint: Codable, Sendable, Equatable, Hashable {
+    public let ip: String
+    public let port: Int
+    public let proto: String
+    public let hostname: String
+
+    public init(ip: String, port: Int, proto: String, hostname: String) {
+        self.ip = ip
+        self.port = port
+        self.proto = proto
+        self.hostname = hostname
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
+        port = try container.decodeIfPresent(Int.self, forKey: .port) ?? 0
+        proto = try container.decodeIfPresent(String.self, forKey: .proto) ?? ""
+        hostname = try container.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+    }
+}
+
+public struct VPNStatusResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let running: Bool
+    public let pid: Int?
+    public let country: String
+    public let countryName: String
+    public let provider: String
+    public let providerName: String
+    public let server: String
+    public let remote: String
+    public let hostname: String
+    public let ip: String
+    public let city: String
+    public let egress: String
+    public let firewall: Bool
+    public let dns: String
+    public let tunnelIf: String
+    public let connectedAt: Double?
+    public let pingMs: Int?
+    public let speedMbps: Double?
+    public let bytesIn: UInt64
+    public let bytesOut: UInt64
+    public let servers: [ActiveServerEndpoint]
+    public let started: Bool?
+    public let alreadyRunning: Bool?
+    public let helperInstalled: Bool?
+    public let error: String?
+
+    public init(
+        ok: Bool = true,
+        running: Bool = false,
+        pid: Int? = nil,
+        country: String = "",
+        countryName: String = "",
+        provider: String = "",
+        providerName: String = "",
+        server: String = "",
+        remote: String = "",
+        hostname: String = "",
+        ip: String = "",
+        city: String = "",
+        egress: String = "",
+        firewall: Bool = false,
+        dns: String = "",
+        tunnelIf: String = "",
+        connectedAt: Double? = nil,
+        pingMs: Int? = nil,
+        speedMbps: Double? = nil,
+        bytesIn: UInt64 = 0,
+        bytesOut: UInt64 = 0,
+        servers: [ActiveServerEndpoint] = [],
+        started: Bool? = nil,
+        alreadyRunning: Bool? = nil,
+        helperInstalled: Bool? = nil,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.running = running
+        self.pid = pid
+        self.country = country
+        self.countryName = countryName
+        self.provider = provider
+        self.providerName = providerName
+        self.server = server
+        self.remote = remote
+        self.hostname = hostname
+        self.ip = ip
+        self.city = city
+        self.egress = egress
+        self.firewall = firewall
+        self.dns = dns
+        self.tunnelIf = tunnelIf
+        self.connectedAt = connectedAt
+        self.pingMs = pingMs
+        self.speedMbps = speedMbps
+        self.bytesIn = bytesIn
+        self.bytesOut = bytesOut
+        self.servers = servers
+        self.started = started
+        self.alreadyRunning = alreadyRunning
+        self.helperInstalled = helperInstalled
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, running, pid, country, provider, server, remote, hostname, ip, city
+        case egress, firewall, dns, servers, started, error
+        case countryName = "country_name"
+        case providerName = "provider_name"
+        case tunnelIf = "tunnel_if"
+        case connectedAt = "connected_at"
+        case pingMs = "ping_ms"
+        case speedMbps = "speed_mbps"
+        case bytesIn = "bytes_in"
+        case bytesOut = "bytes_out"
+        case alreadyRunning = "already_running"
+        case helperInstalled = "helper_installed"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        running = try container.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        pid = try container.decodeIfPresent(Int.self, forKey: .pid)
+        country = try container.decodeIfPresent(String.self, forKey: .country) ?? ""
+        countryName = try container.decodeIfPresent(String.self, forKey: .countryName) ?? ""
+        provider = try container.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        providerName = try container.decodeIfPresent(String.self, forKey: .providerName) ?? ""
+        server = try container.decodeIfPresent(String.self, forKey: .server) ?? ""
+        remote = try container.decodeIfPresent(String.self, forKey: .remote) ?? ""
+        hostname = try container.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+        ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
+        city = try container.decodeIfPresent(String.self, forKey: .city) ?? ""
+        egress = try container.decodeIfPresent(String.self, forKey: .egress) ?? ""
+        firewall = try container.decodeIfPresent(Bool.self, forKey: .firewall) ?? false
+        dns = try container.decodeIfPresent(String.self, forKey: .dns) ?? ""
+        tunnelIf = try container.decodeIfPresent(String.self, forKey: .tunnelIf) ?? ""
+        connectedAt = try container.decodeIfPresent(Double.self, forKey: .connectedAt)
+        pingMs = try container.decodeIfPresent(Int.self, forKey: .pingMs)
+        speedMbps = try container.decodeIfPresent(Double.self, forKey: .speedMbps)
+        bytesIn = try container.decodeIfPresent(UInt64.self, forKey: .bytesIn) ?? 0
+        bytesOut = try container.decodeIfPresent(UInt64.self, forKey: .bytesOut) ?? 0
+        servers = try container.decodeIfPresent([ActiveServerEndpoint].self, forKey: .servers) ?? []
+        started = try container.decodeIfPresent(Bool.self, forKey: .started)
+        alreadyRunning = try container.decodeIfPresent(Bool.self, forKey: .alreadyRunning)
+        helperInstalled = try container.decodeIfPresent(Bool.self, forKey: .helperInstalled)
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    public var displayIP: String {
+        running && !ip.isEmpty ? ip : ""
+    }
+
+    public var killSwitchBlocked: Bool {
+        !running && firewall
+    }
+
+    public func preservingDetails(from previous: VPNStatusResponse) -> VPNStatusResponse {
+        VPNStatusResponse(
+            ok: ok,
+            running: running,
+            pid: pid,
+            country: country.isEmpty ? previous.country : country,
+            countryName: countryName.isEmpty ? previous.countryName : countryName,
+            provider: provider.isEmpty ? previous.provider : provider,
+            providerName: providerName.isEmpty ? previous.providerName : providerName,
+            server: server.isEmpty ? previous.server : server,
+            remote: remote.isEmpty ? previous.remote : remote,
+            hostname: hostname.isEmpty ? previous.hostname : hostname,
+            ip: ip.isEmpty ? previous.ip : ip,
+            city: city.isEmpty ? previous.city : city,
+            egress: egress,
+            firewall: firewall,
+            dns: dns.isEmpty ? previous.dns : dns,
+            tunnelIf: tunnelIf.isEmpty ? previous.tunnelIf : tunnelIf,
+            connectedAt: connectedAt ?? previous.connectedAt,
+            pingMs: pingMs ?? previous.pingMs,
+            speedMbps: speedMbps ?? previous.speedMbps,
+            bytesIn: bytesIn,
+            bytesOut: bytesOut,
+            servers: servers.isEmpty ? previous.servers : servers,
+            started: started,
+            alreadyRunning: alreadyRunning,
+            helperInstalled: helperInstalled ?? previous.helperInstalled,
+            error: error
+        )
+    }
+}
+
+// MARK: - Stop (`vpn stop --json`)
+
+public struct VPNStopResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let stopped: Bool
+    public let wasRunning: Bool
+    public let firewall: Bool
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        stopped: Bool,
+        wasRunning: Bool,
+        firewall: Bool,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.stopped = stopped
+        self.wasRunning = wasRunning
+        self.firewall = firewall
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, stopped, firewall, error
+        case wasRunning = "was_running"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        stopped = try container.decodeIfPresent(Bool.self, forKey: .stopped) ?? false
+        wasRunning = try container.decodeIfPresent(Bool.self, forKey: .wasRunning) ?? false
+        firewall = try container.decodeIfPresent(Bool.self, forKey: .firewall) ?? false
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+// MARK: - SpeedTest (`vpn speedtest --json`)
+
+public struct SpeedTestResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let downloadMbps: Double
+    public let latencyMs: Double
+    public let ip: String
+    public let countryCode: String
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        downloadMbps: Double,
+        latencyMs: Double,
+        ip: String,
+        countryCode: String,
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.downloadMbps = downloadMbps
+        self.latencyMs = latencyMs
+        self.ip = ip
+        self.countryCode = countryCode
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, ip, error
+        case downloadMbps = "download_mbps"
+        case latencyMs = "latency_ms"
+        case countryCode = "country_code"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        downloadMbps = try container.decodeIfPresent(Double.self, forKey: .downloadMbps) ?? 0
+        latencyMs = try container.decodeIfPresent(Double.self, forKey: .latencyMs) ?? 0
+        ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
+        countryCode = try container.decodeIfPresent(String.self, forKey: .countryCode) ?? ""
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+// MARK: - Helper (`vpn helper status|install|uninstall --json`)
+
+public struct HelperStatusResponse: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let installed: Bool
+    public let upToDate: Bool
+    public let version: String
+    public let helperPath: String
+    public let sudoersPath: String
+    public let error: String?
+
+    public init(
+        ok: Bool,
+        installed: Bool,
+        upToDate: Bool,
+        version: String = "",
+        helperPath: String = "",
+        sudoersPath: String = "",
+        error: String? = nil
+    ) {
+        self.ok = ok
+        self.installed = installed
+        self.upToDate = upToDate
+        self.version = version
+        self.helperPath = helperPath
+        self.sudoersPath = sudoersPath
+        self.error = error
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case ok, installed, version, error
+        case upToDate = "up_to_date"
+        case helperPath = "helper_path"
+        case sudoersPath = "sudoers_path"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try container.decode(Bool.self, forKey: .ok)
+        installed = try container.decodeIfPresent(Bool.self, forKey: .installed) ?? false
+        upToDate = try container.decodeIfPresent(Bool.self, forKey: .upToDate) ?? false
+        version = try container.decodeIfPresent(String.self, forKey: .version) ?? ""
+        helperPath = try container.decodeIfPresent(String.self, forKey: .helperPath) ?? ""
+        sudoersPath = try container.decodeIfPresent(String.self, forKey: .sudoersPath) ?? ""
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+// MARK: - UI & Decode Check Types
+
+public enum ConnectionPhase: String, Sendable, Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case disconnecting
+    case rotating
+
+    public var isTransitioning: Bool {
+        switch self {
+        case .connecting, .disconnecting, .rotating:
+            return true
+        case .disconnected, .connected:
+            return false
+        }
+    }
+
+    public var statusLabel: String {
+        switch self {
+        case .connected:
+            return "Protected"
+        case .connecting:
+            return "Connecting..."
+        case .rotating:
+            return "Rotating..."
+        case .disconnecting:
+            return "Disconnecting..."
+        case .disconnected:
+            return "Unprotected"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .connected:
+            return "lock.shield.fill"
+        case .connecting, .disconnecting, .rotating:
+            return "shield.lefthalf.filled"
+        case .disconnected:
+            return "shield.slash"
+        }
+    }
+}
+
+public enum DecodeCheckKind: String, CaseIterable, Sendable {
+    case providers
+    case countries
+    case list
+    case status
+    case stop
+    case speedtest
+    case helper
+}
+
+public enum DecodeChecker {
+    public static func validate(kind: DecodeCheckKind, data: Data) throws {
+        let decoder = JSONDecoder()
+        switch kind {
+        case .providers:
+            _ = try decoder.decode(ProvidersResponse.self, from: data)
+        case .countries:
+            _ = try decoder.decode(CountriesResponse.self, from: data)
+        case .list:
+            _ = try decoder.decode(ServersResponse.self, from: data)
+        case .status:
+            _ = try decoder.decode(VPNStatusResponse.self, from: data)
+        case .stop:
+            _ = try decoder.decode(VPNStopResponse.self, from: data)
+        case .speedtest:
+            _ = try decoder.decode(SpeedTestResponse.self, from: data)
+        case .helper:
+            _ = try decoder.decode(HelperStatusResponse.self, from: data)
+        }
+    }
+
+    public static func validate(kindName: String, filePath: String) throws {
+        guard let kind = DecodeCheckKind(rawValue: kindName) else {
+            throw DecodeCheckerError.unknownKind(kindName)
+        }
+        let url = URL(fileURLWithPath: filePath)
+        let data = try Data(contentsOf: url)
+        try validate(kind: kind, data: data)
+    }
+}
+
+public enum DecodeCheckerError: Error, LocalizedError, Equatable {
+    case unknownKind(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unknownKind(let kind):
+            let valid = DecodeCheckKind.allCases.map(\.rawValue).joined(separator: ", ")
+            return "Unknown decode-check kind '\(kind)'. Expected one of: \(valid)"
+        }
+    }
+}

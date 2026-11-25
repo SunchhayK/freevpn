@@ -1,0 +1,1137 @@
+"""Multi-provider free, ungated, no-account OpenVPN server discovery & config builders.
+
+Providers:
+* ``vpngate`` — VPNGate live CSV (``http://www.vpngate.net/api/iphone/``), ``vpn``/``vpn`` auth.
+* ``vpngate-mirror`` — VPNGate hourly mirror pool (``servers.json`` + lazy per-server config JSON).
+* ``riseup`` — RiseupVPN LEAP v3 public anonymous cert-only OpenVPN API.
+* ``coopvpn`` — CoopVPN LEAP v5 public anonymous cert-only OpenVPN API.
+
+Standard library only.  All provider fetches run in parallel via
+:class:`concurrent.futures.ThreadPoolExecutor` with per-provider disk caches
+under ``~/.us-proxy/cache/`` and fault isolation returning ``(results, provider_errors)``.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import geo
+from . import vpngate
+
+__all__ = [
+    "DEFAULT_CACHE_DIR",
+    "DEFAULT_TIMEOUT",
+    "MIRROR_CACHE_TTL",
+    "METADATA_CACHE_TTL",
+    "CREDS_CACHE_TTL",
+    "RISEUP_EIP_URL",
+    "RISEUP_CERT_URL",
+    "RISEUP_CA_URL",
+    "COOPVPN_SERVICE_URL",
+    "COOPVPN_GATEWAYS_URL",
+    "COOPVPN_CERT_URL",
+    "VpnProviderError",
+    "VpnServer",
+    "VpnProvider",
+    "VpnGateProvider",
+    "VpnGateMirrorProvider",
+    "RiseupProvider",
+    "CoopVpnProvider",
+    "PROVIDERS",
+    "get_provider",
+    "list_providers",
+    "fetch_all_servers",
+    "list_all_countries",
+]
+
+DEFAULT_CACHE_DIR = Path.home() / ".us-proxy" / "cache"
+DEFAULT_TIMEOUT = 15.0
+USER_AGENT = "us-proxy/1.0 (OpenVPN provider client)"
+
+VPNGATE_CACHE_TTL = 300.0  # 5 minutes
+MIRROR_CACHE_TTL = 1800.0  # 30 minutes
+METADATA_CACHE_TTL = 1800.0  # 30 minutes
+CREDS_CACHE_TTL = 86400.0  # 24 hours
+
+RISEUP_EIP_URL = "https://api.black.riseup.net/3/config/eip-service.json"
+RISEUP_CERT_URL = "https://api.black.riseup.net/3/cert"
+RISEUP_CA_URL = "https://black.riseup.net/ca.crt"
+
+COOPVPN_SERVICE_URL = "https://beta.coopvpn.net/api/5/service"
+COOPVPN_GATEWAYS_URL = "https://beta.coopvpn.net/api/5/gateways"
+COOPVPN_CERT_URL = "https://beta.coopvpn.net/api/5/openvpn/cert"
+
+Fetcher = Callable[[str, float], str]
+
+
+class VpnProviderError(RuntimeError):
+    """Raised when a provider cannot be resolved, fetched, or parsed."""
+
+
+def _default_fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise VpnProviderError(f"Could not fetch {url}: {exc}") from exc
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_pem_block(text: str, kind_pattern: str) -> str:
+    """Return the first PEM block matching ``kind_pattern`` ('' if absent)."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    pattern = re.compile(
+        rf"-----BEGIN {kind_pattern}-----.*?-----END {kind_pattern}-----",
+        re.DOTALL,
+    )
+    match = pattern.search(normalized)
+    return match.group(0).strip() if match else ""
+
+
+def _extract_inline_tag(text: str, tag: str) -> str:
+    """Return the inner content (without wrapper tags) of ``<tag>...</tag>``."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    pattern = re.compile(
+        rf"^[ \t]*<{re.escape(tag)}>[ \t]*\n(.*?)^[ \t]*</{re.escape(tag)}>[ \t]*$",
+        re.MULTILINE | re.DOTALL,
+    )
+    match = pattern.search(normalized)
+    return match.group(1).strip() if match else ""
+
+
+def _parse_ovpn_remote(config: str) -> Tuple[int, str]:
+    """Extract ``(port, proto)`` from a raw OpenVPN profile."""
+    port: Optional[int] = None
+    proto = ""
+    for raw in config.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        parts = line.split()
+        if parts[0] == "remote" and len(parts) >= 2:
+            if len(parts) >= 3 and port is None:
+                parsed = _to_int(parts[2], 0)
+                if parsed > 0:
+                    port = parsed
+            if len(parts) >= 4 and not proto:
+                cand = parts[3].lower()
+                if cand.startswith(("tcp", "udp")):
+                    proto = "tcp" if cand.startswith("tcp") else "udp"
+        elif parts[0] == "proto" and len(parts) >= 2 and not proto:
+            cand = parts[1].lower()
+            if cand.startswith(("tcp", "udp")):
+                proto = "tcp" if cand.startswith("tcp") else "udp"
+    return (port or 1194, proto or "udp")
+
+
+def _read_disk_cache(path: Path, ttl: float) -> Tuple[Optional[str], Optional[str]]:
+    """Return ``(fresh_text, stale_text)`` for a disk cache file."""
+    try:
+        stat = path.stat()
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None, None
+    if not text.strip():
+        return None, None
+    age = time.time() - stat.st_mtime
+    if age <= ttl:
+        return text, text
+    return None, text
+
+
+def _write_disk_cache(path: Path, text: str, mode: Optional[int] = None) -> None:
+    """Best-effort atomic-ish cache write; never raises."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if mode is not None:
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            try:
+                os.write(fd, text.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(str(path), mode)
+        else:
+            path.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _build_leap_ovpn(
+    ip: str,
+    port: int,
+    proto: str,
+    ovpn_cfg: Dict[str, Any],
+    ca_pem: str,
+    cert_pem: str,
+    key_pem: str,
+) -> str:
+    """Assemble an OpenVPN 2.7.9-compatible profile for LEAP cert-only providers.
+
+    Note: Does NOT emit ``key-direction 1`` because neither Riseup nor CoopVPN
+    uses ``<tls-auth>``. Does NOT emit ``auth-user-pass``.
+    """
+    cipher = str(ovpn_cfg.get("cipher") or "AES-256-GCM").strip()
+    data_ciphers = str(ovpn_cfg.get("data-ciphers") or cipher or "AES-256-GCM").strip()
+    auth = str(ovpn_cfg.get("auth") or "SHA512").strip()
+    tls_cipher = str(
+        ovpn_cfg.get("tls-cipher") or "TLS-ECDHE-ECDSA-WITH-AES-256-GCM-SHA384"
+    ).strip()
+    tls_ver = str(ovpn_cfg.get("tls-version-min") or "1.2").strip()
+
+    lines = [
+        "client",
+        "dev tun",
+        f"remote {ip} {int(port)} {proto}",
+        "nobind",
+        "persist-key",
+        "persist-tun",
+        "remote-cert-tls server",
+        f"data-ciphers {data_ciphers}",
+        f"cipher {cipher}",
+        f"auth {auth}",
+        f"tls-cipher {tls_cipher}",
+        f"tls-version-min {tls_ver}",
+        "<ca>",
+        ca_pem.strip(),
+        "</ca>",
+        "<cert>",
+        cert_pem.strip(),
+        "</cert>",
+        "<key>",
+        key_pem.strip(),
+        "</key>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+@dataclass
+class VpnServer:
+    """Unified OpenVPN server model across all providers."""
+
+    id: str
+    provider: str
+    provider_name: str
+    hostname: str
+    ip: str
+    port: int = 1194
+    proto: str = "udp"
+    country_code: str = ""
+    country_name: str = ""
+    city: str = ""
+    score: int = 0
+    ping_ms: int = 0
+    speed_mbps: float = 0.0
+    sessions: int = 0
+    uptime: int = 0
+    config_ovpn: str = ""
+    username: str = ""
+    password: str = ""
+    mergeable: bool = True
+    _config_resolver: Optional[Callable[[float], str]] = field(
+        default=None, repr=False, compare=False
+    )
+
+    @property
+    def config(self) -> str:
+        """Alias compatible with :class:`us_proxy.vpngate.VpnGateServer`."""
+        return self.config_ovpn
+
+    def resolve_config(self, timeout: float = DEFAULT_TIMEOUT) -> str:
+        """Return ``config_ovpn``, lazily fetching it via the provider if empty."""
+        if self.config_ovpn:
+            return self.config_ovpn
+        if self._config_resolver is not None:
+            resolved = self._config_resolver(timeout)
+            self.config_ovpn = resolved or ""
+            if self.config_ovpn and (self.port == 1194 and self.proto == "udp"):
+                parsed_port, parsed_proto = _parse_ovpn_remote(self.config_ovpn)
+                if parsed_port:
+                    self.port = parsed_port
+                if parsed_proto:
+                    self.proto = parsed_proto
+        return self.config_ovpn
+
+    def is_country(self, country: str = "US") -> bool:
+        return self.country_code.upper() == geo.normalize_country(country)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Public JSON-serializable summary (excludes secrets/certs)."""
+        return {
+            "id": self.id,
+            "provider": self.provider,
+            "provider_name": self.provider_name,
+            "hostname": self.hostname,
+            "ip": self.ip,
+            "port": int(self.port),
+            "proto": self.proto,
+            "country_code": self.country_code,
+            "country_name": self.country_name,
+            "city": self.city,
+            "score": int(self.score),
+            "ping_ms": int(self.ping_ms),
+            "speed_mbps": float(self.speed_mbps),
+            "sessions": int(self.sessions),
+            "uptime": int(self.uptime),
+        }
+
+
+class VpnProvider:
+    """Base interface for free OpenVPN providers."""
+
+    id: str = ""
+    name: str = ""
+    description: str = ""
+    requires_auth: bool = False
+
+    def __init__(
+        self,
+        cache_dir: Optional[Path | str] = None,
+        fetcher: Optional[Fetcher] = None,
+    ) -> None:
+        self.cache_dir = Path(cache_dir).expanduser() if cache_dir else DEFAULT_CACHE_DIR
+        self._fetcher = fetcher or _default_fetch
+
+    def fetch_servers(
+        self,
+        country: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        use_cache: bool = True,
+    ) -> List[VpnServer]:
+        raise NotImplementedError
+
+    def ensure_config(
+        self, server: VpnServer, timeout: float = DEFAULT_TIMEOUT
+    ) -> str:
+        return server.resolve_config(timeout=timeout)
+
+    def _fetch_text_cached(
+        self,
+        url: str,
+        cache_name: str,
+        ttl: float,
+        timeout: float,
+        use_cache: bool,
+        validate: Optional[Callable[[str], None]] = None,
+        mode: Optional[int] = None,
+    ) -> str:
+        cache_file = self.cache_dir / cache_name
+        fresh, stale = (
+            _read_disk_cache(cache_file, ttl) if use_cache else (None, None)
+        )
+        if fresh is not None:
+            if validate is None:
+                return fresh
+            try:
+                validate(fresh)
+                return fresh
+            except Exception:
+                pass
+
+        try:
+            text = self._fetcher(url, timeout)
+            if validate is not None:
+                validate(text)
+        except Exception as exc:
+            if use_cache and stale is not None:
+                try:
+                    if validate is not None:
+                        validate(stale)
+                    return stale
+                except Exception:
+                    pass
+            if isinstance(exc, VpnProviderError):
+                raise
+            raise VpnProviderError(str(exc)) from exc
+
+        if use_cache:
+            _write_disk_cache(cache_file, text, mode=mode)
+        return text
+
+
+class VpnGateProvider(VpnProvider):
+    """VPNGate live CSV directory (``vpn``/``vpn`` credentials)."""
+
+    id = "vpngate"
+    name = "VPNGate"
+    description = "Academic public OpenVPN relay list (vpn/vpn, many countries)"
+    requires_auth = False
+
+    def fetch_servers(
+        self,
+        country: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        use_cache: bool = True,
+    ) -> List[VpnServer]:
+        wanted = (
+            geo.normalize_country(country)
+            if country is not None and str(country).strip()
+            else None
+        )
+
+        def _validate_csv(text: str) -> None:
+            if "HostName" not in text:
+                raise VpnProviderError(
+                    "VPNGate returned an unexpected payload (no HostName header)"
+                )
+
+        text = self._fetch_text_cached(
+            vpngate.VPNGATE_CSV_URL,
+            "vpngate.csv",
+            VPNGATE_CACHE_TTL,
+            timeout,
+            use_cache,
+            validate=_validate_csv,
+        )
+        raw_servers = vpngate.sort_servers(
+            vpngate.parse_csv(text, country=wanted), by="score"
+        )
+        results: List[VpnServer] = []
+        for s in raw_servers:
+            cfg = s.config
+            port, proto = _parse_ovpn_remote(cfg) if cfg else (1194, "udp")
+            code = s.country_short.strip().upper()
+            cname = s.country_long.strip() or (geo.country_name(code) if code else "")
+            ident = s.ip or s.hostname
+            results.append(
+                VpnServer(
+                    id=f"vpngate:{ident}:{port}:{proto}",
+                    provider=self.id,
+                    provider_name=self.name,
+                    hostname=s.hostname,
+                    ip=s.ip,
+                    port=port,
+                    proto=proto,
+                    country_code=code,
+                    country_name=cname,
+                    city="",
+                    score=s.score,
+                    ping_ms=s.ping,
+                    speed_mbps=s.speed_mbps,
+                    sessions=s.num_vpn_sessions,
+                    uptime=s.uptime,
+                    config_ovpn=cfg,
+                    username=vpngate.VPNGATE_USERNAME,
+                    password=vpngate.VPNGATE_PASSWORD,
+                    mergeable=True,
+                )
+            )
+        return results
+
+
+class VpnGateMirrorProvider(VpnProvider):
+    """VPNGate hourly mirror pool with lazy per-server config fetching."""
+
+    id = "vpngate-mirror"
+    name = "VPNGate Mirror"
+    description = "GitHub hourly mirror of VPNGate relays with TCP reachability probes"
+    requires_auth = False
+
+    def fetch_servers(
+        self,
+        country: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        use_cache: bool = True,
+    ) -> List[VpnServer]:
+        wanted = (
+            geo.normalize_country(country)
+            if country is not None and str(country).strip()
+            else None
+        )
+
+        def _validate_pool(text: str) -> None:
+            data = json.loads(text)
+            if not isinstance(data, dict) or not isinstance(data.get("servers"), list):
+                raise VpnProviderError("VPNGate Mirror returned invalid servers.json")
+
+        raw_text = self._fetch_text_cached(
+            vpngate.VPNGATE_MIRROR_POOL_URL,
+            "vpngate_mirror.json",
+            MIRROR_CACHE_TTL,
+            timeout,
+            use_cache,
+            validate=_validate_pool,
+        )
+        data = json.loads(raw_text)
+        rows = data.get("servers") or []
+
+        matching: List[Dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            code = str(row.get("country_code") or "").strip().upper()
+            if not code:
+                continue
+            if wanted and code != wanted:
+                continue
+            tcp_probe = row.get("tcp_probe")
+            reachable = (
+                isinstance(tcp_probe, dict)
+                and (tcp_probe.get("status") or "") == "reachable"
+            )
+            if not (bool(row.get("present_in_latest_source")) or reachable):
+                continue
+            config_meta = row.get("config")
+            cfg_path = (
+                str(config_meta.get("path") or "").strip()
+                if isinstance(config_meta, dict)
+                else ""
+            )
+            if not cfg_path:
+                continue
+            ip = str(row.get("ip") or "").strip()
+            hostname = str(row.get("hostname") or "").strip()
+            if not ip and not hostname:
+                continue
+            matching.append(row)
+
+        matching.sort(
+            key=lambda row: (
+                0 if row.get("present_in_latest_source") else 1,
+                -_to_int(row.get("score"), 0),
+                -_to_int(row.get("speed_bps"), 0),
+            )
+        )
+
+        results: List[VpnServer] = []
+        for row in matching:
+            code = str(row.get("country_code") or "").strip().upper()
+            cname = str(row.get("country_name") or "").strip() or geo.country_name(code)
+            hostname = str(row.get("hostname") or "").strip()
+            ip = str(row.get("ip") or "").strip()
+            cfg_path = str(row["config"]["path"]).strip().lstrip("/")
+            port, proto = self._infer_endpoint(row)
+            speed_bps = _to_int(row.get("speed_bps"), 0)
+            speed_mbps = round(speed_bps / 8_000_000, 2)
+            row_id = str(row.get("id") or f"{ip or hostname}:{port}:{proto}").strip()
+            server_id = f"vpngate-mirror:{row_id}"
+
+            results.append(
+                VpnServer(
+                    id=server_id,
+                    provider=self.id,
+                    provider_name=self.name,
+                    hostname=hostname,
+                    ip=ip,
+                    port=port,
+                    proto=proto,
+                    country_code=code,
+                    country_name=cname,
+                    city="",
+                    score=_to_int(row.get("score"), 0),
+                    ping_ms=_to_int(row.get("ping_ms"), 0),
+                    speed_mbps=speed_mbps,
+                    sessions=_to_int(row.get("num_vpn_sessions"), 0),
+                    uptime=0,
+                    config_ovpn="",
+                    username=vpngate.VPNGATE_USERNAME,
+                    password=vpngate.VPNGATE_PASSWORD,
+                    mergeable=True,
+                    _config_resolver=self._make_resolver(cfg_path),
+                )
+            )
+        return results
+
+    @staticmethod
+    def _infer_endpoint(row: Dict[str, Any]) -> Tuple[int, str]:
+        tcp_probe = row.get("tcp_probe")
+        if isinstance(tcp_probe, dict):
+            ep = tcp_probe.get("connected_endpoint")
+            if isinstance(ep, dict):
+                port = _to_int(ep.get("port"), 0)
+                if port > 0:
+                    return port, "tcp"
+        targets = row.get("probe_targets")
+        if isinstance(targets, list) and targets and isinstance(targets[0], dict):
+            port = _to_int(targets[0].get("port"), 0)
+            if port > 0:
+                return port, "tcp"
+        return 1194, "udp"
+
+    def _make_resolver(self, cfg_path: str) -> Callable[[float], str]:
+        def resolve(timeout: float = DEFAULT_TIMEOUT) -> str:
+            url = vpngate.VPNGATE_MIRROR_CONFIG_URL.format(path=cfg_path)
+            raw = self._fetcher(url, timeout)
+            try:
+                payload = json.loads(raw)
+            except ValueError as exc:
+                raise VpnProviderError(
+                    f"VPNGate Mirror config {cfg_path} returned invalid JSON: {exc}"
+                ) from exc
+            if not isinstance(payload, dict):
+                raise VpnProviderError(
+                    f"VPNGate Mirror config {cfg_path} returned unexpected payload"
+                )
+            b64 = str(payload.get("openvpn_config_base64") or "").strip()
+            decoded = vpngate.decode_config(b64)
+            if not decoded.strip():
+                raise VpnProviderError(
+                    f"VPNGate Mirror config {cfg_path} contained no OpenVPN profile"
+                )
+            return decoded
+
+        return resolve
+
+
+class RiseupProvider(VpnProvider):
+    """RiseupVPN LEAP v3 anonymous cert-only OpenVPN provider."""
+
+    id = "riseup"
+    name = "RiseupVPN"
+    description = "Riseup anonymous cert-only OpenVPN (NL, FR, CA, US)"
+    requires_auth = False
+
+    _PORT_PREF = {"1194": 0, "443": 1, "80": 2, "53": 3}
+    _PROTO_PREF = {"udp": 0, "tcp": 1}
+
+    def fetch_servers(
+        self,
+        country: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        use_cache: bool = True,
+    ) -> List[VpnServer]:
+        wanted = (
+            geo.normalize_country(country)
+            if country is not None and str(country).strip()
+            else None
+        )
+
+        def _validate_eip(text: str) -> None:
+            data = json.loads(text)
+            if not isinstance(data, dict) or not isinstance(data.get("gateways"), list):
+                raise VpnProviderError("RiseupVPN returned invalid eip-service.json")
+
+        raw_text = self._fetch_text_cached(
+            RISEUP_EIP_URL,
+            "riseup_service.json",
+            METADATA_CACHE_TTL,
+            timeout,
+            use_cache,
+            validate=_validate_eip,
+        )
+        data = json.loads(raw_text)
+        locations = data.get("locations") if isinstance(data.get("locations"), dict) else {}
+        ovpn_cfg = (
+            data.get("openvpn_configuration")
+            if isinstance(data.get("openvpn_configuration"), dict)
+            else {}
+        )
+        gateways = data.get("gateways") or []
+
+        results: List[VpnServer] = []
+        for gw in gateways:
+            if not isinstance(gw, dict):
+                continue
+            ip = str(gw.get("ip_address") or "").strip()
+            host = str(gw.get("host") or "").strip()
+            if not ip and not host:
+                continue
+            loc_key = str(gw.get("location") or "").strip()
+            loc_meta = locations.get(loc_key) if isinstance(locations.get(loc_key), dict) else {}
+            code = str(loc_meta.get("country_code") or "").strip().upper()
+            if not code:
+                continue
+            if wanted and code != wanted:
+                continue
+            city = str(loc_meta.get("name") or loc_key).strip()
+            endpoint = self._pick_openvpn_endpoint(gw)
+            if endpoint is None:
+                continue
+            port, proto = endpoint
+            cname = geo.country_name(code)
+            server_id = f"riseup:{host or ip}:{port}:{proto}"
+            results.append(
+                VpnServer(
+                    id=server_id,
+                    provider=self.id,
+                    provider_name=self.name,
+                    hostname=host,
+                    ip=ip or host,
+                    port=port,
+                    proto=proto,
+                    country_code=code,
+                    country_name=cname,
+                    city=city,
+                    score=0,
+                    ping_ms=0,
+                    speed_mbps=0.0,
+                    sessions=0,
+                    uptime=0,
+                    config_ovpn="",
+                    username="",
+                    password="",
+                    mergeable=True,
+                    _config_resolver=self._make_resolver(
+                        ip or host, port, proto, ovpn_cfg, use_cache=use_cache
+                    ),
+                )
+            )
+        results.sort(key=lambda s: (s.country_code, s.city, s.hostname))
+        return results
+
+    def _pick_openvpn_endpoint(self, gw: Dict[str, Any]) -> Optional[Tuple[int, str]]:
+        caps = gw.get("capabilities")
+        if not isinstance(caps, dict):
+            return None
+        transports = caps.get("transport")
+        if not isinstance(transports, list):
+            return None
+        candidates: List[Tuple[int, int, int, str]] = []
+        for t in transports:
+            if not isinstance(t, dict) or t.get("type") != "openvpn":
+                continue
+            ports = [str(p).strip() for p in (t.get("ports") or []) if str(p).strip()]
+            protos = [
+                str(p).strip().lower()
+                for p in (t.get("protocols") or [])
+                if str(p).strip().lower() in ("udp", "tcp")
+            ]
+            for port_str in ports or ["1194"]:
+                port_int = _to_int(port_str, 0)
+                if port_int <= 0:
+                    continue
+                for proto in protos or ["udp"]:
+                    candidates.append(
+                        (
+                            self._PORT_PREF.get(port_str, 10),
+                            self._PROTO_PREF.get(proto, 10),
+                            port_int,
+                            proto,
+                        )
+                    )
+        if not candidates:
+            return None
+        candidates.sort()
+        _, _, best_port, best_proto = candidates[0]
+        return best_port, best_proto
+
+    def _load_or_fetch_creds(
+        self, timeout: float, use_cache: bool
+    ) -> Tuple[str, str, str]:
+        creds_path = self.cache_dir / "riseup_creds.json"
+        if use_cache:
+            fresh, _ = _read_disk_cache(creds_path, CREDS_CACHE_TTL)
+            if fresh is not None:
+                try:
+                    cached = json.loads(fresh)
+                    ca = str(cached.get("ca") or "").strip()
+                    cert = str(cached.get("cert") or "").strip()
+                    key = str(cached.get("key") or "").strip()
+                    if ca and cert and key:
+                        return ca, cert, key
+                except ValueError:
+                    pass
+
+        cert_bundle = self._fetcher(RISEUP_CERT_URL, timeout)
+        ca_bundle = self._fetcher(RISEUP_CA_URL, timeout)
+        key_pem = _extract_pem_block(cert_bundle, r"[A-Z0-9 ]*PRIVATE KEY")
+        cert_pem = _extract_pem_block(cert_bundle, r"CERTIFICATE")
+        ca_pem = _extract_pem_block(ca_bundle, r"CERTIFICATE")
+        if not (ca_pem and cert_pem and key_pem):
+            raise VpnProviderError("RiseupVPN cert/CA response was incomplete")
+
+        if use_cache:
+            payload = json.dumps(
+                {"ca": ca_pem, "cert": cert_pem, "key": key_pem, "fetched_at": time.time()},
+                indent=2,
+            )
+            _write_disk_cache(creds_path, payload, mode=0o600)
+        return ca_pem, cert_pem, key_pem
+
+    def _make_resolver(
+        self,
+        ip: str,
+        port: int,
+        proto: str,
+        ovpn_cfg: Dict[str, Any],
+        *,
+        use_cache: bool,
+    ) -> Callable[[float], str]:
+        def resolve(timeout: float = DEFAULT_TIMEOUT) -> str:
+            ca_pem, cert_pem, key_pem = self._load_or_fetch_creds(timeout, use_cache)
+            return _build_leap_ovpn(ip, port, proto, ovpn_cfg, ca_pem, cert_pem, key_pem)
+
+        return resolve
+
+
+class CoopVpnProvider(VpnProvider):
+    """CoopVPN LEAP v5 anonymous cert-only OpenVPN provider."""
+
+    id = "coopvpn"
+    name = "CoopVPN"
+    description = "CoopVPN anonymous cert-only OpenVPN (NL, DE, FR, US, PL)"
+    requires_auth = False
+
+    _ENDPOINT_PREF = {
+        (1194, "udp"): 0,
+        (1194, "tcp"): 1,
+        (80, "tcp"): 2,
+        (8081, "udp"): 3,
+    }
+
+    def fetch_servers(
+        self,
+        country: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        use_cache: bool = True,
+    ) -> List[VpnServer]:
+        wanted = (
+            geo.normalize_country(country)
+            if country is not None and str(country).strip()
+            else None
+        )
+
+        def _validate_service(text: str) -> None:
+            data = json.loads(text)
+            if not isinstance(data, dict) or not isinstance(data.get("locations"), dict):
+                raise VpnProviderError("CoopVPN returned invalid /api/5/service payload")
+
+        def _validate_gateways(text: str) -> None:
+            data = json.loads(text)
+            if not isinstance(data, list):
+                raise VpnProviderError("CoopVPN returned invalid /api/5/gateways payload")
+
+        svc_text = self._fetch_text_cached(
+            COOPVPN_SERVICE_URL,
+            "coopvpn_service.json",
+            METADATA_CACHE_TTL,
+            timeout,
+            use_cache,
+            validate=_validate_service,
+        )
+        gw_text = self._fetch_text_cached(
+            COOPVPN_GATEWAYS_URL,
+            "coopvpn_gateways.json",
+            METADATA_CACHE_TTL,
+            timeout,
+            use_cache,
+            validate=_validate_gateways,
+        )
+        svc = json.loads(svc_text)
+        gateways = json.loads(gw_text)
+        locations = svc.get("locations") if isinstance(svc.get("locations"), dict) else {}
+        ovpn_cfg = (
+            svc.get("openvpn_configuration")
+            if isinstance(svc.get("openvpn_configuration"), dict)
+            else {}
+        )
+
+        # Deduplicate healthy, non-overloaded OpenVPN gateways per (ip_addr, port, transport).
+        deduped: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
+        for gw in gateways:
+            if not isinstance(gw, dict):
+                continue
+            if str(gw.get("type") or "").lower() != "openvpn":
+                continue
+            if not gw.get("healthy", True) or gw.get("overloaded", False):
+                continue
+            ip = str(gw.get("ip_addr") or gw.get("host") or "").strip()
+            port = _to_int(gw.get("port"), 0)
+            proto = str(gw.get("transport") or "").strip().lower()
+            if not ip or port <= 0 or proto not in ("udp", "tcp"):
+                continue
+            key = (ip, port, proto)
+            existing = deduped.get(key)
+            if existing is None or _to_int(gw.get("load"), 0) < _to_int(
+                existing.get("load"), 0
+            ):
+                deduped[key] = gw
+
+        ordered = sorted(
+            deduped.items(),
+            key=lambda item: (
+                _to_int(item[1].get("load"), 0),
+                self._ENDPOINT_PREF.get((item[0][1], item[0][2]), 10),
+                item[0][0],
+            ),
+        )
+
+        results: List[VpnServer] = []
+        for (ip, port, proto), gw in ordered:
+            loc_key = str(gw.get("location") or "").strip()
+            loc_meta = (
+                locations.get(loc_key)
+                if isinstance(locations.get(loc_key), dict)
+                else {}
+            )
+            code = str(loc_meta.get("country_code") or "").strip().upper()
+            if not code:
+                continue
+            if wanted and code != wanted:
+                continue
+            city = str(loc_meta.get("display_name") or loc_meta.get("label") or loc_key).strip()
+            host = str(gw.get("host") or ip).strip()
+            cname = geo.country_name(code)
+            server_id = f"coopvpn:{ip}:{port}:{proto}"
+            results.append(
+                VpnServer(
+                    id=server_id,
+                    provider=self.id,
+                    provider_name=self.name,
+                    hostname=host,
+                    ip=ip,
+                    port=port,
+                    proto=proto,
+                    country_code=code,
+                    country_name=cname,
+                    city=city,
+                    score=0,
+                    ping_ms=0,
+                    speed_mbps=0.0,
+                    sessions=0,
+                    uptime=0,
+                    config_ovpn="",
+                    username="",
+                    password="",
+                    mergeable=True,
+                    _config_resolver=self._make_resolver(
+                        ip, port, proto, ovpn_cfg, use_cache=use_cache
+                    ),
+                )
+            )
+        return results
+
+    def _load_or_fetch_creds(
+        self, timeout: float, use_cache: bool
+    ) -> Tuple[str, str, str]:
+        creds_path = self.cache_dir / "coopvpn_creds.json"
+        if use_cache:
+            fresh, _ = _read_disk_cache(creds_path, CREDS_CACHE_TTL)
+            if fresh is not None:
+                try:
+                    cached = json.loads(fresh)
+                    ca = str(cached.get("ca") or "").strip()
+                    cert = str(cached.get("cert") or "").strip()
+                    key = str(cached.get("key") or "").strip()
+                    if ca and cert and key:
+                        return ca, cert, key
+                except ValueError:
+                    pass
+
+        bundle = self._fetcher(COOPVPN_CERT_URL, timeout)
+        ca_pem = _extract_inline_tag(bundle, "ca") or _extract_pem_block(
+            bundle, r"CERTIFICATE"
+        )
+        cert_pem = _extract_inline_tag(bundle, "cert")
+        key_pem = _extract_inline_tag(bundle, "key") or _extract_pem_block(
+            bundle, r"[A-Z0-9 ]*PRIVATE KEY"
+        )
+        if not (ca_pem and cert_pem and key_pem):
+            raise VpnProviderError("CoopVPN /api/5/openvpn/cert response was incomplete")
+
+        if use_cache:
+            payload = json.dumps(
+                {"ca": ca_pem, "cert": cert_pem, "key": key_pem, "fetched_at": time.time()},
+                indent=2,
+            )
+            _write_disk_cache(creds_path, payload, mode=0o600)
+        return ca_pem, cert_pem, key_pem
+
+    def _make_resolver(
+        self,
+        ip: str,
+        port: int,
+        proto: str,
+        ovpn_cfg: Dict[str, Any],
+        *,
+        use_cache: bool,
+    ) -> Callable[[float], str]:
+        def resolve(timeout: float = DEFAULT_TIMEOUT) -> str:
+            ca_pem, cert_pem, key_pem = self._load_or_fetch_creds(timeout, use_cache)
+            return _build_leap_ovpn(ip, port, proto, ovpn_cfg, ca_pem, cert_pem, key_pem)
+
+        return resolve
+
+
+PROVIDERS: Dict[str, VpnProvider] = {
+    "vpngate": VpnGateProvider(),
+    "vpngate-mirror": VpnGateMirrorProvider(),
+    "riseup": RiseupProvider(),
+    "coopvpn": CoopVpnProvider(),
+}
+
+
+def get_provider(provider_id: str) -> VpnProvider:
+    """Return the registered :class:`VpnProvider` for ``provider_id``."""
+    key = (provider_id or "").strip().lower()
+    if key in PROVIDERS:
+        return PROVIDERS[key]
+    known = ", ".join(PROVIDERS.keys())
+    raise VpnProviderError(
+        f"Unknown VPN provider {provider_id!r}; choose from: {known}"
+    )
+
+
+def _selected_providers(provider: Optional[str]) -> List[VpnProvider]:
+    if provider is None or not str(provider).strip() or str(provider).strip().lower() == "all":
+        return list(PROVIDERS.values())
+    return [get_provider(provider)]
+
+
+def _interleave_servers(
+    buckets: Sequence[List[VpnServer]],
+) -> List[VpnServer]:
+    """Round-robin interleave non-empty provider server lists so no provider starves under --limit."""
+    active = [list(b) for b in buckets if b]
+    merged: List[VpnServer] = []
+    idx = 0
+    while active:
+        next_active: List[List[VpnServer]] = []
+        for bucket in active:
+            if idx < len(bucket):
+                merged.append(bucket[idx])
+                if idx + 1 < len(bucket):
+                    next_active.append(bucket)
+        active = next_active
+        idx += 1
+    return merged
+
+
+def list_providers(
+    timeout: float = DEFAULT_TIMEOUT,
+    use_cache: bool = True,
+) -> List[Dict[str, Any]]:
+    """Query all providers in parallel and report health, server count, and country count."""
+
+    def _probe(prov: VpnProvider) -> Dict[str, Any]:
+        try:
+            servers = prov.fetch_servers(country=None, timeout=timeout, use_cache=use_cache)
+            countries = {s.country_code for s in servers if s.country_code}
+            return {
+                "id": prov.id,
+                "name": prov.name,
+                "description": prov.description,
+                "requires_auth": prov.requires_auth,
+                "available": len(servers) > 0,
+                "server_count": len(servers),
+                "country_count": len(countries),
+                "error": None,
+            }
+        except Exception as exc:
+            return {
+                "id": prov.id,
+                "name": prov.name,
+                "description": prov.description,
+                "requires_auth": prov.requires_auth,
+                "available": False,
+                "server_count": 0,
+                "country_count": 0,
+                "error": str(exc),
+            }
+
+    provs = list(PROVIDERS.values())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(provs)) as pool:
+        return list(pool.map(_probe, provs))
+
+
+def fetch_all_servers(
+    country: Optional[str] = None,
+    provider: Optional[str] = None,
+    limit: Optional[int] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    use_cache: bool = True,
+) -> Tuple[List[VpnServer], Dict[str, str]]:
+    """Fetch servers across one or all providers in parallel with fault isolation.
+
+    Returns ``(servers, provider_errors)``.
+    """
+    wanted = (
+        geo.normalize_country(country)
+        if country is not None and str(country).strip()
+        else None
+    )
+    provs = _selected_providers(provider)
+    buckets: Dict[str, List[VpnServer]] = {}
+    errors: Dict[str, str] = {}
+
+    def _run(prov: VpnProvider) -> Tuple[str, List[VpnServer], Optional[str]]:
+        try:
+            rows = prov.fetch_servers(
+                country=wanted, timeout=timeout, use_cache=use_cache
+            )
+            return prov.id, rows, None
+        except Exception as exc:
+            return prov.id, [], str(exc)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(provs))) as pool:
+        for pid, rows, err in pool.map(_run, provs):
+            if err is not None:
+                errors[pid] = err
+            else:
+                buckets[pid] = rows
+
+    ordered_buckets = [buckets.get(prov.id, []) for prov in provs]
+    if len(provs) == 1:
+        merged = ordered_buckets[0]
+    else:
+        merged = _interleave_servers(ordered_buckets)
+
+    if limit is not None and limit > 0:
+        merged = merged[:limit]
+    return merged, errors
+
+
+def list_all_countries(
+    provider: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    use_cache: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    """Aggregate available countries across one or all providers in parallel.
+
+    Returns ``(countries, provider_errors)``.
+    """
+    servers, errors = fetch_all_servers(
+        country=None,
+        provider=provider,
+        limit=None,
+        timeout=timeout,
+        use_cache=use_cache,
+    )
+    agg: Dict[str, Dict[str, Any]] = {}
+    for s in servers:
+        code = s.country_code.strip().upper()
+        if not code:
+            continue
+        entry = agg.get(code)
+        if entry is None:
+            entry = {
+                "code": code,
+                "name": geo.country_name(code) if code in geo.SUPPORTED_COUNTRIES else (s.country_name or code),
+                "region": geo.country_region(code),
+                "servers": 0,
+                "providers": [],
+                "best_ping_ms": None,
+                "best_speed_mbps": None,
+            }
+            agg[code] = entry
+        entry["servers"] += 1
+        if s.provider not in entry["providers"]:
+            entry["providers"].append(s.provider)
+        if s.ping_ms > 0:
+            if entry["best_ping_ms"] is None or s.ping_ms < entry["best_ping_ms"]:
+                entry["best_ping_ms"] = int(s.ping_ms)
+        if s.speed_mbps > 0:
+            if (
+                entry["best_speed_mbps"] is None
+                or s.speed_mbps > entry["best_speed_mbps"]
+            ):
+                entry["best_speed_mbps"] = float(s.speed_mbps)
+
+    rows = sorted(agg.values(), key=lambda r: (-r["servers"], r["code"]))
+    return rows, errors

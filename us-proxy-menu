@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+APP_BUNDLE="${REPO_ROOT}/macos/build/FreeVPN.app"
+APP_BIN="${APP_BUNDLE}/Contents/MacOS/FreeVPNMenu"
+
+if [[ ! -x "${APP_BIN}" ]]; then
+  "${REPO_ROOT}/macos/build-app.sh"
+fi
+
+export US_PROXY_CLI="${REPO_ROOT}/us-proxy"
+
+if [[ $# -gt 0 ]]; then
+  exec "${APP_BIN}" "$@"
+else
+  exec open --env "US_PROXY_CLI=${US_PROXY_CLI}" "${APP_BUNDLE}"
+fi

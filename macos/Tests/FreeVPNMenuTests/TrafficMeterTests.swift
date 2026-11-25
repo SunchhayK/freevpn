@@ -1,0 +1,73 @@
+import XCTest
+@testable import FreeVPNCore
+
+@MainActor
+final class TrafficMeterTests: XCTestCase {
+    func testBaselineAndDeltaRatesFromNativeInterface() {
+        final class CounterBox: @unchecked Sendable {
+            var current = InterfaceCounters(bytesIn: 10_000, bytesOut: 5_000, is32BitCounter: true)
+        }
+        let box = CounterBox()
+        let meter = TrafficMeter { iface in
+            iface == "utun4" ? box.current : nil
+        }
+
+        // First sample establishes baseline without spiking
+        meter.sample(running: true, tunnelIf: "utun4", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1001)
+        XCTAssertEqual(meter.downloadBytesPerSec, 0)
+        XCTAssertEqual(meter.uploadBytesPerSec, 0)
+        XCTAssertEqual(meter.samples.count, 1)
+
+        // 1 second later with +2048 down, +1024 up
+        box.current = InterfaceCounters(bytesIn: 12_048, bytesOut: 6_024, is32BitCounter: true)
+        meter.sample(running: true, tunnelIf: "utun4", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1002)
+        XCTAssertEqual(meter.downloadBytesPerSec, 2048, accuracy: 0.01)
+        XCTAssertEqual(meter.uploadBytesPerSec, 1024, accuracy: 0.01)
+        XCTAssertEqual(meter.sessionBytesIn, 2048)
+        XCTAssertEqual(meter.sessionBytesOut, 1024)
+    }
+
+    func test32BitCounterWraparound() {
+        final class CounterBox: @unchecked Sendable {
+            var current = InterfaceCounters(bytesIn: UInt64(UInt32.max) - 99, bytesOut: 100, is32BitCounter: true)
+        }
+        let box = CounterBox()
+        let meter = TrafficMeter { _ in box.current }
+
+        meter.sample(running: true, tunnelIf: "utun3", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1000)
+        // Wrapped past UInt32.max by 400 bytes -> total delta = 100 + 400 = 500 bytes
+        box.current = InterfaceCounters(bytesIn: 400, bytesOut: 300, is32BitCounter: true)
+        meter.sample(running: true, tunnelIf: "utun3", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1001)
+
+        XCTAssertEqual(meter.downloadBytesPerSec, 500, accuracy: 0.01)
+        XCTAssertEqual(meter.uploadBytesPerSec, 200, accuracy: 0.01)
+        XCTAssertEqual(meter.sessionBytesIn, 500)
+    }
+
+    func testFallbackToStatusBytesWhenInterfaceUnavailable() {
+        let meter = TrafficMeter { _ in nil }
+
+        meter.sample(running: true, tunnelIf: "", connectedAt: 500, fallbackBytesIn: 1000, fallbackBytesOut: 250, now: 500)
+        XCTAssertEqual(meter.sessionBytesIn, 1000)
+        XCTAssertEqual(meter.sessionBytesOut, 250)
+
+        meter.sample(running: true, tunnelIf: "", connectedAt: 500, fallbackBytesIn: 5000, fallbackBytesOut: 1250, now: 502)
+        XCTAssertEqual(meter.downloadBytesPerSec, 2000, accuracy: 0.01)
+        XCTAssertEqual(meter.uploadBytesPerSec, 500, accuracy: 0.01)
+        XCTAssertEqual(meter.sessionBytesIn, 5000)
+    }
+
+    func testSixtySampleWindowCapAndDisconnectReset() {
+        let meter = TrafficMeter { _ in InterfaceCounters(bytesIn: 100, bytesOut: 50, is32BitCounter: true) }
+
+        for i in 0..<75 {
+            meter.sample(running: true, tunnelIf: "utun1", connectedAt: 100, fallbackBytesIn: 0, fallbackBytesOut: 0, now: Double(100 + i))
+        }
+        XCTAssertEqual(meter.samples.count, 60)
+
+        meter.sample(running: false, tunnelIf: "", connectedAt: nil, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 200)
+        XCTAssertTrue(meter.samples.isEmpty)
+        XCTAssertEqual(meter.sessionBytesIn, 0)
+        XCTAssertEqual(meter.downloadBytesPerSec, 0)
+    }
+}

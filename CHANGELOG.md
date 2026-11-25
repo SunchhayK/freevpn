@@ -1,0 +1,370 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [2.3.2] - 2026-11-25
+
+### Fixed
+
+- `us_proxy/privileged_helper.py` (`HELPER_VERSION = "3"`) now passes `--script-security 1` instead of `--script-security 0` when launching OpenVPN, allowing OpenVPN 2.7.9 macOS built-in `/sbin/ifconfig` and `/sbin/route` calls to configure the `utun` interface while still blocking all external/user scripts.
+
+## [2.3.1] - 2026-11-25
+
+### Fixed
+
+- `us_proxy/privileged_helper.py` (`HELPER_VERSION = "2"`) now launches OpenVPN directly as a root daemon (`--daemon us-proxy-vpn`) with `stderr` redirected to `/var/run/us-proxy/start.err` instead of `launchctl submit` inside `sudo`'s preserved `gui/<uid>` Aqua bootstrap domain, preventing `openvpn` from spawning unprivileged and failing to read `0700 root:wheel` `/var/run/us-proxy/profile.ovpn`.
+- Helper `start`, `stop`, and `install()` now boot out any stuck `gui/<uid>/com.usproxy.vpn` and `system/com.usproxy.vpn` launchd jobs, `_cmd_start()` stops any live stale OpenVPN PID and exits early with log details if OpenVPN dies before creating `manage.sock`, `_cmd_stop()` falls back to `openvpn.pid` when `--pid` is omitted while still refusing non-OpenVPN PIDs, and `run_start()` defaults to a `20.0s` timeout.
+
+## [2.3.0] - 2026-11-25
+
+### Added
+
+- One-time, root-owned macOS privileged helper in `us_proxy/privileged_helper.py` (`/usr/local/libexec/us-proxy-helper`, Python 3.9+ compatible under `#!/usr/bin/python3 -I`) and scoped `/etc/sudoers.d/us-proxy` rule (`visudo -cf` validated before installation), enabling passwordless `start`, `stop`, `killswitch-install`, `killswitch-remove`, and `dns-set` operations after a single install prompt.
+- `VpnBackend(..., use_helper=...)` integration in `us_proxy/vpn_backend.py` so tunnel start, stop, region switching, server rotation, DNS switching, and `pf` kill switch toggling run with zero password prompts when the helper is installed, plus `helper_installed` in `status()`.
+- `vpn helper status|install|uninstall [--json]` subcommands and `helper_installed` in `vpn status --json` in `us_proxy/cli.py`.
+
+### Security
+
+- The root helper strictly enforces fixed subcommands (`version`, `start`, `stop`, `killswitch-install`, `killswitch-remove`, `dns-set`), `SUDO_USER`/non-root user checks, path containment inside `~/.us-proxy` with symlink rejection, in-helper `.ovpn` directive sanitization (`--script-security 0`, runtime files under `0700` `/var/run/us-proxy`), non-OpenVPN PID kill refusal, strict `utunN`/IPv4 validation for `pf` rules, and `networksetup` service allowlisting.
+
+## [2.2.0] - 2026-11-25
+
+### Added
+
+- Multi-provider free, no-account OpenVPN discovery in `us_proxy/vpn_providers.py`:
+  - `vpngate` (VPNGate live CSV, `vpn`/`vpn` credentials).
+  - `vpngate-mirror` (hourly GitHub VPNGate mirror pool with 30-minute disk cache, stale fallback, and lazy per-server `.ovpn` config fetching).
+  - `riseup` (RiseupVPN LEAP v3 anonymous cert-only API with 24-hour `0600` credential caching).
+  - `coopvpn` (CoopVPN LEAP v5 anonymous cert-only API with healthy gateway deduplication and 24-hour `0600` credential caching).
+  - Parallel provider queries via `ThreadPoolExecutor`, per-provider disk caches under `~/.us-proxy/cache/`, and fault isolation returning `(results, provider_errors)`.
+- `COUNTRY_REGIONS` and `country_region()` plus expanded country mappings and aliases (`PL`, `ES`, `IT`, `MX`, `MY`, `NO`, `HR`, `HU`, `CZ`, `UA`, `RU`, `AE`, `CL`, `CO`, `PE`, `IR`, `VE`, `GD`, etc.) in `us_proxy/geo.py`.
+- `VpnBackend` traffic counters (`_interface_bytes()`), `speedtest()`, `provider` filtering, `start(server_id=..., switch=True)`, and `rotate(provider=...)` in `us_proxy/vpn_backend.py`.
+- Machine-readable JSON CLI support (`--json`) across `vpn` commands, new subcommands `vpn providers` and `vpn speedtest`, plus `--provider`, `--server-id`, `--switch`, and `--no-egress` flags in `us_proxy/cli.py`.
+- Native macOS SwiftUI menu bar app (`./us-proxy-menu`, `./macos/build-app.sh` producing `macos/build/FreeVPN.app`).
+
+### Changed
+
+- `VpnBackend.build_profile()` and `_launch_commands()` now support cert-only OpenVPN providers (omitting `auth-user-pass` and `--data-ciphers-fallback AES-128-CBC` when `username` is empty), filter mixed-provider candidates lazily without fetching unused non-primary configs, and resolve hostname remotes to IPv4 literals in `_relay_ips()` for `pfctl`.
+- `VpnBackend.status(check_egress=False)` preserves recorded `ip`, `country`, `country_code`, `city`, and `egress` when the running PID matches `vpn.state`.
+
+### Security
+
+- Added `sanitize_ovpn_config()` in `us_proxy/vpn_backend.py` to strip dangerous and runtime-managed directives (`script-security`, `up`, `down`, `route-up`, `route-pre-down`, `ipchange`, `client-connect`, `client-disconnect`, `learn-address`, `auth-user-pass-verify`, `tls-verify`, `plugin`, `setenv`, `setenv-safe`, `management`, `management-client`, `daemon`, `log`, `log-append`, `writepid`, `status`, `cd`, `chroot`, `user`, `group`, `dhcp-option`, `dns`, `auth-user-pass`) and bare `key-direction` directives without `<tls-auth>`.
+
+## [2.1.1] - 2026-11-24
+
+### Fixed
+
+- `USProxyServer._pipe()` and `_handle_connect()` now propagate half-close
+  (`write_eof()`) at EOF and tear down the sibling relay task on connection
+  errors, preventing CONNECT tunnels from deadlocking until timeout.
+- `USProxyServer._build_http_head()` now sends origin-form URIs over HTTP
+  upstream CONNECT tunnels instead of absolute-form URIs, and brackets IPv6
+  literal hosts in `CONNECT` and `Host` headers.
+- `USProxyServer._relay_response()` now treats client `writer` failures while
+  sending the response head as client disconnects instead of marking a healthy
+  upstream failed, retrying non-idempotent requests, or writing `502 Bad
+  Gateway` onto the broken client stream.
+- `ProxyPool.ensure_ready()` now serializes its readiness check, cooldown
+  checks, and refresh under a dedicated lock so concurrent requests against an
+  empty pool trigger one scrape instead of a stampede.
+- `ProfileServer` now keeps `--once` alive past `HEAD` probes, percent-encodes
+  and decodes profile filenames with spaces or special characters, and uses a
+  completion event in `handle_once()` so downloads near the deadline or across
+  handler threads do not spuriously time out.
+- `VpnBackend.rotate()` and `vpn rotate` now support switching back to `--country
+  US` from a non-US tunnel, reset the server index to `0` when switching
+  countries without `--index`, and support `--no-killswitch`.
+- `cli status`, `cli test`, `geo._parse_proxy()`, and `geo._build_opener()` now
+  map wildcard listen addresses, bracket IPv6 hosts in proxy URLs, and raise
+  `GeoLookupError` on invalid proxy ports or malformed URLs.
+- `VpnBackend.build_profile()` now quotes OpenVPN `management` and
+  `auth-user-pass` paths when they contain whitespace, quotes, or backslashes.
+- `TorBackend` now records the running daemon's country and rejects mismatched
+  `start()` requests, cleans up newly launched daemons when readiness or exit
+  verification fails, and always runs at least one check in `verify_us_exit()`
+  even when `timeout=0`.
+- `VpnBackend._apply_leak_protection()` rollback now removes the `pf` kill
+  switch before restoring the previous DNS resolvers.
+
+## [2.1.0] - 2026-11-21
+
+Delivers the free tunnel to an iPhone and to Windows. The iPhone cannot run the
+Python proxy, so the phone and the PC both take the same artifact: a `.ovpn`
+profile with the shared VPNGate login embedded, imported into an OpenVPN client.
+macOS system integration (`mac`, `vpn`) stays macOS-only; the pieces below are
+portable.
+
+### Added
+
+- `vpngate share` serves one exported profile over the LAN and prints a URL and
+  a QR code, so a phone can import it by scanning instead of by cable or cloud
+  drive. Options: `--host`, `--port`, `--output`, `--once`, `--timeout`,
+  `--no-qr`, `--country`. The HTTP server answers only that one file
+  (`/` and `/<name>.ovpn`) and everything else 404s.
+- `vpngate export --embed-credentials` bakes the shared VPNGate `vpn`/`vpn`
+  login into the profile, so the importing client never prompts. `vpngate
+  share` always embeds it.
+- `us_proxy.qr`: a standard-library QR encoder (byte mode, versions 1-10, all
+  four error-correction levels) with an ANSI renderer and a quiet zone, so the
+  QR code needs no `qrencode` or other external tool. Verified against
+  `zxing-cpp` across versions 1-10 and every ECC level.
+- `python -m us_proxy` entry point and a `us-proxy.cmd` launcher for Windows.
+- README "Phones and Windows" section with import steps for OpenVPN Connect
+  (iOS) and OpenVPN GUI (Windows), a reachability checklist (same Wi-Fi, no
+  guest-network isolation, no phone VPN, macOS firewall), and AirDrop / Tailscale
+  fallbacks for when the LAN path cannot work.
+
+### Changed
+
+- `vpn start`, `vpn stop` and `vpn rotate` now print a clear macOS-only message
+  on other platforms instead of failing inside `osascript`.
+- `vpngate share` prints a "fetching the server list" line before the slow
+  VPNGate request, so the wait before the port binds is not mistaken for a
+  broken share, and `--once --timeout N` gives up with a clear message instead
+  of waiting forever.
+
+### Security
+
+- `vpngate share` is documented as an unauthenticated, single-file LAN server
+  that is meant for a trusted network and for as long as the import takes; use
+  `--once` or `--timeout` to bound it.
+
+## [2.0.0] - 2026-11-15
+
+This release supersedes the "DNS is not tunnelled by default" and plaintext
+resolver notes from 1.2.5/1.2.6: DNS now resolves inside the tunnel, so there is
+no resolver left outside it.
+
+### Added
+
+- DNS resolves inside the tunnel: the active network service is pointed at the
+  first of `1.1.1.1` / `9.9.9.9` that answers through the tunnel, verified by a
+  real lookup, with the previous resolvers saved for restore.
+- A `pf` kill switch (anchor `com.usproxy`) that permits only loopback, the
+  tunnel device, DHCP, LAN, link-local/multicast and the configured relays, and
+  `block return`s all other IPv4 and IPv6. Installed after the egress check, its
+  rule count verified, and removed by `vpn stop`.
+- `vpn start --no-killswitch` to skip the firewall while keeping DNS in the
+  tunnel.
+- `vpn status` reports `Kill switch` and the in-tunnel `DNS`.
+
+### Changed
+
+- `vpn start` may ask for a second administrator prompt (installing the kill
+  switch); `vpn stop` asks once (removing it).
+- A tunnel that is already running when `vpn start` is invoked is now given the
+  in-tunnel resolver and the kill switch instead of being reported unchanged.
+- A failed start rolls back the firewall and the resolver along with the tunnel.
+- Only relay-attributable failures demote a server in `bad_servers`. A tunnel
+  whose US exit was verified is no longer blacklisted because the kill-switch or
+  resolver step then failed, which used to retire working relays for good.
+- A rollback message names the exit it actually observed (`egress was 116.x (KH),
+  not US`) or says the lookup never completed, so a relay that stalls in the TLS
+  handshake is no longer reported as a wrong-country exit.
+
+### Removed
+
+- The 1.2.5/1.2.6 DNS bypass design: `DNS_BYPASS_SERVERS`, `PROBE_HOST`, the
+  `scutil --dns` discovery (`_system_resolvers`), the `extra_bypass` profile
+  option, and the `route <resolver> 255.255.255.255 net_gateway` lines. With DNS
+  inside the tunnel there is nothing to keep outside it.
+
+### Fixed
+
+- Asking for a second egress country while a tunnel is already up no longer
+  treats the running tunnel as a wrong-country failure: it is left running with
+  a message naming its country, instead of being torn down and its relay
+  retired from the pool.
+- The kill switch no longer cuts off the host's own localhost services. The
+  loopback pass was written `pass out`, but macOS also evaluates a `127.0.0.1`
+  connection on the inbound path, so that copy fell through to the block rule
+  and every local listener (local model proxies, dev servers) timed out while
+  the tunnel was up. It is now `pass quick on lo0 all`.
+- `vpn stop` removes the kill switch on the management-socket, missing-pid and
+  stale-pid paths. Previously each of those could return or raise with the
+  anchor still loaded, leaving the host with no internet while the tunnel was
+  gone.
+
+### Security
+
+- The kill switch refuses **outbound** traffic that cannot use the tunnel
+  rather than letting it silently leave over the physical interface; global
+  IPv6 is refused as well. It is not an inbound firewall. The rules are removed
+  by `vpn stop` and by nothing else: if OpenVPN dies on its own the host stays
+  blocked (that is the kill switch working) until `vpn stop` runs, and `vpn
+  status` keeps reporting `Kill switch : ON` so the cause is visible.
+
+## [1.2.6] - 2026-11-15
+
+### Fixed
+
+- `vpn start` now also routes the host's actually configured resolvers outside
+  the tunnel (discovered from `scutil --dns`, bounded and failure-tolerant),
+  instead of trusting a hardcoded single address; `1.1.1.1` is never bypassed
+  because the egress probe dials it.
+
+## [1.2.5] - 2026-11-15
+
+### Changed
+
+- The resolver the generated profile keeps outside the tunnel is now Cloudflare
+  `1.0.0.1` instead of Google Public DNS (`8.8.8.8`, `8.8.4.4`). Google Public
+  DNS forwards EDNS Client Subnet, so the authoritative servers queried through
+  it were handed the host's real network prefix even while the tunnel carried
+  all other traffic; Cloudflare does not forward ECS. `1.1.1.1` is deliberately
+  left inside the tunnel because it is the egress probe endpoint
+  (`https://1.1.1.1/cdn-cgi/trace`), whose whole point is to leave through the
+  tunnel. DNS still leaves the tunnel in plaintext, as the README documents.
+
+## [1.2.4] - 2026-11-15
+
+### Fixed
+
+- `vpn status` now reports the relay actually carrying traffic, read from the
+  management socket with a log fallback, instead of the first remote in the
+  profile.
+
+## [1.2.3] - 2026-11-15
+
+### Fixed
+
+- Host DNS resolution no longer breaks while the tunnel is the primary
+  interface: `redirect-gateway def1` hands the default route to `utun`, so
+  `route 8.8.8.8 255.255.255.255 net_gateway` and `route 8.8.4.4
+  255.255.255.255 net_gateway` keep the system resolvers reachable outside the
+  tunnel and `getaddrinfo` keeps working. *(Those two addresses are superseded by
+  `1.2.5` and `1.2.6`: the bypassed set is now `1.0.0.1` plus whatever resolvers
+  the host actually has.)*
+- mDNSResponder's cache is flushed after the routes change on `vpn start` and
+  `vpn stop`, so a stale negative entry cannot outlive the tunnel.
+- The tunnel is launched through `launchctl submit -l com.usproxy.vpn` instead of
+  `openvpn --daemon` inside the `osascript` admin shell. macOS tears down the
+  transient launchd coalition of `do shell script` seconds after `us-proxy`
+  exits, which silently killed the tunnel; the launchd job outlives it.
+- `vpn start` rolls the tunnel back when the egress verdict is not the target
+  country (including a verdict it could not obtain), writing
+  `running: false` and an error the CLI prints, instead of leaving a hijacked
+  tunnel up. The rollback removes the `com.usproxy.vpn` launchd job, kills the
+  pid and flushes DNS rather than only signalling through the management
+  socket, so a rolled-back tunnel cannot be respawned by launchd and reinstall
+  its routes after `vpn.state` says down.
+- An already-running tunnel is egress-verified instead of trusted: a leftover
+  `AUTH_FAILED` restart loop used to be reported `RUNNING` while the host still
+  exited through its own IP, so `vpn start` now runs the same verdict and rolls
+  the tunnel back when it is not the target country.
+- A management-socket stop now removes the launchd job before it can respawn
+  OpenVPN under the same config: the stop re-checks the pid after the socket
+  SIGTERM, falls back to `launchctl remove` plus the kill and DNS flush when the
+  tunnel is still there, and clears the pid file so a stale pid cannot
+  short-circuit the next `vpn start`.
+- The generated profile sets `connect-retry-max 1`, so OpenVPN tries each
+  `remote` entry once instead of retrying a relay that answers `AUTH_FAILED`
+  (VPNGate's session cap) forever. The restart loop it used to enter never
+  advanced to the next remote, and the default server set is now eight remotes
+  so walking past a bad relay still leaves options.
+
+### Changed
+
+- The generated profile sets `tun-mtu 1400` and `mssfix 1400`.
+- Egress is verified with a DNS-free probe of `https://1.1.1.1/cdn-cgi/trace`
+  first (`geo.trace_lookup`), falling back to the geolocation providers when the
+  tunnel does not carry it. The probe deliberately leaves through the tunnel.
+- DNS leaves the tunnel in plaintext by design: queries go to the host's own
+  resolvers outside `utun`, so they are not tunnelled and are visible to the
+  local network, as documented in the README.
+
+## [1.2.2] - 2026-11-12
+
+### Changed
+
+- `vpngate.fetch_servers` merges VPNGate mirror-pool rows when the primary CSV
+  yields fewer than six relays for the requested country, keeping the live
+  primary CSV servers ahead of the historical mirror-pool servers even when a
+  mirror row scores higher.
+
+### Fixed
+
+- `vpn start` no longer lets a relay-pushed `dhcp-option DNS` clobber macOS DNS:
+  the generated profile ignores pushed DNS and disables OpenVPN's `dns-updown`
+  hook.
+- The profile now carries `auth-retry nointeract` and `connect-timeout 10`, so
+  OpenVPN fails over to the next `remote` on `AUTH_FAILED` or a stalled
+  handshake instead of exiting the daemon.
+- The profile writes `management <socket> unix` and the ownership step chowns
+  the management socket back to the user alongside the pid/log files.
+- `vpn start` probes each candidate endpoint (TCP connect / UDP OpenVPN
+  hard-reset) and demotes servers recorded in `vpn.state`'s `bad_servers`, so a
+  previously blackholed relay is not retried first.
+- A tunnel whose egress verdict is not US is recorded in `bad_servers` and
+  stopped through the management socket, so it cannot keep hijacking the
+  default route.
+
+## [1.2.1] - 2026-11-12
+
+### Added
+
+- VPNGate mirror-pool fallback (`fetch_mirror_pool_servers`): when the primary
+  CSV has zero OpenVPN relays for the selected country, servers are read from
+  the `vpngate-list-mirror` JSON pool (index plus per-config documents) with
+  reachability filtering.
+- Empty-country guidance in `vpn list` / `vpn start`: countries without OpenVPN
+  relays (such as `SG`) now print the currently active VPNGate countries and the
+  Tor / HTTP proxy pool commands that work without OpenVPN.
+
+### Fixed
+
+- Non-US proxy pools now verify each candidate's egress country (via
+  `geo.get_geo`) and drop mislabeled IPs; the check is skipped when explicit
+  `sources`/`fetcher` are supplied so tests and custom sources stay offline.
+
+## [1.2.0] - 2026-11-12
+
+### Added
+
+- Multi-country egress selection: `--country` / `-c` (ISO alpha-2 code, name or
+  alias) on `start`, `test`, `pool list`, `pool refresh`, `vpngate list`,
+  `vpngate export`, `vpn list`, `vpn start`, `vpn status`, `vpn rotate` and
+  `tor start`, defaulting to `US` when unset.
+- `us-proxy countries [--live]` lists the selectable countries and their
+  aliases (`--live` also queries VPNGate for countries with active relays);
+  `vpngate countries` and `vpn countries` give the live VPNGate list.
+- Country resolution helpers (`SUPPORTED_COUNTRIES`, `COUNTRY_ALIASES`,
+  `normalize_country`, `country_name`, `list_supported_countries`,
+  `is_country_ip`) and country-aware backends: the proxy pool, Tor exit pinning
+  (`--ExitNodes {sg}`), VPNGate filtering and the VPN tunnel's egress
+  verification all follow the selected country.
+- `get_servers`, `list_available_countries` (VPNGate) and `proxyscrape_url`,
+  `geonode_url` (pool) expand the public surface.
+
+## [1.1.0] - 2026-11-12
+
+### Added
+
+- macOS system-proxy integration (`mac on|off|status`).
+- Verified US proxy pool with multi-source scraping, async health checks, failure tolerance (`max_failures`), and automatic replenishment.
+- Tor US-exit backend (`tor start|stop|status`).
+- Free VPNGate + OpenVPN US tunnel backend (`vpn list|start|stop|status|rotate`) with merged multi-remote profiles and OpenVPN-managed reconnection.
+
+### Fixed
+
+- Daemon mode now forwards `--pool-size`.
+- Monosans source now enforces HTTP + US only.
+- `test` and `mac on` resolve the active port from running state instead of assuming 8080.
+- Active network service detection now prefers a real physical interface when the default route is a virtual `utun*` device.
+- OpenVPN profile building skips unusable VPNGate candidates instead of aborting the whole start.
+- CRLF-encoded VPNGate configs now parse (inline `<ca>/<cert>/<key>` blocks were previously missed).
+
+## [1.0.0] - 2026-11-12
+
+### Added
+
+- Local HTTP/HTTPS forward proxy.
+- Free US proxy pool.
+- Public IP and geolocation (US) checks.
+- VPNGate server listing and OpenVPN profile export.
+- Command-line interface (`us-proxy`).
+- Test suite.
