@@ -380,15 +380,45 @@
     }
   }
 
-  async function reconcileStatus(fallbackError) {
-    try {
-      await new Promise((r) => setTimeout(r, 1200));
-      state.status = await api("/api/status");
-      if (state.status.error) showError(state.status.error);
-      else if (state.status.running) showError("");
-      else if (fallbackError) showError(fallbackError);
-    } catch (_) {
+  async function reconcileStatus(fallbackError, expectedRunning = null) {
+    const delays = [900, 1200, 1500, 2000, 2500];
+    let gotStatus = false;
+    for (let i = 0; i < delays.length; i += 1) {
+      await new Promise((r) => setTimeout(r, delays[i]));
+      try {
+        state.status = await api("/api/status");
+        gotStatus = true;
+        renderStatus();
+        // If a connect/rotate is still running on the gateway, keep polling until settled.
+        if (state.status.connecting) {
+          const deadline = Date.now() + 35000;
+          while (state.status.connecting && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 1200));
+            try {
+              state.status = await api("/api/status");
+              renderStatus();
+            } catch (_) {}
+          }
+        }
+        break;
+      } catch (_) {
+        // Route switches (eth0 <-> tun0) briefly rebind Tailscale; retry quietly.
+      }
+    }
+    if (!gotStatus) {
       if (fallbackError) showError(fallbackError);
+      return;
+    }
+    if (state.status.error) {
+      showError(state.status.error);
+    } else if (expectedRunning === false && !state.status.running) {
+      showError("");
+    } else if (expectedRunning === true && state.status.running) {
+      showError("");
+    } else if (expectedRunning === null) {
+      showError("");
+    } else if (fallbackError) {
+      showError(fallbackError);
     }
   }
 
@@ -413,7 +443,7 @@
       state.status = res;
       if (res.error) showError(res.error);
     } catch (err) {
-      await reconcileStatus(err.message);
+      await reconcileStatus(err.message, true);
     } finally {
       state.busy = false;
       renderStatus();
@@ -427,9 +457,15 @@
     showError("");
     renderStatus();
     try {
-      state.status = await api("/api/disconnect", { method: "POST", body: "{}" });
+      state.status = await api("/api/disconnect", {
+        method: "POST",
+        body: JSON.stringify({ async: true }),
+      });
+      renderStatus();
+      // Give the gateway ~600ms to finish tearing down tun0 cleanly, then sync status.
+      await reconcileStatus("", false);
     } catch (err) {
-      await reconcileStatus(err.message);
+      await reconcileStatus(err.message, false);
     } finally {
       state.busy = false;
       renderStatus();
@@ -447,7 +483,7 @@
       state.status = res;
       if (res.error) showError(res.error);
     } catch (err) {
-      await reconcileStatus(err.message);
+      await reconcileStatus(err.message, true);
     } finally {
       state.busy = false;
       renderStatus();

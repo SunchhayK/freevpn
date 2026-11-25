@@ -186,12 +186,18 @@ class LinuxVpnGateway:
         egress_probe: Optional[Callable[[], geo.GeoInfo]] = None,
         openvpn_bin: str = "/usr/sbin/openvpn",
         killswitch: bool = True,
+        resolv_conf_path: Optional[str | Path] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
         self.ts_dir = self.data_dir / "tailscale"
         self.ovpn_dir = self.data_dir / "openvpn"
         self.cache_dir = self.data_dir / "cache"
+        self.resolv_conf_path: Optional[Path] = (
+            Path(resolv_conf_path)
+            if resolv_conf_path is not None
+            else (Path("/etc/resolv.conf") if runner is _default_runner else None)
+        )
         self.wg_port = int(wg_port)
         self.wg_lan_host = wg_lan_host.strip()
         self.wg_public_host = wg_public_host.strip()
@@ -290,17 +296,39 @@ class LinuxVpnGateway:
     # -- bootstrap: policy routing, WireGuard, firewall ----------------------
 
     def bootstrap(self) -> Dict[str, Any]:
-        """Initialize policy routing, WireGuard, Tailscale daemon, and firewall."""
+        """Initialize DNS, policy routing, WireGuard, Tailscale daemon, and firewall."""
         with self._lock:
             self.wg_dir.mkdir(parents=True, exist_ok=True)
             self.ts_dir.mkdir(parents=True, exist_ok=True)
             self.ovpn_dir.mkdir(parents=True, exist_ok=True)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self._configure_resolv_conf()
             self._setup_policy_routing()
             self._ensure_wireguard()
             self._ensure_tailscale()
             self._apply_firewall(vpn_running=self._is_openvpn_running())
             return self.status(check_egress=False)
+
+    def _configure_resolv_conf(self) -> None:
+        """Replace Docker's 127.0.0.11 host-leaking stub with direct public DNS.
+
+        Tailscale's Exit Node DNS forwarder reads /etc/resolv.conf. Leaving
+        127.0.0.11 causes Docker's host resolver to resolve client DNS outside
+        tun0 (leaking the home ISP location). Pointing directly to 1.1.1.1 and
+        9.9.9.9 lets our policy rules route DNS queries through tun0.
+        """
+        if self.resolv_conf_path is None:
+            return
+        content = (
+            "# Managed by FreeVPN gateway so Tailscale Exit Node DNS routes via tun0\n"
+            "nameserver 1.1.1.1\n"
+            "nameserver 9.9.9.9\n"
+            "options edns0\n"
+        )
+        try:
+            self.resolv_conf_path.write_text(content, encoding="utf-8")
+        except OSError:
+            pass
 
     def _setup_policy_routing(self) -> None:
         """Keep eth0 replies and Tailscale outer sockets on eth0 when tun0 is default."""
@@ -333,6 +361,28 @@ class LinuxVpnGateway:
                     self._eth_if,
                     "table",
                     ETH_POLICY_TABLE,
+                ]
+            )
+        # Route UDP/TCP port 53 (including Tailscale Exit Node DNS forwarder
+        # sockets that carry fwmark 0x80000) via the main table so DNS follows
+        # tun0 whenever OpenVPN is connected and never leaks via eth0.
+        for proto, prio in (("udp", "80"), ("tcp", "81")):
+            self._runner(
+                ["ip", "rule", "del", "ipproto", proto, "dport", "53", "table", "main"]
+            )
+            self._runner(
+                [
+                    "ip",
+                    "rule",
+                    "add",
+                    "ipproto",
+                    proto,
+                    "dport",
+                    "53",
+                    "table",
+                    "main",
+                    "priority",
+                    prio,
                 ]
             )
         # Keep Tailscale's own control/DERP/WireGuard sockets (fwmark 0x80000)
@@ -689,6 +739,26 @@ class LinuxVpnGateway:
             ]
         )
 
+        # Block IPv6 forwarding from clients (OpenVPN relays are IPv4-only).
+        # Returning icmp6-adm-prohibited makes iOS Happy Eyeballs fall back to
+        # IPv4 over tun0 immediately instead of stalling on IPv6 timeouts.
+        self._runner(["ip6tables", "-P", "FORWARD", "DROP"])
+        self._runner(["ip6tables", "-F", "FORWARD"])
+        for client_if in CLIENT_INTERFACES:
+            self._runner(
+                [
+                    "ip6tables",
+                    "-A",
+                    "FORWARD",
+                    "-i",
+                    client_if,
+                    "-j",
+                    "REJECT",
+                    "--reject-with",
+                    "icmp6-adm-prohibited",
+                ]
+            )
+
         # Allow client -> eth0 passthrough when VPN is intentionally disconnected
         # OR when the kill switch is disabled. Only block client -> eth0 when the
         # kill switch is armed AND OpenVPN is connecting/switching or crashed
@@ -982,12 +1052,12 @@ class LinuxVpnGateway:
                     f"dev {TUN_INTERFACE}",
                     "dev-type tun",
                     "tun-mtu 1400",
-                    "mssfix 1400",
+                    "mssfix 1360",
                     "nobind",
                     "persist-tun",
                     "resolv-retry infinite",
-                    "ping 10",
-                    "ping-restart 60",
+                    "ping 5",
+                    "ping-restart 20",
                     "data-ciphers AES-128-CBC",
                     "data-ciphers-fallback AES-128-CBC",
                     "auth SHA1",
@@ -1000,11 +1070,12 @@ class LinuxVpnGateway:
                     "client",
                     f"dev {TUN_INTERFACE}",
                     "dev-type tun",
+                    "mssfix 1360",
                     "nobind",
                     "persist-tun",
                     "resolv-retry infinite",
-                    "ping 10",
-                    "ping-restart 60",
+                    "ping 5",
+                    "ping-restart 20",
                 ]
             )
             lines.extend(_preserved_directives(primary_cfg))
@@ -1275,6 +1346,44 @@ class LinuxVpnGateway:
                 )
                 self._save_state()
             return self.status(check_egress=False)
+
+    def disconnect_async(self, *, delay: float = 0.25) -> Dict[str, Any]:
+        """Return clean disconnected status immediately, then stop OpenVPN.
+
+        When the user taps Disconnect from their iPhone while routing through
+        tun0 -> Cloudflare Tunnel -> this gateway, tearing down tun0 before
+        flushing the HTTP 200 response severs the response TCP socket and
+        triggers a spurious network error in Safari. Delaying the OpenVPN
+        teardown by ~250ms lets the HTTP response arrive cleanly first.
+        """
+        with self._lock:
+            self._user_disconnected = True
+            self._apply_firewall(vpn_running=False)
+            self._state.update(
+                {
+                    "running": False,
+                    "connecting": False,
+                    "status_detail": "",
+                    "ip": "",
+                    "city": "",
+                    "egress": EGRESS_DOWN,
+                    "connected_at": None,
+                    "error": None,
+                }
+            )
+            snapshot = self.status(check_egress=False)
+            snapshot["running"] = False
+            snapshot["egress"] = EGRESS_DOWN
+            snapshot["ip"] = ""
+            snapshot["tunnel_if"] = ""
+
+        def _worker() -> None:
+            if delay > 0:
+                time.sleep(delay)
+            self.disconnect()
+
+        threading.Thread(target=_worker, name="freevpn-disconnect", daemon=True).start()
+        return snapshot
 
     def rotate(
         self,

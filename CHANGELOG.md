@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.2] - 2026-11-25
+
+### Fixed
+
+- Fixed Tailscale Exit Node DNS leaks through Docker's host resolver (`127.0.0.11`): `LinuxVpnGateway.bootstrap()` now writes public resolvers (`1.1.1.1`, `9.9.9.9`) directly to `/etc/resolv.conf` before starting `tailscaled`, and adds `ip rule` priority `80`/`81` (`ipproto udp|tcp dport 53 table main`) ahead of Tailscale's `fwmark` bypass rule (`90`) so Exit Node DNS lookups route through `tun0` while VPN is active.
+- Hardened IPv6 forwarding (`ip6tables -P FORWARD DROP` + `REJECT --reject-with icmp6-adm-prohibited` for `wg0` and `tailscale0`) to prevent IPv6 leaks and eliminate iOS Happy-Eyeballs IPv6 timeout stalls.
+- Tightened OpenVPN keepalive/MTU (`ping 5`, `ping-restart 20`, `mssfix 1360`) for faster recovery when a free relay drops and cleaner encapsulation over CGNAT.
+- Fixed disconnect throwing `Load failed` on iPhone when using `freevpn-gateway` as Exit Node via Cloudflare Tunnel: added asynchronous `disconnect_async()` (flushes HTTP `200 OK` before tearing down `tun0`) and upgraded `app.js` `reconcileStatus()` to retry across brief Tailscale link rebinds and clear transient network errors once the target state is reached.
+
 ## [2.5.1] - 2026-11-25
 
 ### Fixed

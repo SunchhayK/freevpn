@@ -101,6 +101,7 @@ class TestLinuxVpnGateway(unittest.TestCase):
     def test_bootstrap_wireguard_routing_firewall_and_connect_disconnect(self):
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "openvpn" / "openvpn.pid"
+            resolv_file = Path(tmp) / "resolv.conf"
             runner = FakeRunner(pid_file)
             gw = linux_gateway.LinuxVpnGateway(
                 data_dir=tmp,
@@ -108,6 +109,7 @@ class TestLinuxVpnGateway(unittest.TestCase):
                 wg_lan_host="192.168.18.57",
                 wg_public_host="103.206.79.2",
                 runner=runner,
+                resolv_conf_path=resolv_file,
                 geo_lookup=lambda **kw: geo.GeoInfo(
                     ip="198.51.100.10", country="United States", country_code="US", city="NYC"
                 ),
@@ -115,8 +117,17 @@ class TestLinuxVpnGateway(unittest.TestCase):
             st = gw.bootstrap()
             self.assertTrue(st["wg_ready"])
             self.assertTrue(st["killswitch"])
+            self.assertIn("nameserver 1.1.1.1", resolv_file.read_text(encoding="utf-8"))
             self.assertIn(
                 ["ip", "route", "replace", "default", "via", "172.20.0.1", "dev", "eth0", "table", "100"],
+                runner.commands,
+            )
+            self.assertIn(
+                ["ip", "rule", "add", "ipproto", "udp", "dport", "53", "table", "main", "priority", "80"],
+                runner.commands,
+            )
+            self.assertIn(
+                ["ip", "rule", "add", "ipproto", "tcp", "dport", "53", "table", "main", "priority", "81"],
                 runner.commands,
             )
             self.assertIn(
@@ -128,6 +139,21 @@ class TestLinuxVpnGateway(unittest.TestCase):
                 runner.commands,
             )
             self.assertIn(["iptables", "-P", "FORWARD", "DROP"], runner.commands)
+            self.assertIn(["ip6tables", "-P", "FORWARD", "DROP"], runner.commands)
+            self.assertIn(
+                [
+                    "ip6tables",
+                    "-A",
+                    "FORWARD",
+                    "-i",
+                    "tailscale0",
+                    "-j",
+                    "REJECT",
+                    "--reject-with",
+                    "icmp6-adm-prohibited",
+                ],
+                runner.commands,
+            )
             self.assertIn(
                 ["iptables", "-A", "FORWARD", "-i", "tailscale0", "-o", "tun0", "-j", "ACCEPT"],
                 runner.commands,

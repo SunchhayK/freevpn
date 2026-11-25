@@ -176,7 +176,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(res)
             elif path == "/api/disconnect":
-                self._send_json(gw.disconnect())
+                if body.get("async"):
+                    self._send_json(gw.disconnect_async())
+                else:
+                    self._send_json(gw.disconnect())
             elif path == "/api/rotate":
                 res = gw.rotate(
                     country=body.get("country") or None,
