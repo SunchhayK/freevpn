@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.0] - 2026-11-25
+
+### Added
+
+- Built-in **Tailscale Exit Node** support inside the `freevpn-gateway` Docker container (`Dockerfile` copies official `tailscale`/`tailscaled`, `docker-compose.yml` configures `1.1.1.1`/`9.9.9.9` DNS, and `us_proxy/linux_gateway.py` starts `tailscaled` with persisted state under `/data/tailscale/`, pins Tailscale outer traffic `fwmark 0x80000/0x80000` to `eth0` table `100`, and routes `tailscale0` client traffic through `tun0` with Kill Switch protection).
+- Tailscale API endpoints (`GET /api/tailscale/status`, `POST /api/tailscale/up`, `POST /api/tailscale/logout`) and a tabbed **iPhone Setup** modal in `us_proxy/web_ui/` featuring **Tailscale (Anywhere / CGNAT)** one-tap login alongside **WireGuard (Home Wi-Fi)**.
+
 ## [2.4.2] - 2026-11-25
 
 ### Fixed

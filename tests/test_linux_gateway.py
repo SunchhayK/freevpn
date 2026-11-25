@@ -48,6 +48,24 @@ class FakeRunner:
             return subprocess.CompletedProcess(
                 cmd, 0, "priv\tpub\t51820\toff\npeer\tpsk\t1.1.1.1:1234\t10.66.66.2/32\t0\t100\t200\t25\n", ""
             )
+        if cmd[0] == "tailscale" and "status" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                json.dumps(
+                    {
+                        "BackendState": "NeedsLogin",
+                        "AuthURL": "https://login.tailscale.com/a/test123",
+                        "Self": {"HostName": "freevpn-gateway", "TailscaleIPs": []},
+                        "Peer": {},
+                    }
+                ),
+                "",
+            )
+        if cmd[0] == "tailscale" and "up" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, "", "To authenticate, visit:\n\thttps://login.tailscale.com/a/test123\n"
+            )
         if cmd[:3] == ["ip", "link", "show"]:
             return subprocess.CompletedProcess(cmd, 0 if self.tun_up else 1, "", "")
         if cmd[0].endswith("openvpn"):
@@ -102,10 +120,23 @@ class TestLinuxVpnGateway(unittest.TestCase):
                 runner.commands,
             )
             self.assertIn(
+                ["ip", "rule", "add", "fwmark", "0x80000/0x80000", "table", "100", "priority", "90"],
+                runner.commands,
+            )
+            self.assertIn(
                 ["ip", "rule", "add", "from", "172.20.0.2", "table", "100", "priority", "100"],
                 runner.commands,
             )
             self.assertIn(["iptables", "-P", "FORWARD", "DROP"], runner.commands)
+            self.assertIn(
+                ["iptables", "-A", "FORWARD", "-i", "tailscale0", "-o", "tun0", "-j", "ACCEPT"],
+                runner.commands,
+            )
+
+            ts_up = gw.tailscale_up()
+            self.assertTrue(ts_up["ok"])
+            self.assertEqual(ts_up["ts_auth_url"], "https://login.tailscale.com/a/test123")
+            self.assertTrue(ts_up["ts_auth_qr_svg"].startswith("<svg "))
 
             wg_cfg = gw.render_client_config()
             self.assertTrue(wg_cfg["ok"])

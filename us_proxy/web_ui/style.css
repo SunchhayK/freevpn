@@ -633,6 +633,37 @@ html, body {
   color: var(--emerald);
 }
 
+.setup-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding: 4px;
+  background: var(--card-elev);
+  border-radius: 10px;
+}
+
+.tab-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-sec);
+  font-size: 12px;
+  font-weight: 700;
+  padding: 7px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.tab-btn.active {
+  background: var(--emerald);
+  color: #062116;
+}
+
+.inline-link {
+  color: var(--cyan);
+  text-decoration: underline;
+}
+
 .steps {
   margin: 0 0 12px;
   padding-left: 20px;

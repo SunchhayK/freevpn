@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="stylesheet" href="/style.css?v=2.4.2">
+  <link rel="stylesheet" href="/style.css?v=2.5.0">
 </head>
 <body>
   <div class="app">
@@ -107,48 +107,72 @@
         <span class="toggle-track"><span class="toggle-thumb"></span></span>
         <span class="toggle-label">Kill Switch</span>
       </label>
-      <button class="setup-link" id="footerSetupBtn">iPhone WireGuard QR</button>
+      <button class="setup-link" id="footerSetupBtn">iPhone Setup</button>
     </footer>
   </div>
 
   <div class="modal-backdrop" id="setupModal" hidden>
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2>iPhone WireGuard Setup</h2>
+        <h2>iPhone Setup</h2>
         <button class="close-x" id="closeSetupBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div class="wg-live-banner" id="wgLiveBanner">Waiting for iPhone WireGuard connection...</div>
-
-        <ol class="steps">
-          <li>Install the free <strong>WireGuard</strong> app from the App Store.</li>
-          <li>Pick an endpoint (use <strong>Home Wi-Fi</strong> on Wi-Fi; for cellular, port-forward UDP <code>51820</code> or use a <code>playit.gg</code> UDP address):</li>
-        </ol>
-
-        <div class="preset-row" id="endpointPresets"></div>
-
-        <div class="custom-endpoint">
-          <input id="customEndpointInput" type="text" placeholder="host:51820 (e.g. 192.168.18.57:51820)">
-          <button class="chip-btn" id="applyEndpointBtn">Update QR</button>
+        <div class="setup-tabs">
+          <button class="tab-btn active" id="tabTailscale" type="button">Tailscale (Anywhere)</button>
+          <button class="tab-btn" id="tabWireguard" type="button">WireGuard (Wi-Fi)</button>
         </div>
 
-        <div class="qr-box" id="qrBox">
-          <div class="empty-msg">Generating QR code...</div>
+        <div id="panelTailscale">
+          <div class="wg-live-banner" id="tsLiveBanner">Checking Tailscale status...</div>
+
+          <ol class="steps">
+            <li>Tap <strong>Connect Tailscale</strong> below and sign in to your Tailscale account.</li>
+            <li>In <a class="inline-link" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale Admin Console</a>, open <strong>freevpn-gateway</strong> → <strong>Edit route settings</strong> → enable <strong>Use as exit node</strong>.</li>
+            <li>In the free <strong>Tailscale</strong> iOS app, select <strong>Exit Node → freevpn-gateway</strong> and turn Tailscale ON. Works anywhere on 4G/5G/Wi-Fi behind CGNAT.</li>
+          </ol>
+
+          <div class="modal-actions">
+            <button class="primary-btn" id="tsConnectBtn" type="button">Connect Tailscale</button>
+            <button class="secondary-btn" id="tsRefreshBtn" type="button">Refresh Status</button>
+          </div>
+
+          <div id="tsAuthBox" hidden>
+            <div class="modal-actions">
+              <a class="primary-btn" id="tsAuthLink" href="#" target="_blank" rel="noopener">Open Tailscale Sign-In</a>
+            </div>
+            <div class="qr-box" id="tsQrBox"></div>
+          </div>
         </div>
 
-        <div class="modal-actions">
-          <a class="primary-btn" id="downloadConfBtn" href="/api/wireguard/config?download=1">Download .conf</a>
-          <button class="secondary-btn" id="copyConfBtn">Copy Config</button>
-        </div>
+        <div id="panelWireguard" hidden>
+          <div class="wg-live-banner" id="wgLiveBanner">Waiting for iPhone WireGuard handshake...</div>
 
-        <p class="hint">
-          In WireGuard, tap <strong>+</strong> → <strong>Create from QR code</strong> (or import <code>.conf</code>) and turn the tunnel ON.
-          Note: iOS only allows one VPN at a time, so do not use a Tailscale IP as the WireGuard endpoint.
-        </p>
+          <ol class="steps">
+            <li>Install the free <strong>WireGuard</strong> app from the App Store.</li>
+            <li>Use <strong>Home Wi-Fi</strong> while on LAN, or enter a port-forwarded / <code>playit.gg</code> UDP endpoint:</li>
+          </ol>
+
+          <div class="preset-row" id="endpointPresets"></div>
+
+          <div class="custom-endpoint">
+            <input id="customEndpointInput" type="text" placeholder="host:51820 (e.g. 192.168.18.57:51820)">
+            <button class="chip-btn" id="applyEndpointBtn">Update QR</button>
+          </div>
+
+          <div class="qr-box" id="qrBox">
+            <div class="empty-msg">Generating QR code...</div>
+          </div>
+
+          <div class="modal-actions">
+            <a class="primary-btn" id="downloadConfBtn" href="/api/wireguard/config?download=1">Download .conf</a>
+            <button class="secondary-btn" id="copyConfBtn">Copy Config</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
 
-  <script src="/app.js?v=2.4.2"></script>
+  <script src="/app.js?v=2.5.0"></script>
 </body>
 </html>

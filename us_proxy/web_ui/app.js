@@ -201,8 +201,17 @@
     $("ksPill").className = "pill" + (ks ? " ok" : "");
 
     const wgConnected = Boolean(st.wg_peer_connected);
-    $("wgPill").textContent = wgConnected ? "iPhone Tunnel: ON" : "iPhone Tunnel: Setup";
-    $("wgPill").className = "pill pill-btn" + (wgConnected ? " ok" : "");
+    const tsRunning = Boolean(st.ts_running);
+    if (tsRunning) {
+      $("wgPill").textContent = "Tailscale Exit: ON";
+      $("wgPill").className = "pill pill-btn ok";
+    } else if (wgConnected) {
+      $("wgPill").textContent = "WireGuard: ON";
+      $("wgPill").className = "pill pill-btn ok";
+    } else {
+      $("wgPill").textContent = "iPhone Tunnel: Setup";
+      $("wgPill").className = "pill pill-btn";
+    }
 
     const wgBanner = $("wgLiveBanner");
     if (wgBanner) {
@@ -554,13 +563,78 @@
     }
   };
 
+  function renderTailscale(ts) {
+    const banner = $("tsLiveBanner");
+    const authBox = $("tsAuthBox");
+    const connectBtn = $("tsConnectBtn");
+    if (!ts || !ts.ts_installed) {
+      banner.textContent = "Tailscale binary not found in container.";
+      banner.className = "wg-live-banner";
+      authBox.hidden = true;
+      return;
+    }
+    if (ts.ts_running) {
+      const ip = ts.ts_ip ? ` (${ts.ts_ip})` : "";
+      banner.textContent = `Tailscale Exit Node Online: ${ts.ts_hostname || "freevpn-gateway"}${ip}`;
+      banner.className = "wg-live-banner connected";
+      connectBtn.textContent = "Re-apply Exit Node";
+      authBox.hidden = true;
+    } else if (ts.ts_auth_url) {
+      banner.textContent = "Sign in to link freevpn-gateway to your Tailscale account:";
+      banner.className = "wg-live-banner";
+      connectBtn.textContent = "Connect Tailscale";
+      $("tsAuthLink").href = ts.ts_auth_url;
+      $("tsQrBox").innerHTML = ts.ts_auth_qr_svg || "";
+      authBox.hidden = false;
+    } else {
+      banner.textContent = ts.ts_error || `Tailscale state: ${ts.ts_state || "NeedsLogin"}`;
+      banner.className = "wg-live-banner";
+      connectBtn.textContent = "Connect Tailscale";
+      authBox.hidden = true;
+    }
+  }
+
+  async function loadTailscaleStatus() {
+    try {
+      const ts = await api("/api/tailscale/status");
+      renderTailscale(ts);
+    } catch (err) {
+      $("tsLiveBanner").textContent = err.message;
+    }
+  }
+
+  function switchSetupTab(tab) {
+    const isTs = tab === "tailscale";
+    $("tabTailscale").className = "tab-btn" + (isTs ? " active" : "");
+    $("tabWireguard").className = "tab-btn" + (!isTs ? " active" : "");
+    $("panelTailscale").hidden = !isTs;
+    $("panelWireguard").hidden = isTs;
+    if (isTs) loadTailscaleStatus();
+    else loadWireGuardConfig();
+  }
+
   function openSetup() {
     $("setupModal").hidden = false;
-    loadWireGuardConfig();
+    switchSetupTab("tailscale");
   }
   $("setupBtn").onclick = openSetup;
   $("footerSetupBtn").onclick = openSetup;
   $("wgPill").onclick = openSetup;
+  $("tabTailscale").onclick = () => switchSetupTab("tailscale");
+  $("tabWireguard").onclick = () => switchSetupTab("wireguard");
+  $("tsRefreshBtn").onclick = loadTailscaleStatus;
+  $("tsConnectBtn").onclick = async () => {
+    $("tsConnectBtn").disabled = true;
+    $("tsConnectBtn").textContent = "Starting...";
+    try {
+      const ts = await api("/api/tailscale/up", { method: "POST", body: "{}" });
+      renderTailscale(ts);
+    } catch (err) {
+      $("tsLiveBanner").textContent = err.message;
+    } finally {
+      $("tsConnectBtn").disabled = false;
+    }
+  };
   $("closeSetupBtn").onclick = () => { $("setupModal").hidden = true; };
   $("setupModal").onclick = (e) => {
     if (e.target === $("setupModal")) $("setupModal").hidden = true;

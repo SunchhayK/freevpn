@@ -18,6 +18,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import threading
@@ -58,6 +59,11 @@ WG_SERVER_IP = "10.66.66.1"
 WG_CLIENT_IP = "10.66.66.2"
 WG_DEFAULT_PORT = 51820
 WG_MTU = 1360
+TS_INTERFACE = "tailscale0"
+TS_SOCKET = "/var/run/tailscale/tailscaled.sock"
+TS_FWMARK = "0x80000/0x80000"
+TS_DEFAULT_HOSTNAME = "freevpn-gateway"
+CLIENT_INTERFACES = (WG_INTERFACE, TS_INTERFACE)
 TUN_INTERFACE = "tun0"
 ETH_POLICY_TABLE = "100"
 CONNECT_TIMEOUT = 35.0
@@ -174,6 +180,7 @@ class LinuxVpnGateway:
         wg_lan_host: str = "",
         wg_public_host: str = "",
         wg_tailscale_host: str = "",
+        ts_hostname: str = TS_DEFAULT_HOSTNAME,
         runner: CommandRunner = _default_runner,
         geo_lookup: Optional[Callable[..., geo.GeoInfo]] = None,
         egress_probe: Optional[Callable[[], geo.GeoInfo]] = None,
@@ -182,12 +189,16 @@ class LinuxVpnGateway:
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
+        self.ts_dir = self.data_dir / "tailscale"
         self.ovpn_dir = self.data_dir / "openvpn"
         self.cache_dir = self.data_dir / "cache"
         self.wg_port = int(wg_port)
         self.wg_lan_host = wg_lan_host.strip()
         self.wg_public_host = wg_public_host.strip()
         self.wg_tailscale_host = wg_tailscale_host.strip()
+        self.ts_hostname = (ts_hostname or TS_DEFAULT_HOSTNAME).strip()
+        self._ts_proc: Optional[subprocess.Popen[Any]] = None
+        self._ts_auth_url: str = ""
         self._runner = runner
         self._geo_lookup = geo_lookup or geo.get_geo
         self._egress_probe = (
@@ -279,25 +290,27 @@ class LinuxVpnGateway:
     # -- bootstrap: policy routing, WireGuard, firewall ----------------------
 
     def bootstrap(self) -> Dict[str, Any]:
-        """Initialize container policy routing, WireGuard server, and firewall."""
+        """Initialize policy routing, WireGuard, Tailscale daemon, and firewall."""
         with self._lock:
             self.wg_dir.mkdir(parents=True, exist_ok=True)
+            self.ts_dir.mkdir(parents=True, exist_ok=True)
             self.ovpn_dir.mkdir(parents=True, exist_ok=True)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
             self._setup_policy_routing()
             self._ensure_wireguard()
+            self._ensure_tailscale()
             self._apply_firewall(vpn_running=self._is_openvpn_running())
             return self.status(check_egress=False)
 
     def _setup_policy_routing(self) -> None:
-        """Keep replies to eth0 (WireGuard + Web UI) on eth0 even when tun0 is default."""
+        """Keep eth0 replies and Tailscale outer sockets on eth0 when tun0 is default."""
         route_res = self._runner(["ip", "-4", "route", "show", "default"])
         for line in (route_res.stdout or "").splitlines():
             parts = line.split()
             if "via" in parts and "dev" in parts:
                 gw = parts[parts.index("via") + 1]
                 dev = parts[parts.index("dev") + 1]
-                if dev != TUN_INTERFACE and dev != WG_INTERFACE:
+                if dev not in (TUN_INTERFACE, WG_INTERFACE, TS_INTERFACE):
                     self._eth_gw = gw
                     self._eth_if = dev
                     break
@@ -322,6 +335,24 @@ class LinuxVpnGateway:
                     ETH_POLICY_TABLE,
                 ]
             )
+        # Keep Tailscale's own control/DERP/WireGuard sockets (fwmark 0x80000)
+        # routed out eth0 so switching OpenVPN countries never drops Tailscale.
+        self._runner(
+            ["ip", "rule", "del", "fwmark", TS_FWMARK, "table", ETH_POLICY_TABLE]
+        )
+        self._runner(
+            [
+                "ip",
+                "rule",
+                "add",
+                "fwmark",
+                TS_FWMARK,
+                "table",
+                ETH_POLICY_TABLE,
+                "priority",
+                "90",
+            ]
+        )
         if self._eth_ip:
             self._runner(
                 ["ip", "rule", "del", "from", self._eth_ip, "table", ETH_POLICY_TABLE]
@@ -339,6 +370,180 @@ class LinuxVpnGateway:
                     "100",
                 ]
             )
+
+    def _ensure_tailscale(self) -> None:
+        """Start tailscaled inside the container when installed (no-op if absent)."""
+        if self._runner is not _default_runner:
+            return
+        ts_daemon = shutil.which("tailscaled")
+        if not ts_daemon:
+            return
+        if self._ts_proc is not None and self._ts_proc.poll() is None:
+            return
+        self.ts_dir.mkdir(parents=True, exist_ok=True)
+        Path(TS_SOCKET).parent.mkdir(parents=True, exist_ok=True)
+        log_fp = open(self.ts_dir / "tailscaled.log", "ab")
+        try:
+            self._ts_proc = subprocess.Popen(
+                [
+                    ts_daemon,
+                    f"--state={self.ts_dir / 'tailscaled.state'}",
+                    f"--socket={TS_SOCKET}",
+                    f"--tun={TS_INTERFACE}",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=log_fp,
+                close_fds=True,
+                start_new_session=True,
+            )
+        finally:
+            log_fp.close()
+
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if Path(TS_SOCKET).exists():
+                break
+            time.sleep(0.2)
+
+        # If already authenticated from persisted state, ensure exit node flags stay applied.
+        st = self.tailscale_status()
+        if st.get("ts_state") == "Running":
+            self._runner(
+                [
+                    "tailscale",
+                    f"--socket={TS_SOCKET}",
+                    "set",
+                    "--advertise-exit-node",
+                    f"--hostname={self.ts_hostname}",
+                    "--accept-dns=false",
+                ],
+                timeout=10.0,
+            )
+
+    def tailscale_status(self) -> Dict[str, Any]:
+        """Return Tailscale exit-node status inside the gateway container."""
+        ts_bin = "tailscale" if self._runner is not _default_runner else (shutil.which("tailscale") or "")
+        if not ts_bin:
+            return {
+                "ok": True,
+                "ts_installed": False,
+                "ts_running": False,
+                "ts_state": "NotInstalled",
+                "ts_ip": "",
+                "ts_hostname": self.ts_hostname,
+                "ts_auth_url": "",
+                "ts_auth_qr_svg": "",
+                "ts_exit_node": False,
+                "ts_peers_online": 0,
+                "ts_error": None,
+            }
+        res = self._runner([ts_bin, f"--socket={TS_SOCKET}", "status", "--json"], timeout=8.0)
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return {
+                "ok": True,
+                "ts_installed": True,
+                "ts_running": False,
+                "ts_state": "Stopped",
+                "ts_ip": "",
+                "ts_hostname": self.ts_hostname,
+                "ts_auth_url": self._ts_auth_url,
+                "ts_auth_qr_svg": "",
+                "ts_exit_node": False,
+                "ts_peers_online": 0,
+                "ts_error": (res.stderr or res.stdout or "").strip() or None,
+            }
+        try:
+            data = json.loads(res.stdout)
+        except ValueError:
+            return {
+                "ok": True,
+                "ts_installed": True,
+                "ts_running": False,
+                "ts_state": "Unknown",
+                "ts_ip": "",
+                "ts_hostname": self.ts_hostname,
+                "ts_auth_url": self._ts_auth_url,
+                "ts_auth_qr_svg": "",
+                "ts_exit_node": False,
+                "ts_peers_online": 0,
+                "ts_error": "Could not parse tailscale status JSON",
+            }
+
+        backend_state = str(data.get("BackendState") or "Unknown")
+        self_node = data.get("Self") or {}
+        ts_ips = self_node.get("TailscaleIPs") or []
+        ts_ip = next((str(ip) for ip in ts_ips if ":" not in str(ip)), str(ts_ips[0]) if ts_ips else "")
+        auth_url = str(data.get("AuthURL") or "")
+        if backend_state == "Running":
+            self._ts_auth_url = ""
+            auth_url = ""
+        elif auth_url:
+            self._ts_auth_url = auth_url
+        else:
+            auth_url = self._ts_auth_url
+
+        peers_map = data.get("Peer") or {}
+        peers_online = sum(
+            1 for p in peers_map.values() if isinstance(p, dict) and bool(p.get("Online"))
+        )
+        exit_node = bool(self_node.get("ExitNodeOption"))
+        qr_svg = ""
+        if auth_url:
+            try:
+                qr_svg = qr.render_svg(qr.encode(auth_url, level="L"), quiet=4)
+            except qr.QrError:
+                qr_svg = ""
+
+        return {
+            "ok": True,
+            "ts_installed": True,
+            "ts_running": backend_state == "Running",
+            "ts_state": backend_state,
+            "ts_ip": ts_ip,
+            "ts_hostname": str(self_node.get("HostName") or self.ts_hostname),
+            "ts_auth_url": auth_url,
+            "ts_auth_qr_svg": qr_svg,
+            "ts_exit_node": exit_node,
+            "ts_peers_online": peers_online,
+            "ts_error": None,
+        }
+
+    def tailscale_up(self) -> Dict[str, Any]:
+        """Bring up Tailscale as an exit node (returns AuthURL if login is required)."""
+        ts_bin = "tailscale" if self._runner is not _default_runner else (shutil.which("tailscale") or "")
+        if not ts_bin:
+            return {"ok": False, "error": "Tailscale is not installed in this container."}
+        if self._runner is _default_runner:
+            self._ensure_tailscale()
+        cmd = [
+            ts_bin,
+            f"--socket={TS_SOCKET}",
+            "up",
+            f"--hostname={self.ts_hostname}",
+            "--advertise-exit-node",
+            "--netfilter-mode=off",
+            "--accept-dns=false",
+            "--timeout=6s",
+        ]
+        res = self._runner(cmd, timeout=12.0)
+        combined = f"{res.stdout or ''}\n{res.stderr or ''}"
+        match = re.search(r"https://login\.tailscale\.com/\S+", combined)
+        if match:
+            self._ts_auth_url = match.group(0).rstrip(".,)")
+        st = self.tailscale_status()
+        if not st.get("ts_running") and not st.get("ts_auth_url") and res.returncode != 0:
+            st["ts_error"] = (res.stderr or res.stdout or "tailscale up failed").strip()
+        return st
+
+    def tailscale_logout(self) -> Dict[str, Any]:
+        """Log out of Tailscale inside the gateway container."""
+        ts_bin = "tailscale" if self._runner is not _default_runner else (shutil.which("tailscale") or "")
+        if not ts_bin:
+            return {"ok": False, "error": "Tailscale is not installed."}
+        self._runner([ts_bin, f"--socket={TS_SOCKET}", "logout"], timeout=10.0)
+        self._ts_auth_url = ""
+        return self.tailscale_status()
 
     def _ensure_wg_keys(self) -> Dict[str, str]:
         self.wg_dir.mkdir(parents=True, exist_ok=True)
@@ -412,14 +617,14 @@ class LinuxVpnGateway:
         self._wg_ready = True
 
     def _apply_firewall(self, *, vpn_running: bool) -> None:
-        """Apply NAT, TCP MSS clamping, and kill switch on forwarded wg0 traffic."""
+        """Apply NAT, TCP MSS clamping, and kill switch for wg0 and tailscale0."""
         # Always drop unknown forwarded traffic by default.
         self._runner(["iptables", "-P", "FORWARD", "DROP"])
         self._runner(["iptables", "-F", "FORWARD"])
         self._runner(["iptables", "-t", "nat", "-F", "POSTROUTING"])
         self._runner(["iptables", "-t", "mangle", "-F", "FORWARD"])
 
-        # Clamp TCP MSS so double-encapsulated WireGuard -> OpenVPN never stalls.
+        # Clamp TCP MSS so double-encapsulated WireGuard/Tailscale -> OpenVPN never stalls.
         self._runner(
             [
                 "iptables",
@@ -438,67 +643,17 @@ class LinuxVpnGateway:
             ]
         )
 
-        # Forward wg0 <-> tun0 and NAT out tun0.
-        self._runner(
-            [
-                "iptables",
-                "-A",
-                "FORWARD",
-                "-i",
-                WG_INTERFACE,
-                "-o",
-                TUN_INTERFACE,
-                "-j",
-                "ACCEPT",
-            ]
-        )
-        self._runner(
-            [
-                "iptables",
-                "-A",
-                "FORWARD",
-                "-i",
-                TUN_INTERFACE,
-                "-o",
-                WG_INTERFACE,
-                "-m",
-                "conntrack",
-                "--ctstate",
-                "RELATED,ESTABLISHED",
-                "-j",
-                "ACCEPT",
-            ]
-        )
-        self._runner(
-            [
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
-                "POSTROUTING",
-                "-s",
-                WG_SUBNET,
-                "-o",
-                TUN_INTERFACE,
-                "-j",
-                "MASQUERADE",
-            ]
-        )
-
-        # Allow wg0 -> eth0 passthrough when VPN is intentionally disconnected
-        # OR when the kill switch is disabled. Only block wg0 -> eth0 when the
-        # kill switch is armed AND OpenVPN is connecting/switching or crashed
-        # unexpectedly.
-        if not vpn_running and (not self._killswitch or self._user_disconnected):
+        # Forward wg0 & tailscale0 <-> tun0 and NAT out tun0.
+        for client_if in CLIENT_INTERFACES:
             self._runner(
                 [
                     "iptables",
                     "-A",
                     "FORWARD",
                     "-i",
-                    WG_INTERFACE,
+                    client_if,
                     "-o",
-                    self._eth_if,
+                    TUN_INTERFACE,
                     "-j",
                     "ACCEPT",
                 ]
@@ -509,9 +664,9 @@ class LinuxVpnGateway:
                     "-A",
                     "FORWARD",
                     "-i",
-                    self._eth_if,
+                    TUN_INTERFACE,
                     "-o",
-                    WG_INTERFACE,
+                    client_if,
                     "-m",
                     "conntrack",
                     "--ctstate",
@@ -520,6 +675,56 @@ class LinuxVpnGateway:
                     "ACCEPT",
                 ]
             )
+        self._runner(
+            [
+                "iptables",
+                "-t",
+                "nat",
+                "-A",
+                "POSTROUTING",
+                "-o",
+                TUN_INTERFACE,
+                "-j",
+                "MASQUERADE",
+            ]
+        )
+
+        # Allow client -> eth0 passthrough when VPN is intentionally disconnected
+        # OR when the kill switch is disabled. Only block client -> eth0 when the
+        # kill switch is armed AND OpenVPN is connecting/switching or crashed
+        # unexpectedly.
+        if not vpn_running and (not self._killswitch or self._user_disconnected):
+            for client_if in CLIENT_INTERFACES:
+                self._runner(
+                    [
+                        "iptables",
+                        "-A",
+                        "FORWARD",
+                        "-i",
+                        client_if,
+                        "-o",
+                        self._eth_if,
+                        "-j",
+                        "ACCEPT",
+                    ]
+                )
+                self._runner(
+                    [
+                        "iptables",
+                        "-A",
+                        "FORWARD",
+                        "-i",
+                        self._eth_if,
+                        "-o",
+                        client_if,
+                        "-m",
+                        "conntrack",
+                        "--ctstate",
+                        "RELATED,ESTABLISHED",
+                        "-j",
+                        "ACCEPT",
+                    ]
+                )
             self._runner(
                 [
                     "iptables",
@@ -527,8 +732,6 @@ class LinuxVpnGateway:
                     "nat",
                     "-A",
                     "POSTROUTING",
-                    "-s",
-                    WG_SUBNET,
                     "-o",
                     self._eth_if,
                     "-j",
@@ -1145,6 +1348,7 @@ class LinuxVpnGateway:
                 _read_sys_net_bytes(TUN_INTERFACE) if alive else (0, 0)
             )
             wg = self.wireguard_stats()
+            ts = self.tailscale_status()
             return {
                 "ok": True,
                 "running": alive,
@@ -1169,4 +1373,10 @@ class LinuxVpnGateway:
                 "killswitch": self._killswitch,
                 "error": self._state.get("error"),
                 **wg,
+                "ts_installed": ts.get("ts_installed", False),
+                "ts_running": ts.get("ts_running", False),
+                "ts_state": ts.get("ts_state", ""),
+                "ts_ip": ts.get("ts_ip", ""),
+                "ts_hostname": ts.get("ts_hostname", self.ts_hostname),
+                "ts_exit_node": ts.get("ts_exit_node", False),
             }

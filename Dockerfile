@@ -1,3 +1,5 @@
+FROM tailscale/tailscale:stable AS tailscale-bin
+
 FROM python:3.12-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -7,6 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iptables \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tailscale-bin /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
 
 WORKDIR /app
 COPY us_proxy /app/us_proxy

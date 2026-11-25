@@ -131,6 +131,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 prov = (query.get("provider") or [None])[0]
                 limit = int((query.get("limit") or ["25"])[0])
                 self._send_json(gw.list_servers(country=country, provider=prov, limit=limit))
+            elif path == "/api/tailscale/status":
+                self._send_json(gw.tailscale_status())
             elif path == "/api/wireguard/config":
                 endpoint = (query.get("endpoint") or [None])[0]
                 payload = gw.render_client_config(endpoint_host=endpoint)
@@ -186,6 +188,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(gw.set_killswitch(enabled))
             elif path == "/api/speedtest":
                 self._send_json(gw.speedtest())
+            elif path == "/api/tailscale/up":
+                self._send_json(gw.tailscale_up())
+            elif path == "/api/tailscale/logout":
+                self._send_json(gw.tailscale_logout())
             else:
                 self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
@@ -220,6 +226,7 @@ def run_gateway_server(
         wg_lan_host=wg_lan_host or os.environ.get("FREEVPN_WG_LAN", ""),
         wg_public_host=wg_public_host or os.environ.get("FREEVPN_WG_PUBLIC", ""),
         wg_tailscale_host=wg_tailscale_host or os.environ.get("FREEVPN_WG_TAILSCALE", ""),
+        ts_hostname=os.environ.get("FREEVPN_TS_HOSTNAME", linux_gateway.TS_DEFAULT_HOSTNAME),
     )
     if bootstrap:
         gw.bootstrap()
