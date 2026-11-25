@@ -87,8 +87,8 @@ class TestLinuxVpnGateway(unittest.TestCase):
             gw = linux_gateway.LinuxVpnGateway(
                 data_dir=tmp,
                 wg_port=51820,
-                wg_tailscale_host="100.125.10.57",
                 wg_lan_host="192.168.18.57",
+                wg_public_host="103.206.79.2",
                 runner=runner,
                 geo_lookup=lambda **kw: geo.GeoInfo(
                     ip="198.51.100.10", country="United States", country_code="US", city="NYC"
@@ -109,8 +109,9 @@ class TestLinuxVpnGateway(unittest.TestCase):
 
             wg_cfg = gw.render_client_config()
             self.assertTrue(wg_cfg["ok"])
-            self.assertEqual(wg_cfg["endpoint"], "100.125.10.57:51820")
-            self.assertIn("AllowedIPs=0.0.0.0/0,::/0", wg_cfg["config"])
+            self.assertEqual(wg_cfg["endpoint"], "192.168.18.57:51820")
+            self.assertEqual([p["id"] for p in wg_cfg["presets"]], ["lan", "public"])
+            self.assertIn("AllowedIPs=0.0.0.0/0\n", wg_cfg["config"])
             self.assertTrue(wg_cfg["qr_svg"].startswith("<svg "))
 
             srv = vpn_providers.VpnServer(

@@ -1,4 +1,11 @@
 (() => {
+  const PROVIDER_LABELS = {
+    vpngate: "VPNGate",
+    "vpngate-mirror": "VPNGate Mirror",
+    riseup: "RiseupVPN",
+    coopvpn: "CoopVPN",
+  };
+
   const state = {
     status: {},
     providers: [],
@@ -19,6 +26,12 @@
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function providerLabel(id) {
+    if (!id || id === "all") return "Auto";
+    const found = state.providers.find((p) => p.id === id);
+    return (found && found.name) || PROVIDER_LABELS[id] || id;
+  }
 
   function flagOf(code) {
     const cc = (code || "").toUpperCase();
@@ -43,6 +56,7 @@
 
   async function api(path, options = {}) {
     const res = await fetch(path, {
+      cache: "no-store",
       headers: { "Content-Type": "application/json" },
       ...options,
     });
@@ -52,11 +66,13 @@
   }
 
   function showError(msg) {
-    if (!msg) {
+    const clean = (msg || "").trim();
+    if (!clean) {
+      $("errorText").textContent = "";
       $("errorBanner").hidden = true;
       return;
     }
-    $("errorText").textContent = msg;
+    $("errorText").textContent = clean;
     $("errorBanner").hidden = false;
   }
 
@@ -117,16 +133,18 @@
 
     $("powerBtn").className = "power-btn " + (busy ? "busy" : running ? "connected" : "");
     $("powerBtn").disabled = busy;
-    $("powerBtn").querySelector(".power-icon").style.display = busy ? "none" : "block";
+    $("powerBtn").querySelector(".power-icon").hidden = busy;
     $("powerSpinner").hidden = !busy;
 
     $("activeFlag").textContent = flagOf(code);
     $("activeCountry").textContent = countryName;
     $("activeProvider").textContent = running
-      ? (st.provider_name || st.provider || "VPN")
-      : (state.selectedProvider === "all" ? "Auto" : state.selectedProvider);
+      ? (st.provider_name || providerLabel(st.provider))
+      : providerLabel(state.selectedProvider);
 
-    if (running) {
+    if (busy && st.status_detail) {
+      $("activeSubtitle").textContent = st.status_detail;
+    } else if (running) {
       const subParts = [st.city, st.hostname].filter(Boolean);
       $("activeSubtitle").textContent = subParts.join(" · ") || st.server || "Connected";
     } else if (countryObj) {
@@ -136,10 +154,17 @@
       $("activeSubtitle").textContent = "Ready to connect";
     }
 
+    const ipEl = $("ipValue");
     $("ipLabel").textContent = running ? "Public IP" : "Status";
-    $("ipValue").textContent = running ? (st.ip || "Verifying...") : "Not connected";
+    if (running && st.ip) {
+      ipEl.textContent = st.ip;
+      ipEl.className = "ip-value mono";
+    } else {
+      ipEl.textContent = busy ? "Connecting..." : (running ? "Verifying..." : "Not connected");
+      ipEl.className = "ip-value";
+    }
     $("copyIpBtn").hidden = !(running && st.ip);
-    $("rotateBtn").hidden = !running;
+    $("rotateBtn").hidden = !running || busy;
 
     const now = Date.now() / 1000;
     if (running) {
@@ -159,14 +184,14 @@
       state.lastBytesOut = bout;
       state.lastSampleAt = now;
       $("totalsPill").textContent = `↓ ${fmtBytes(bin)} / ↑ ${fmtBytes(bout)}`;
-      $("pingPill").textContent = st.ping_ms ? `${st.ping_ms} ms` : "-- ms";
+      $("pingPill").textContent = st.ping_ms ? `Ping ${st.ping_ms} ms` : "Ping --";
     } else {
       state.lastSampleAt = null;
       state.samples = [];
       $("downRate").textContent = "0 B/s";
       $("upRate").textContent = "0 B/s";
       $("totalsPill").textContent = "↓ 0 B / ↑ 0 B";
-      $("pingPill").textContent = "-- ms";
+      $("pingPill").textContent = "Ping --";
       drawSparkline();
     }
 
@@ -176,10 +201,22 @@
     $("ksPill").className = "pill" + (ks ? " ok" : "");
 
     const wgConnected = Boolean(st.wg_peer_connected);
-    $("wgPill").textContent = wgConnected ? "iPhone Tunnel ON" : (st.wg_ready ? "WireGuard Ready" : "WireGuard Off");
-    $("wgPill").className = "pill" + (wgConnected ? " ok" : "");
+    $("wgPill").textContent = wgConnected ? "iPhone Tunnel: ON" : "iPhone Tunnel: Setup";
+    $("wgPill").className = "pill pill-btn" + (wgConnected ? " ok" : "");
 
-    if (st.error) showError(st.error);
+    const wgBanner = $("wgLiveBanner");
+    if (wgBanner) {
+      wgBanner.textContent = wgConnected
+        ? "iPhone WireGuard Connected!"
+        : "Waiting for iPhone WireGuard handshake...";
+      wgBanner.className = "wg-live-banner" + (wgConnected ? " connected" : "");
+    }
+
+    if (st.error) {
+      showError(st.error);
+    } else if (running) {
+      showError("");
+    }
   }
 
   function renderProviders() {
@@ -218,7 +255,7 @@
         c.name.toLowerCase().includes(q) ||
         c.code.toLowerCase().includes(q) ||
         (c.region || "").toLowerCase().includes(q) ||
-        (c.providers || []).some((p) => p.toLowerCase().includes(q))
+        (c.providers || []).some((p) => p.toLowerCase().includes(q) || providerLabel(p).toLowerCase().includes(q))
       );
     });
 
@@ -250,7 +287,7 @@
         row.onclick = () => connectCountry(c.code);
 
         const tags = (c.providers || [])
-          .map((p) => `<span class="mini-tag ${p}">${p}</span>`)
+          .map((p) => `<span class="mini-tag ${p}">${providerLabel(p)}</span>`)
           .join("");
         const ping = c.best_ping_ms ? `${c.best_ping_ms}ms` : "";
 
@@ -334,6 +371,18 @@
     }
   }
 
+  async function reconcileStatus(fallbackError) {
+    try {
+      await new Promise((r) => setTimeout(r, 1200));
+      state.status = await api("/api/status");
+      if (state.status.error) showError(state.status.error);
+      else if (state.status.running) showError("");
+      else if (fallbackError) showError(fallbackError);
+    } catch (_) {
+      if (fallbackError) showError(fallbackError);
+    }
+  }
+
   async function connectCountry(code, provider = null, serverId = null) {
     if (state.busy) return;
     state.selectedCountry = code;
@@ -355,7 +404,7 @@
       state.status = res;
       if (res.error) showError(res.error);
     } catch (err) {
-      showError(err.message);
+      await reconcileStatus(err.message);
     } finally {
       state.busy = false;
       renderStatus();
@@ -371,7 +420,7 @@
     try {
       state.status = await api("/api/disconnect", { method: "POST", body: "{}" });
     } catch (err) {
-      showError(err.message);
+      await reconcileStatus(err.message);
     } finally {
       state.busy = false;
       renderStatus();
@@ -389,7 +438,7 @@
       state.status = res;
       if (res.error) showError(res.error);
     } catch (err) {
-      showError(err.message);
+      await reconcileStatus(err.message);
     } finally {
       state.busy = false;
       renderStatus();
@@ -397,7 +446,6 @@
   }
 
   async function pollStatus() {
-    if (state.busy) return;
     try {
       state.status = await api("/api/status");
       renderStatus();
@@ -414,6 +462,7 @@
       state.status = st;
       state.providers = provs.providers || [];
       state.countries = countries.countries || [];
+      if (!st.error) showError("");
       renderStatus();
       renderProviders();
       renderCountries();
@@ -437,8 +486,8 @@
       presets.innerHTML = "";
       (res.presets || []).forEach((p) => {
         const btn = document.createElement("button");
-        btn.className = "chip-btn";
-        btn.textContent = `${p.label}`;
+        btn.className = "chip-btn" + (res.endpoint === p.endpoint ? " active" : "");
+        btn.textContent = p.label;
         btn.onclick = () => loadWireGuardConfig(p.host);
         presets.appendChild(btn);
       });
@@ -446,7 +495,7 @@
       if (res.qr_svg) {
         $("qrBox").innerHTML = res.qr_svg;
       } else {
-        $("qrBox").innerHTML = '<div class="empty-msg">Endpoint too long for QR — use Download .conf below.</div>';
+        $("qrBox").innerHTML = '<div class="empty-msg">Endpoint too long for QR; use Download .conf below.</div>';
       }
     } catch (err) {
       $("qrBox").innerHTML = `<div class="empty-msg">${err.message}</div>`;
@@ -511,6 +560,7 @@
   }
   $("setupBtn").onclick = openSetup;
   $("footerSetupBtn").onclick = openSetup;
+  $("wgPill").onclick = openSetup;
   $("closeSetupBtn").onclick = () => { $("setupModal").hidden = true; };
   $("setupModal").onclick = (e) => {
     if (e.target === $("setupModal")) $("setupModal").hidden = true;

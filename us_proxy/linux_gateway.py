@@ -171,8 +171,9 @@ class LinuxVpnGateway:
         *,
         data_dir: str | Path = "/data",
         wg_port: int = WG_DEFAULT_PORT,
-        wg_tailscale_host: str = "",
         wg_lan_host: str = "",
+        wg_public_host: str = "",
+        wg_tailscale_host: str = "",
         runner: CommandRunner = _default_runner,
         geo_lookup: Optional[Callable[..., geo.GeoInfo]] = None,
         egress_probe: Optional[Callable[[], geo.GeoInfo]] = None,
@@ -184,8 +185,9 @@ class LinuxVpnGateway:
         self.ovpn_dir = self.data_dir / "openvpn"
         self.cache_dir = self.data_dir / "cache"
         self.wg_port = int(wg_port)
-        self.wg_tailscale_host = wg_tailscale_host.strip()
         self.wg_lan_host = wg_lan_host.strip()
+        self.wg_public_host = wg_public_host.strip()
+        self.wg_tailscale_host = wg_tailscale_host.strip()
         self._runner = runner
         self._geo_lookup = geo_lookup or geo.get_geo
         self._egress_probe = (
@@ -194,6 +196,7 @@ class LinuxVpnGateway:
             else (geo.trace_lookup if geo_lookup is None else None)
         )
         self.openvpn_bin = openvpn_bin
+        self._op_lock = threading.RLock()
         self._lock = threading.RLock()
         self._killswitch = bool(killswitch)
         # True initially and after an explicit user disconnect() so the iPhone
@@ -208,6 +211,7 @@ class LinuxVpnGateway:
         self._state: Dict[str, Any] = {
             "running": False,
             "connecting": False,
+            "status_detail": "",
             "pid": None,
             "country": "US",
             "country_name": "United States",
@@ -543,13 +547,16 @@ class LinuxVpnGateway:
             keys = self._ensure_wg_keys()
             host = (endpoint_host or "").strip()
             if not host:
-                host = self.wg_tailscale_host or self.wg_lan_host or "127.0.0.1"
+                # Default to LAN IP on home Wi-Fi (Tailscale IPs cannot be used
+                # as WireGuard endpoints on iOS because iOS allows only one VPN).
+                host = self.wg_lan_host or self.wg_public_host or "127.0.0.1"
             if ":" in host and not host.startswith("["):
                 endpoint = host
             else:
                 endpoint = f"{host}:{self.wg_port}"
 
-            # Compact WireGuard config so it fits cleanly in QR version <= 10 (L).
+            # Compact IPv4 WireGuard config so it fits cleanly in QR version <= 10 (L)
+            # and avoids iOS IPv6 stalls on an IPv4-only server tunnel.
             config_text = (
                 "[Interface]\n"
                 f"PrivateKey={keys['client_priv']}\n"
@@ -559,26 +566,16 @@ class LinuxVpnGateway:
                 "[Peer]\n"
                 f"PublicKey={keys['server_pub']}\n"
                 f"Endpoint={endpoint}\n"
-                "AllowedIPs=0.0.0.0/0,::/0\n"
+                "AllowedIPs=0.0.0.0/0\n"
                 "PersistentKeepalive=25\n"
             )
             try:
                 matrix = qr.encode(config_text, level="L")
                 svg = qr.render_svg(matrix, quiet=4)
             except qr.QrError:
-                # Drop PresharedKey only if a very long custom hostname overflows v10 QR
                 svg = ""
 
             presets: List[Dict[str, str]] = []
-            if self.wg_tailscale_host:
-                presets.append(
-                    {
-                        "id": "tailscale",
-                        "label": "Tailscale (Anywhere)",
-                        "host": self.wg_tailscale_host,
-                        "endpoint": f"{self.wg_tailscale_host}:{self.wg_port}",
-                    }
-                )
             if self.wg_lan_host:
                 presets.append(
                     {
@@ -586,6 +583,15 @@ class LinuxVpnGateway:
                         "label": "Home Wi-Fi (LAN)",
                         "host": self.wg_lan_host,
                         "endpoint": f"{self.wg_lan_host}:{self.wg_port}",
+                    }
+                )
+            if self.wg_public_host:
+                presets.append(
+                    {
+                        "id": "public",
+                        "label": "Public IP (Port-Forward)",
+                        "host": self.wg_public_host,
+                        "endpoint": f"{self.wg_public_host}:{self.wg_port}",
                     }
                 )
 
@@ -859,209 +865,212 @@ class LinuxVpnGateway:
         timeout: float = CONNECT_TIMEOUT,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
-        with self._lock:
-            if killswitch is not None:
-                self._killswitch = bool(killswitch)
-            self._state["connecting"] = True
-            self._state["error"] = None
-            self._state["country"] = target
-            self._state["country_name"] = geo.country_name(target)
-            self._state["killswitch"] = self._killswitch
-
-            was_running = self._is_openvpn_running()
-            self._stop_openvpn_process()
-            # Keep kill switch closed while switching an active tunnel; if we
-            # were already disconnected, don't cut off normal internet if the
-            # server fetch or handshake fails.
-            self._user_disconnected = not was_running
-            self._apply_firewall(vpn_running=False)
+        with self._op_lock:
+            with self._lock:
+                if killswitch is not None:
+                    self._killswitch = bool(killswitch)
+                was_running = self._is_openvpn_running()
+                self._state["connecting"] = True
+                self._state["status_detail"] = f"Fetching {geo.country_name(target)} servers..."
+                self._state["error"] = None
+                self._state["country"] = target
+                self._state["country_name"] = geo.country_name(target)
+                self._state["killswitch"] = self._killswitch
+                self._stop_openvpn_process()
+                self._user_disconnected = not was_running
+                self._apply_firewall(vpn_running=False)
+                bad = set(self._state.get("bad_servers") or [])
 
             prov = provider if provider and provider != "all" else None
             servers, _errors = vpn_providers.fetch_all_servers(
                 country=target, provider=prov
             )
             if not servers:
-                self._state["connecting"] = False
-                self._state["running"] = False
-                self._state["error"] = f"No servers available for {target}."
-                self._save_state()
+                with self._lock:
+                    self._state["connecting"] = False
+                    self._state["status_detail"] = ""
+                    self._state["running"] = False
+                    self._state["error"] = f"No servers available for {target}."
+                    self._save_state()
                 return self.status(check_egress=False)
 
-            bad = set(self._state.get("bad_servers") or [])
             if server_id:
                 matched = [s for s in servers if s.id == server_id]
                 if not matched:
-                    self._state["connecting"] = False
-                    self._state["running"] = False
-                    self._state["error"] = f"Server {server_id} not found for {target}."
-                    self._save_state()
+                    with self._lock:
+                        self._state["connecting"] = False
+                        self._state["status_detail"] = ""
+                        self._state["running"] = False
+                        self._state["error"] = f"Server {server_id} not found for {target}."
+                        self._save_state()
                     return self.status(check_egress=False)
-                chosen = matched + [s for s in servers if s.id != server_id]
+                candidate_batches = [matched]
             else:
                 ordered = [s for s in servers if (s.ip or s.hostname) not in bad] + [
                     s for s in servers if (s.ip or s.hostname) in bad
                 ]
                 start_idx = max(0, int(index)) % len(ordered)
-                chosen = ordered[start_idx:] + ordered[:start_idx]
+                rotated = ordered[start_idx:] + ordered[:start_idx]
+                max_attempts = min(3, len(rotated))
+                candidate_batches = [rotated[i:] for i in range(max_attempts)]
 
-            try:
-                primary, requires_auth = self._build_profile(chosen)
-            except LinuxGatewayError as exc:
-                self._state["connecting"] = False
-                self._state["running"] = False
-                self._state["error"] = str(exc)
-                self._save_state()
-                return self.status(check_egress=False)
+            per_attempt_timeout = (
+                max(5.0, float(timeout))
+                if len(candidate_batches) == 1
+                else max(5.0, min(18.0, float(timeout)))
+            )
+            last_error = f"Could not connect to {target}."
 
-            try:
-                self.log_file.write_text("", encoding="utf-8")
-            except OSError:
-                pass
+            for attempt_idx, batch in enumerate(candidate_batches, start=1):
+                try:
+                    primary, requires_auth = self._build_profile(batch)
+                except LinuxGatewayError as exc:
+                    last_error = str(exc)
+                    continue
 
-            cmd = [
-                self.openvpn_bin,
-                "--daemon",
-                "freevpn-gw",
-                "--script-security",
-                "1",
-                "--writepid",
-                str(self.pid_file),
-                "--log-append",
-                str(self.log_file),
-                "--config",
-                str(self.profile_file),
-            ]
-            if requires_auth:
-                cmd.extend(["--auth-user-pass", str(self.creds_file)])
-                cmd.extend(["--data-ciphers-fallback", "AES-128-CBC"])
+                with self._lock:
+                    self._state["status_detail"] = (
+                        f"Connecting to {primary.provider_name} "
+                        f"({attempt_idx}/{len(candidate_batches)})..."
+                    )
 
-            res = self._runner(cmd, timeout=15.0)
-            if res.returncode != 0:
-                detail = (res.stderr or res.stdout or self._tail_log(5)).strip()
-                self._state["connecting"] = False
-                self._state["running"] = False
-                self._state["error"] = detail or f"OpenVPN exited with code {res.returncode}"
-                self._save_state()
-                return self.status(check_egress=False)
+                try:
+                    self.log_file.write_text("", encoding="utf-8")
+                except OSError:
+                    pass
 
-            # Wait for PID + tun0 + target country egress
-            deadline = time.monotonic() + max(5.0, float(timeout))
-            pid: Optional[int] = None
-            tun_up = False
-            egress_info: Optional[geo.GeoInfo] = None
+                cmd = [
+                    self.openvpn_bin,
+                    "--daemon",
+                    "freevpn-gw",
+                    "--script-security",
+                    "1",
+                    "--writepid",
+                    str(self.pid_file),
+                    "--log-append",
+                    str(self.log_file),
+                    "--config",
+                    str(self.profile_file),
+                ]
+                if requires_auth:
+                    cmd.extend(["--auth-user-pass", str(self.creds_file)])
+                    cmd.extend(["--data-ciphers-fallback", "AES-128-CBC"])
 
-            while time.monotonic() < deadline:
-                if pid is None:
-                    pid = self._read_pid()
-                elif not _pid_alive(pid):
-                    break
-                if not tun_up:
-                    link = self._runner(["ip", "link", "show", TUN_INTERFACE])
-                    if link.returncode == 0:
-                        tun_up = True
-                if tun_up:
-                    info = self._probe_egress()
-                    if info is not None:
-                        egress_info = info
-                        if info.country_code.upper() == target:
-                            break
-                time.sleep(0.5)
+                res = self._runner(cmd, timeout=15.0)
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout or self._tail_log(5)).strip()
+                    last_error = detail or f"OpenVPN exited with code {res.returncode}"
+                    self._stop_openvpn_process()
+                    continue
 
-            if not pid or not _pid_alive(pid) or not tun_up:
+                deadline = time.monotonic() + per_attempt_timeout
+                pid: Optional[int] = None
+                tun_up = False
+                egress_info: Optional[geo.GeoInfo] = None
+
+                while time.monotonic() < deadline:
+                    if pid is None:
+                        pid = self._read_pid()
+                    elif not _pid_alive(pid):
+                        break
+                    if not tun_up:
+                        link = self._runner(["ip", "link", "show", TUN_INTERFACE])
+                        if link.returncode == 0:
+                            tun_up = True
+                    if tun_up:
+                        info = self._probe_egress()
+                        if info is not None:
+                            egress_info = info
+                            if info.country_code.upper() == target:
+                                break
+                    time.sleep(0.5)
+
+                if pid and _pid_alive(pid) and tun_up and egress_info and egress_info.country_code.upper() == target:
+                    with self._lock:
+                        self._user_disconnected = False
+                        self._apply_firewall(vpn_running=True)
+                        self._state.update(
+                            {
+                                "running": True,
+                                "connecting": False,
+                                "status_detail": "",
+                                "pid": pid,
+                                "country": target,
+                                "country_name": geo.country_name(target),
+                                "provider": primary.provider,
+                                "provider_name": primary.provider_name,
+                                "server": primary.ip or primary.hostname,
+                                "hostname": primary.hostname or primary.ip,
+                                "ip": egress_info.ip,
+                                "city": egress_info.city,
+                                "egress": EGRESS_US,
+                                "ping_ms": getattr(primary, "ping_ms", None) or getattr(primary, "ping", None),
+                                "speed_mbps": primary.speed_mbps,
+                                "tunnel_if": TUN_INTERFACE,
+                                "connected_at": time.time(),
+                                "killswitch": self._killswitch,
+                                "error": None,
+                                "index": int(index) + (attempt_idx - 1),
+                            }
+                        )
+                        self._save_state()
+                    return self.status(check_egress=False)
+
                 self._stop_openvpn_process()
-                bad_list = list(self._state.get("bad_servers") or [])
                 srv_ip = primary.ip or primary.hostname
-                if srv_ip and srv_ip not in bad_list:
-                    bad_list.append(srv_ip)
-                tail = self._tail_log(4)
+                with self._lock:
+                    bad_list = list(self._state.get("bad_servers") or [])
+                    if srv_ip and srv_ip not in bad_list:
+                        bad_list.append(srv_ip)
+                    self._state["bad_servers"] = bad_list[-20:]
+                if not tun_up:
+                    tail = self._tail_log(3)
+                    last_error = tail or f"Could not connect via {primary.hostname or primary.ip}"
+                else:
+                    observed = (
+                        f"{egress_info.ip} ({egress_info.country_code})"
+                        if egress_info is not None
+                        else "unknown"
+                    )
+                    last_error = f"Egress was {observed}, expected {target}. Try another server."
+
+            with self._lock:
                 self._state.update(
                     {
                         "running": False,
                         "connecting": False,
+                        "status_detail": "",
                         "pid": None,
                         "tunnel_if": "",
                         "egress": EGRESS_DOWN,
-                        "bad_servers": bad_list[-20:],
-                        "error": tail or f"Could not bring up {TUN_INTERFACE} via {primary.hostname or primary.ip}",
+                        "error": last_error,
                     }
                 )
                 self._apply_firewall(vpn_running=False)
                 self._save_state()
-                return self.status(check_egress=False)
+            return self.status(check_egress=False)
 
-            if egress_info is None or egress_info.country_code.upper() != target:
+    def disconnect(self) -> Dict[str, Any]:
+        with self._op_lock:
+            with self._lock:
+                self._user_disconnected = True
                 self._stop_openvpn_process()
-                bad_list = list(self._state.get("bad_servers") or [])
-                srv_ip = primary.ip or primary.hostname
-                if srv_ip and srv_ip not in bad_list:
-                    bad_list.append(srv_ip)
-                observed = (
-                    f"{egress_info.ip} ({egress_info.country_code})"
-                    if egress_info is not None
-                    else "unknown"
-                )
+                self._apply_firewall(vpn_running=False)
                 self._state.update(
                     {
                         "running": False,
                         "connecting": False,
+                        "status_detail": "",
                         "pid": None,
                         "tunnel_if": "",
-                        "egress": EGRESS_NOT_US if egress_info else EGRESS_UNKNOWN,
-                        "bad_servers": bad_list[-20:],
-                        "error": f"Egress was {observed}, expected {target}. Try Rotate or another server.",
+                        "ip": "",
+                        "city": "",
+                        "egress": EGRESS_DOWN,
+                        "connected_at": None,
+                        "error": None,
                     }
                 )
-                self._apply_firewall(vpn_running=False)
                 self._save_state()
-                return self.status(check_egress=False)
-
-            self._user_disconnected = False
-            self._apply_firewall(vpn_running=True)
-            self._state.update(
-                {
-                    "running": True,
-                    "connecting": False,
-                    "pid": pid,
-                    "country": target,
-                    "country_name": geo.country_name(target),
-                    "provider": primary.provider,
-                    "provider_name": primary.provider_name,
-                    "server": primary.ip or primary.hostname,
-                    "hostname": primary.hostname or primary.ip,
-                    "ip": egress_info.ip,
-                    "city": egress_info.city,
-                    "egress": EGRESS_US,
-                    "ping_ms": getattr(primary, "ping_ms", None) or getattr(primary, "ping", None),
-                    "speed_mbps": primary.speed_mbps,
-                    "tunnel_if": TUN_INTERFACE,
-                    "connected_at": time.time(),
-                    "killswitch": self._killswitch,
-                    "error": None,
-                    "index": int(index),
-                }
-            )
-            self._save_state()
-            return self.status(check_egress=False)
-
-    def disconnect(self) -> Dict[str, Any]:
-        with self._lock:
-            self._user_disconnected = True
-            self._stop_openvpn_process()
-            self._apply_firewall(vpn_running=False)
-            self._state.update(
-                {
-                    "running": False,
-                    "connecting": False,
-                    "pid": None,
-                    "tunnel_if": "",
-                    "ip": "",
-                    "city": "",
-                    "egress": EGRESS_DOWN,
-                    "connected_at": None,
-                    "error": None,
-                }
-            )
-            self._save_state()
             return self.status(check_egress=False)
 
     def rotate(
@@ -1140,6 +1149,7 @@ class LinuxVpnGateway:
                 "ok": True,
                 "running": alive,
                 "connecting": bool(self._state.get("connecting")),
+                "status_detail": self._state.get("status_detail", ""),
                 "pid": self._read_pid() if alive else None,
                 "country": self._state.get("country", "US"),
                 "country_name": self._state.get("country_name", "United States"),

@@ -14,8 +14,8 @@ services:
       - "51820:51820/udp"
       - "8787:8787/tcp"
     environment:
-      FREEVPN_WG_TAILSCALE: "${FREEVPN_WG_TAILSCALE:-100.125.10.57}"
       FREEVPN_WG_LAN: "${FREEVPN_WG_LAN:-192.168.18.57}"
+      FREEVPN_WG_PUBLIC: "${FREEVPN_WG_PUBLIC:-103.206.79.2}"
     volumes:
       - freevpn_data:/data
 

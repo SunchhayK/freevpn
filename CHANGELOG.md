@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.2] - 2026-11-25
+
+### Fixed
+
+- Defaulted iPhone WireGuard QR endpoint to Home Wi-Fi LAN (`192.168.18.57:51820`) with an optional Public IP / custom endpoint preset instead of a Tailscale IP (iOS only allows one active VPN profile at a time, so Tailscale disconnects the moment WireGuard turns on), and switched `AllowedIPs` to IPv4 `0.0.0.0/0` to avoid iOS IPv6 stalls.
+- Split `LinuxVpnGateway` locking into `_op_lock` and `_lock` so `/api/status` polls never block while `connect()` is in progress, and added automatic failover across up to 3 candidate servers per region with live `status_detail` updates.
+- Fixed iPhone PWA UI bugs in `us_proxy/web_ui/`: enforced `[hidden] { display: none !important; }` to hide the empty red error banner, gave `.spinner` `display: inline-block` so the connecting spinner renders inside the power button, removed monospace styling from `"Not connected"`, mapped raw provider slugs to clean display labels, arranged telemetry pills in a 2x2 grid with a live WireGuard handshake indicator, and prevented iOS Safari input auto-zoom (`16px` input font size).
+
 ## [2.4.1] - 2026-11-25
 
 ### Fixed

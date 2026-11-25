@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=2.4.2">
 </head>
 <body>
   <div class="app">
@@ -79,11 +79,11 @@
 
         <canvas id="sparkline" width="320" height="54"></canvas>
 
-        <div class="telemetry-pills">
+        <div class="telemetry-grid">
           <span class="pill" id="totalsPill">↓ 0 B / ↑ 0 B</span>
-          <span class="pill" id="pingPill">-- ms</span>
+          <span class="pill" id="pingPill">Ping --</span>
           <span class="pill" id="ksPill">Kill Switch ON</span>
-          <span class="pill" id="wgPill">WireGuard Ready</span>
+          <button class="pill pill-btn" id="wgPill" type="button">iPhone Tunnel: Setup</button>
         </div>
         <div class="speedtest-line" id="speedTestLine" hidden></div>
       </section>
@@ -118,15 +118,17 @@
         <button class="close-x" id="closeSetupBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
+        <div class="wg-live-banner" id="wgLiveBanner">Waiting for iPhone WireGuard connection...</div>
+
         <ol class="steps">
           <li>Install the free <strong>WireGuard</strong> app from the App Store.</li>
-          <li>Choose how your iPhone reaches <strong>labyrinth</strong>:</li>
+          <li>Pick an endpoint (use <strong>Home Wi-Fi</strong> on Wi-Fi; for cellular, port-forward UDP <code>51820</code> or use a <code>playit.gg</code> UDP address):</li>
         </ol>
 
         <div class="preset-row" id="endpointPresets"></div>
 
         <div class="custom-endpoint">
-          <input id="customEndpointInput" type="text" placeholder="host:51820 (optional)">
+          <input id="customEndpointInput" type="text" placeholder="host:51820 (e.g. 192.168.18.57:51820)">
           <button class="chip-btn" id="applyEndpointBtn">Update QR</button>
         </div>
 
@@ -140,13 +142,13 @@
         </div>
 
         <p class="hint">
-          In WireGuard, tap <strong>+</strong> → <strong>Create from QR code</strong> (or import the <code>.conf</code> file) and turn the tunnel ON.
-          Then in Safari tap <strong>Share → Add to Home Screen</strong> to use FreeVPN like a native iOS app.
+          In WireGuard, tap <strong>+</strong> → <strong>Create from QR code</strong> (or import <code>.conf</code>) and turn the tunnel ON.
+          Note: iOS only allows one VPN at a time, so do not use a Tailscale IP as the WireGuard endpoint.
         </p>
       </div>
     </div>
   </div>
 
-  <script src="/app.js"></script>
+  <script src="/app.js?v=2.4.2"></script>
 </body>
 </html>

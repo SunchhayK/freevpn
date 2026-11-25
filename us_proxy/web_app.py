@@ -67,7 +67,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         ctype = _CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -210,14 +210,16 @@ def run_gateway_server(
     wg_port: int = linux_gateway.WG_DEFAULT_PORT,
     wg_tailscale_host: str = "",
     wg_lan_host: str = "",
+    wg_public_host: str = "",
     auth_token: str = "",
     bootstrap: bool = True,
 ) -> None:
     gw = linux_gateway.LinuxVpnGateway(
         data_dir=data_dir,
         wg_port=wg_port,
-        wg_tailscale_host=wg_tailscale_host or os.environ.get("FREEVPN_WG_TAILSCALE", ""),
         wg_lan_host=wg_lan_host or os.environ.get("FREEVPN_WG_LAN", ""),
+        wg_public_host=wg_public_host or os.environ.get("FREEVPN_WG_PUBLIC", ""),
+        wg_tailscale_host=wg_tailscale_host or os.environ.get("FREEVPN_WG_TAILSCALE", ""),
     )
     if bootstrap:
         gw.bootstrap()
