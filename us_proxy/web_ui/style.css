@@ -67,7 +67,8 @@ html, body {
   color: var(--text-sec);
 }
 .brand-icon.connected { color: var(--emerald); }
-.brand-icon.busy { color: var(--amber); }
+.brand-icon.busy,
+.brand-icon.warn { color: var(--amber); }
 
 .brand-name {
   font-size: 16px;
@@ -100,11 +101,13 @@ html, body {
 }
 .status-pill.connected .dot { background: var(--emerald); }
 
-.status-pill.busy {
+.status-pill.busy,
+.status-pill.warn {
   background: rgba(251, 191, 36, 0.16);
   color: var(--amber);
 }
-.status-pill.busy .dot { background: var(--amber); }
+.status-pill.busy .dot,
+.status-pill.warn .dot { background: var(--amber); }
 
 .top-actions {
   display: flex;
@@ -172,10 +175,23 @@ html, body {
   color: var(--emerald);
 }
 
-.power-btn.busy {
+.power-btn.busy,
+.power-btn.warn {
   border-color: rgba(251, 191, 36, 0.8);
   background: rgba(251, 191, 36, 0.16);
   color: var(--amber);
+}
+
+.device-notice {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.1);
+  color: #fde68a;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
 }
 
 .spinner {

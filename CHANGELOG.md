@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.5.4] - 2026-11-25
+
+### Fixed
+
+- Added real-time per-device VPN detection in `us_proxy/web_app.py` (`CF-Connecting-IP` / `X-Forwarded-For` vs active OpenVPN egress IP) so the web app shows an amber **Not on VPN** state with your actual IP whenever the gateway is connected but your iPhone/browser is not routed through the Tailscale Exit Node.
+- Verified real `tun0` existence and transition flags (`connecting`, `disconnecting`) inside `LinuxVpnGateway.status()` so the gateway never reports `running: true` before egress is verified or after `tun0` drops.
+- Split UI `state.action` (`connecting` vs `disconnecting`) in `us_proxy/web_ui/app.js` so tapping Disconnect shows **Disconnecting...** / **Stopping VPN tunnel...** instead of **Connecting...** until OpenVPN finishes shutting down.
+
 ## [2.5.3] - 2026-11-25
 
 ### Fixed

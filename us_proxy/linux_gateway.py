@@ -228,6 +228,7 @@ class LinuxVpnGateway:
         self._state: Dict[str, Any] = {
             "running": False,
             "connecting": False,
+            "disconnecting": False,
             "status_detail": "",
             "pid": None,
             "country": "US",
@@ -988,6 +989,10 @@ class LinuxVpnGateway:
         pid = self._read_pid()
         return _pid_alive(pid)
 
+    def _is_tun_up(self) -> bool:
+        res = self._runner(["ip", "link", "show", TUN_INTERFACE])
+        return res.returncode == 0
+
     def _tail_log(self, count: int = 10) -> str:
         try:
             lines = [
@@ -1144,7 +1149,9 @@ class LinuxVpnGateway:
                 if killswitch is not None:
                     self._killswitch = bool(killswitch)
                 was_running = self._is_openvpn_running()
+                self._state["running"] = False
                 self._state["connecting"] = True
+                self._state["disconnecting"] = False
                 self._state["status_detail"] = f"Fetching {geo.country_name(target)} servers..."
                 self._state["error"] = None
                 self._state["country"] = target
@@ -1328,12 +1335,16 @@ class LinuxVpnGateway:
         with self._op_lock:
             with self._lock:
                 self._user_disconnected = True
+                self._state["disconnecting"] = True
+                self._state["running"] = False
+                self._state["status_detail"] = "Stopping VPN tunnel..."
                 self._stop_openvpn_process()
                 self._apply_firewall(vpn_running=False)
                 self._state.update(
                     {
                         "running": False,
                         "connecting": False,
+                        "disconnecting": False,
                         "status_detail": "",
                         "pid": None,
                         "tunnel_if": "",
@@ -1348,7 +1359,7 @@ class LinuxVpnGateway:
             return self.status(check_egress=False)
 
     def disconnect_async(self, *, delay: float = 0.25) -> Dict[str, Any]:
-        """Return clean disconnected status immediately, then stop OpenVPN.
+        """Return clean disconnecting status immediately, then stop OpenVPN.
 
         When the user taps Disconnect from their iPhone while routing through
         tun0 -> Cloudflare Tunnel -> this gateway, tearing down tun0 before
@@ -1363,7 +1374,8 @@ class LinuxVpnGateway:
                 {
                     "running": False,
                     "connecting": False,
-                    "status_detail": "",
+                    "disconnecting": True,
+                    "status_detail": "Stopping VPN tunnel...",
                     "ip": "",
                     "city": "",
                     "egress": EGRESS_DOWN,
@@ -1372,10 +1384,6 @@ class LinuxVpnGateway:
                 }
             )
             snapshot = self.status(check_egress=False)
-            snapshot["running"] = False
-            snapshot["egress"] = EGRESS_DOWN
-            snapshot["ip"] = ""
-            snapshot["tunnel_if"] = ""
 
         def _worker() -> None:
             if delay > 0:
@@ -1433,8 +1441,22 @@ class LinuxVpnGateway:
 
     def status(self, *, check_egress: bool = False) -> Dict[str, Any]:
         with self._lock:
-            alive = self._is_openvpn_running()
-            if not alive and self._state.get("running"):
+            connecting = bool(self._state.get("connecting"))
+            disconnecting = bool(self._state.get("disconnecting"))
+            proc_alive = self._is_openvpn_running()
+            tun_up = self._is_tun_up() if proc_alive else False
+            verified_running = bool(self._state.get("running"))
+
+            # Only report running when OpenVPN is alive, tun0 actually exists,
+            # egress was verified, and no connect/disconnect transition is active.
+            alive = bool(
+                verified_running
+                and proc_alive
+                and tun_up
+                and not connecting
+                and not disconnecting
+            )
+            if verified_running and not connecting and not disconnecting and not alive:
                 self._state.update(
                     {
                         "running": False,
@@ -1461,7 +1483,8 @@ class LinuxVpnGateway:
             return {
                 "ok": True,
                 "running": alive,
-                "connecting": bool(self._state.get("connecting")),
+                "connecting": connecting,
+                "disconnecting": disconnecting,
                 "status_detail": self._state.get("status_detail", ""),
                 "pid": self._read_pid() if alive else None,
                 "country": self._state.get("country", "US"),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
 import os
 import urllib.parse
@@ -48,6 +49,38 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         # Keep container stdout concise.
         pass
+
+    def _client_ip(self) -> str:
+        cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (self.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        if self.client_address:
+            return str(self.client_address[0]).strip()
+        return ""
+
+    def _attach_client_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        client_ip = self._client_ip()
+        is_public = False
+        if client_ip:
+            try:
+                is_public = bool(ipaddress.ip_address(client_ip).is_global)
+            except ValueError:
+                is_public = False
+        vpn_ip = str(payload.get("ip") or "").strip()
+        if is_public:
+            client_protected: Optional[bool] = bool(
+                payload.get("running") and vpn_ip and client_ip == vpn_ip
+            )
+        else:
+            client_protected = None
+        enriched = dict(payload)
+        enriched["client_ip"] = client_ip
+        enriched["client_is_public"] = is_public
+        enriched["client_protected"] = client_protected
+        return enriched
 
     def _send_json(self, payload: Dict[str, Any], status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -120,7 +153,9 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/status":
                 check_egress = (query.get("egress") or ["0"])[0] in ("1", "true", "yes")
-                self._send_json(gw.status(check_egress=check_egress))
+                self._send_json(
+                    self._attach_client_status(gw.status(check_egress=check_egress))
+                )
             elif path == "/api/providers":
                 self._send_json(gw.list_providers())
             elif path == "/api/countries":
@@ -174,21 +209,21 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                     killswitch=body.get("killswitch"),
                     index=int(body.get("index") or 0),
                 )
-                self._send_json(res)
+                self._send_json(self._attach_client_status(res))
             elif path == "/api/disconnect":
                 if body.get("async"):
-                    self._send_json(gw.disconnect_async())
+                    self._send_json(self._attach_client_status(gw.disconnect_async()))
                 else:
-                    self._send_json(gw.disconnect())
+                    self._send_json(self._attach_client_status(gw.disconnect()))
             elif path == "/api/rotate":
                 res = gw.rotate(
                     country=body.get("country") or None,
                     provider=body.get("provider") or None,
                 )
-                self._send_json(res)
+                self._send_json(self._attach_client_status(res))
             elif path == "/api/killswitch":
                 enabled = bool(body.get("enabled", True))
-                self._send_json(gw.set_killswitch(enabled))
+                self._send_json(self._attach_client_status(gw.set_killswitch(enabled)))
             elif path == "/api/speedtest":
                 self._send_json(gw.speedtest())
             elif path == "/api/tailscale/up":

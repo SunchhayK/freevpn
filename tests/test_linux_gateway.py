@@ -269,6 +269,51 @@ class TestWebAppEndpoints(unittest.TestCase):
                     data = json.loads(resp.read().decode("utf-8"))
                     self.assertTrue(data["ok"])
                     self.assertTrue(data["wg_ready"])
+                    self.assertFalse(data["client_is_public"])
+                    self.assertIsNone(data["client_protected"])
+
+                # Without tun0 up, gateway never reports running even if PID exists
+                gw._state["running"] = True
+                gw._state["ip"] = "198.51.100.10"
+                pid_file.parent.mkdir(parents=True, exist_ok=True)
+                pid_file.write_text("42424\n", encoding="utf-8")
+                with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                    req_notun = urllib.request.Request(
+                        f"{base}/api/status",
+                        headers={"Authorization": "Bearer secret123"},
+                    )
+                    with urllib.request.urlopen(req_notun) as resp:
+                        d_notun = json.loads(resp.read().decode("utf-8"))
+                        self.assertFalse(d_notun["running"])
+
+                    # With tun0 up, CF-Connecting-IP mismatch marks client_protected=False
+                    gw._state["running"] = True
+                    gw._state["ip"] = "47.153.119.84"
+                    runner.tun_up = True
+                    req_mismatch = urllib.request.Request(
+                        f"{base}/api/status",
+                        headers={
+                            "Authorization": "Bearer secret123",
+                            "CF-Connecting-IP": "103.206.79.2",
+                        },
+                    )
+                    with urllib.request.urlopen(req_mismatch) as resp:
+                        d_mis = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(d_mis["running"])
+                        self.assertTrue(d_mis["client_is_public"])
+                        self.assertFalse(d_mis["client_protected"])
+
+                    req_match = urllib.request.Request(
+                        f"{base}/api/status",
+                        headers={
+                            "Authorization": "Bearer secret123",
+                            "CF-Connecting-IP": "47.153.119.84",
+                        },
+                    )
+                    with urllib.request.urlopen(req_match) as resp:
+                        d_ok = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(d_ok["running"])
+                        self.assertTrue(d_ok["client_protected"])
 
                 req_wg = urllib.request.Request(
                     f"{base}/api/wireguard/config?endpoint=192.168.18.57",

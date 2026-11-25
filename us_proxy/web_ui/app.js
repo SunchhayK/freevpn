@@ -15,7 +15,7 @@
     selectedProvider: "all",
     expandedCountry: null,
     search: "",
-    busy: false,
+    action: null,
     favorites: new Set(JSON.parse(localStorage.getItem("freevpn_favs") || "[]")),
     lastBytesIn: null,
     lastBytesOut: null,
@@ -122,7 +122,13 @@
   function renderStatus() {
     const st = state.status;
     const running = Boolean(st.running);
-    const busy = state.busy || Boolean(st.connecting);
+    const isDisconnecting = state.action === "disconnecting" || Boolean(st.disconnecting);
+    const isConnecting =
+      !isDisconnecting &&
+      (state.action === "connecting" || state.action === "rotating" || Boolean(st.connecting));
+    const busy = isConnecting || isDisconnecting;
+    const deviceBypassed = running && !busy && st.client_protected === false;
+
     if (running && st.country && state.selectedCountry !== st.country) {
       state.selectedCountry = st.country;
       localStorage.setItem("freevpn_country", st.country);
@@ -131,11 +137,20 @@
     const countryObj = state.countries.find((c) => c.code === code);
     const countryName = (running && st.country_name) || (countryObj && countryObj.name) || code;
 
-    $("brandIcon").className = "brand-icon " + (busy ? "busy" : running ? "connected" : "");
-    $("statusPill").className = "status-pill " + (busy ? "busy" : running ? "connected" : "");
-    $("statusText").textContent = busy ? "Connecting..." : running ? "Protected" : "Unprotected";
+    const visualState = busy ? "busy" : deviceBypassed ? "warn" : running ? "connected" : "";
+    $("brandIcon").className = "brand-icon " + visualState;
+    $("statusPill").className = "status-pill " + visualState;
+    $("statusText").textContent = isDisconnecting
+      ? "Disconnecting..."
+      : isConnecting
+        ? "Connecting..."
+        : deviceBypassed
+          ? "Not on VPN"
+          : running
+            ? "Protected"
+            : "Unprotected";
 
-    $("powerBtn").className = "power-btn " + (busy ? "busy" : running ? "connected" : "");
+    $("powerBtn").className = "power-btn " + visualState;
     $("powerBtn").disabled = busy;
     $("powerBtn").querySelector(".power-icon").hidden = busy;
     $("powerSpinner").hidden = !busy;
@@ -146,8 +161,12 @@
       ? (st.provider_name || providerLabel(st.provider))
       : providerLabel(state.selectedProvider);
 
-    if (busy && st.status_detail) {
+    if (isDisconnecting) {
+      $("activeSubtitle").textContent = st.status_detail || "Stopping VPN tunnel...";
+    } else if (isConnecting && st.status_detail) {
       $("activeSubtitle").textContent = st.status_detail;
+    } else if (isConnecting) {
+      $("activeSubtitle").textContent = `Connecting to ${countryName}...`;
     } else if (running) {
       const subParts = [st.city, st.hostname].filter(Boolean);
       $("activeSubtitle").textContent = subParts.join(" · ") || st.server || "Connected";
@@ -159,15 +178,37 @@
     }
 
     const ipEl = $("ipValue");
-    $("ipLabel").textContent = running ? "Public IP" : "Status";
-    if (running && st.ip) {
+    const noticeEl = $("deviceNotice");
+    if (isDisconnecting) {
+      $("ipLabel").textContent = "Status";
+      ipEl.textContent = "Disconnecting...";
+      ipEl.className = "ip-value";
+      noticeEl.hidden = true;
+    } else if (isConnecting) {
+      $("ipLabel").textContent = "Status";
+      ipEl.textContent = "Connecting...";
+      ipEl.className = "ip-value";
+      noticeEl.hidden = true;
+    } else if (deviceBypassed) {
+      $("ipLabel").textContent = "Your IP";
+      ipEl.textContent = st.client_ip || "Not routed through VPN";
+      ipEl.className = "ip-value mono";
+      noticeEl.textContent =
+        `Gateway is connected to ${countryName} (${st.ip}), but this device is NOT using it. ` +
+        `Enable Tailscale -> Exit Node: ${st.ts_hostname || "freevpn-gateway"} (tap for setup).`;
+      noticeEl.hidden = false;
+    } else if (running && st.ip) {
+      $("ipLabel").textContent = "Public IP";
       ipEl.textContent = st.ip;
       ipEl.className = "ip-value mono";
+      noticeEl.hidden = true;
     } else {
-      ipEl.textContent = busy ? "Connecting..." : (running ? "Verifying..." : "Not connected");
+      $("ipLabel").textContent = "Status";
+      ipEl.textContent = running ? "Verifying..." : "Not connected";
       ipEl.className = "ip-value";
+      noticeEl.hidden = true;
     }
-    $("copyIpBtn").hidden = !(running && st.ip);
+    $("copyIpBtn").hidden = !(running && !busy && !deviceBypassed && st.ip);
     $("rotateBtn").hidden = !running || busy;
 
     const now = Date.now() / 1000;
@@ -385,7 +426,7 @@
   }
 
   async function reconcileStatus(fallbackError, expectedRunning = null) {
-    const delays = [900, 1200, 1500, 2000, 2500];
+    const delays = [700, 1000, 1400, 1800, 2200];
     let gotStatus = false;
     for (let i = 0; i < delays.length; i += 1) {
       await new Promise((r) => setTimeout(r, delays[i]));
@@ -393,11 +434,11 @@
         state.status = await api("/api/status");
         gotStatus = true;
         renderStatus();
-        // If a connect/rotate is still running on the gateway, keep polling until settled.
-        if (state.status.connecting) {
+        // If a connect or disconnect is still settling on the gateway, wait for completion.
+        if (state.status.connecting || state.status.disconnecting) {
           const deadline = Date.now() + 35000;
-          while (state.status.connecting && Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, 1200));
+          while ((state.status.connecting || state.status.disconnecting) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, state.status.disconnecting ? 600 : 1200));
             try {
               state.status = await api("/api/status");
               renderStatus();
@@ -427,10 +468,10 @@
   }
 
   async function connectCountry(code, provider = null, serverId = null) {
-    if (state.busy) return;
+    if (state.action) return;
     state.selectedCountry = code;
     localStorage.setItem("freevpn_country", code);
-    state.busy = true;
+    state.action = "connecting";
     showError("");
     renderStatus();
     renderCountries();
@@ -449,15 +490,15 @@
     } catch (err) {
       await reconcileStatus(err.message, true);
     } finally {
-      state.busy = false;
+      state.action = null;
       renderStatus();
       renderCountries();
     }
   }
 
   async function disconnect() {
-    if (state.busy) return;
-    state.busy = true;
+    if (state.action) return;
+    state.action = "disconnecting";
     showError("");
     renderStatus();
     try {
@@ -466,20 +507,19 @@
         body: JSON.stringify({ async: true }),
       });
       renderStatus();
-      // Give the gateway ~600ms to finish tearing down tun0 cleanly, then sync status.
       await reconcileStatus("", false);
     } catch (err) {
       await reconcileStatus(err.message, false);
     } finally {
-      state.busy = false;
+      state.action = null;
       renderStatus();
       renderCountries();
     }
   }
 
   async function rotate() {
-    if (state.busy) return;
-    state.busy = true;
+    if (state.action) return;
+    state.action = "rotating";
     showError("");
     renderStatus();
     try {
@@ -489,7 +529,7 @@
     } catch (err) {
       await reconcileStatus(err.message, true);
     } finally {
-      state.busy = false;
+      state.action = null;
       renderStatus();
     }
   }
@@ -660,6 +700,7 @@
   $("setupBtn").onclick = openSetup;
   $("footerSetupBtn").onclick = openSetup;
   $("wgPill").onclick = openSetup;
+  $("deviceNotice").onclick = openSetup;
   $("tabTailscale").onclick = () => switchSetupTab("tailscale");
   $("tabWireguard").onclick = () => switchSetupTab("wireguard");
   $("tsRefreshBtn").onclick = loadTailscaleStatus;
