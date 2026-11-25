@@ -137,10 +137,32 @@ class TestLinuxVpnGateway(unittest.TestCase):
             self.assertEqual(res["ip"], "198.51.100.10")
             self.assertEqual(res["tunnel_if"], "tun0")
 
-            # Disconnect + disable kill switch enables eth0 passthrough rule
+            # Explicit disconnect restores wg0 -> eth0 passthrough even with kill switch ON
             runner.commands.clear()
             with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
-                gw.disconnect()
+                st_disc = gw.disconnect()
+            self.assertFalse(st_disc["running"])
+            self.assertTrue(st_disc["killswitch"])
+            self.assertIn(
+                ["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"],
+                runner.commands,
+            )
+
+            # Unexpected crash (running=True, _user_disconnected=False, pid dead) keeps kill switch closed
+            runner.commands.clear()
+            gw._state["running"] = True
+            gw._user_disconnected = False
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                st_crash = gw.status(check_egress=False)
+            self.assertFalse(st_crash["running"])
+            self.assertNotIn(
+                ["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"],
+                runner.commands,
+            )
+
+            # Disabling kill switch after a crash restores passthrough
+            runner.commands.clear()
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 st_off = gw.set_killswitch(False)
             self.assertFalse(st_off["running"])
             self.assertFalse(st_off["killswitch"])

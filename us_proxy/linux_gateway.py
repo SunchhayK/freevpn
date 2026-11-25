@@ -196,6 +196,11 @@ class LinuxVpnGateway:
         self.openvpn_bin = openvpn_bin
         self._lock = threading.RLock()
         self._killswitch = bool(killswitch)
+        # True initially and after an explicit user disconnect() so the iPhone
+        # keeps normal internet through wg0 -> eth0 when VPN is intentionally
+        # turned off. Set to False once a tunnel is active so an unexpected
+        # OpenVPN crash triggers the kill switch (blocks wg0 -> eth0).
+        self._user_disconnected = True
         self._eth_if = "eth0"
         self._eth_ip = ""
         self._eth_gw = ""
@@ -476,8 +481,11 @@ class LinuxVpnGateway:
             ]
         )
 
-        # When VPN is intentionally off AND kill switch is off, allow passthrough on eth0.
-        if not vpn_running and not self._killswitch:
+        # Allow wg0 -> eth0 passthrough when VPN is intentionally disconnected
+        # OR when the kill switch is disabled. Only block wg0 -> eth0 when the
+        # kill switch is armed AND OpenVPN is connecting/switching or crashed
+        # unexpectedly.
+        if not vpn_running and (not self._killswitch or self._user_disconnected):
             self._runner(
                 [
                     "iptables",
@@ -860,7 +868,12 @@ class LinuxVpnGateway:
             self._state["country_name"] = geo.country_name(target)
             self._state["killswitch"] = self._killswitch
 
+            was_running = self._is_openvpn_running()
             self._stop_openvpn_process()
+            # Keep kill switch closed while switching an active tunnel; if we
+            # were already disconnected, don't cut off normal internet if the
+            # server fetch or handshake fails.
+            self._user_disconnected = not was_running
             self._apply_firewall(vpn_running=False)
 
             prov = provider if provider and provider != "all" else None
@@ -1002,6 +1015,7 @@ class LinuxVpnGateway:
                 self._save_state()
                 return self.status(check_egress=False)
 
+            self._user_disconnected = False
             self._apply_firewall(vpn_running=True)
             self._state.update(
                 {
@@ -1031,6 +1045,7 @@ class LinuxVpnGateway:
 
     def disconnect(self) -> Dict[str, Any]:
         with self._lock:
+            self._user_disconnected = True
             self._stop_openvpn_process()
             self._apply_firewall(vpn_running=False)
             self._state.update(
