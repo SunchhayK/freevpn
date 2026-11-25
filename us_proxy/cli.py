@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, TextIO
 
 from . import __version__
 from . import privileged_helper
+from . import web_app
 from .geo import (
     COUNTRY_ALIASES,
     SUPPORTED_COUNTRIES,
@@ -2077,7 +2078,52 @@ def build_parser() -> argparse.ArgumentParser:
     tor_status = tor_sub.add_parser("status", help="show Tor status")
     tor_status.set_defaults(func=_cmd_tor_status)
 
+    # gateway ---------------------------------------------------------------
+    gw = subparsers.add_parser(
+        "gateway",
+        help="run the Linux WireGuard + OpenVPN gateway and iPhone PWA web app",
+    )
+    gw.add_argument("--host", default="0.0.0.0", help="HTTP bind address (default: %(default)s)")
+    gw.add_argument(
+        "--port",
+        type=int,
+        default=web_app.DEFAULT_WEB_PORT,
+        help="HTTP port (default: %(default)s)",
+    )
+    gw.add_argument(
+        "--data-dir",
+        default="/data",
+        help="persistent directory for WireGuard keys and caches (default: %(default)s)",
+    )
+    gw.add_argument(
+        "--wg-port",
+        type=int,
+        default=51820,
+        help="WireGuard UDP listen port (default: %(default)s)",
+    )
+    gw.add_argument("--wg-tailscale", default="", help="Tailscale host for iPhone WireGuard QR")
+    gw.add_argument("--wg-lan", default="", help="LAN host for iPhone WireGuard QR")
+    gw.add_argument(
+        "--no-bootstrap",
+        action="store_true",
+        help="skip WireGuard/iptables bootstrap (for UI preview only)",
+    )
+    gw.set_defaults(func=_cmd_gateway)
+
     return parser
+
+
+def _cmd_gateway(args: argparse.Namespace) -> int:
+    web_app.run_gateway_server(
+        host=args.host,
+        port=args.port,
+        data_dir=args.data_dir,
+        wg_port=args.wg_port,
+        wg_tailscale_host=args.wg_tailscale,
+        wg_lan_host=args.wg_lan,
+        bootstrap=not bool(args.no_bootstrap),
+    )
+    return 0
 
 
 def main(args: Optional[Sequence[str]] = None) -> int:

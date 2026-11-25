@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="FreeVPN">
+  <meta name="theme-color" content="#0b1017">
+  <title>FreeVPN</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-icon" id="brandIcon">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          </svg>
+        </span>
+        <span class="brand-name">FreeVPN</span>
+        <span class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Unprotected</span></span>
+      </div>
+      <div class="top-actions">
+        <button class="icon-btn accent" id="setupBtn" title="iPhone WireGuard Setup">iPhone</button>
+        <button class="icon-btn" id="refreshBtn" title="Refresh" aria-label="Refresh">↻</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <section class="card hero-card">
+        <div class="hero-row">
+          <button class="power-btn" id="powerBtn" aria-label="Toggle VPN">
+            <svg class="power-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+              <line x1="12" y1="2" x2="12" y2="12"/>
+            </svg>
+            <span class="spinner" id="powerSpinner" hidden></span>
+          </button>
+
+          <div class="hero-info">
+            <div class="hero-title-row">
+              <span class="flag" id="activeFlag">🇺🇸</span>
+              <span class="country-name" id="activeCountry">United States</span>
+              <span class="provider-badge" id="activeProvider">Auto</span>
+            </div>
+            <div class="hero-sub" id="activeSubtitle">Ready to connect</div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="ip-row">
+          <span class="ip-label" id="ipLabel">Status</span>
+          <span class="ip-value" id="ipValue">Not connected</span>
+          <button class="chip-btn" id="copyIpBtn" hidden>Copy</button>
+          <span class="spacer"></span>
+          <button class="chip-btn" id="rotateBtn" hidden>↻ Rotate</button>
+        </div>
+
+        <div class="error-banner" id="errorBanner" hidden>
+          <span id="errorText"></span>
+          <button class="close-x" id="dismissErrorBtn" aria-label="Dismiss">✕</button>
+        </div>
+      </section>
+
+      <section class="card telemetry-card">
+        <div class="telemetry-top">
+          <div class="speeds">
+            <span class="speed down">↓ <strong id="downRate">0 B/s</strong></span>
+            <span class="speed up">↑ <strong id="upRate">0 B/s</strong></span>
+          </div>
+          <button class="chip-btn" id="speedTestBtn">Speed Test</button>
+        </div>
+
+        <canvas id="sparkline" width="320" height="54"></canvas>
+
+        <div class="telemetry-pills">
+          <span class="pill" id="totalsPill">↓ 0 B / ↑ 0 B</span>
+          <span class="pill" id="pingPill">-- ms</span>
+          <span class="pill" id="ksPill">Kill Switch ON</span>
+          <span class="pill" id="wgPill">WireGuard Ready</span>
+        </div>
+        <div class="speedtest-line" id="speedTestLine" hidden></div>
+      </section>
+
+      <section class="card picker-card">
+        <div class="search-wrap">
+          <input id="searchInput" type="search" placeholder="Search country, code, or provider..." autocomplete="off">
+        </div>
+
+        <div class="provider-pills" id="providerPills"></div>
+
+        <div class="country-list" id="countryList">
+          <div class="empty-msg">Loading regions...</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="bottombar">
+      <label class="toggle-wrap">
+        <input type="checkbox" id="killSwitchToggle" checked>
+        <span class="toggle-track"><span class="toggle-thumb"></span></span>
+        <span class="toggle-label">Kill Switch</span>
+      </label>
+      <button class="setup-link" id="footerSetupBtn">iPhone WireGuard QR</button>
+    </footer>
+  </div>
+
+  <div class="modal-backdrop" id="setupModal" hidden>
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2>iPhone WireGuard Setup</h2>
+        <button class="close-x" id="closeSetupBtn" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <ol class="steps">
+          <li>Install the free <strong>WireGuard</strong> app from the App Store.</li>
+          <li>Choose how your iPhone reaches <strong>labyrinth</strong>:</li>
+        </ol>
+
+        <div class="preset-row" id="endpointPresets"></div>
+
+        <div class="custom-endpoint">
+          <input id="customEndpointInput" type="text" placeholder="host:51820 (optional)">
+          <button class="chip-btn" id="applyEndpointBtn">Update QR</button>
+        </div>
+
+        <div class="qr-box" id="qrBox">
+          <div class="empty-msg">Generating QR code...</div>
+        </div>
+
+        <div class="modal-actions">
+          <a class="primary-btn" id="downloadConfBtn" href="/api/wireguard/config?download=1">Download .conf</a>
+          <button class="secondary-btn" id="copyConfBtn">Copy Config</button>
+        </div>
+
+        <p class="hint">
+          In WireGuard, tap <strong>+</strong> → <strong>Create from QR code</strong> (or import the <code>.conf</code> file) and turn the tunnel ON.
+          Then in Safari tap <strong>Share → Add to Home Screen</strong> to use FreeVPN like a native iOS app.
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

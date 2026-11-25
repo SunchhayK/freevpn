@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Sequence, Tuple
 
-__all__ = ["QrError", "encode", "render_ansi"]
+__all__ = ["QrError", "encode", "render_ansi", "render_svg"]
 
 
 class QrError(ValueError):
@@ -527,3 +527,32 @@ def render_ansi(matrix: Sequence[Sequence[bool]], quiet: int = 4) -> str:
         parts.append("\033[0m")
         output.append("".join(parts))
     return "\n".join(output)
+
+
+def render_svg(matrix: Sequence[Sequence[bool]], quiet: int = 4) -> str:
+    """Render ``matrix`` as a self-contained crisp black-on-white SVG."""
+    size = len(matrix)
+    if size == 0 or any(len(row) != size for row in matrix):
+        raise QrError("Matrix must be square and non-empty")
+    dim = size + quiet * 2
+    path_parts: List[str] = []
+    for y, row in enumerate(matrix):
+        run_start: int | None = None
+        for x, cell in enumerate(row):
+            if cell and run_start is None:
+                run_start = x
+            elif not cell and run_start is not None:
+                run_len = x - run_start
+                path_parts.append(f"M{run_start + quiet} {y + quiet}h{run_len}v1h-{run_len}z")
+                run_start = None
+        if run_start is not None:
+            run_len = size - run_start
+            path_parts.append(f"M{run_start + quiet} {y + quiet}h{run_len}v1h-{run_len}z")
+    d_attr = "".join(path_parts)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {dim} {dim}" '
+        f'shape-rendering="crispEdges">'
+        f'<rect width="{dim}" height="{dim}" fill="#ffffff"/>'
+        f'<path d="{d_attr}" fill="#000000"/>'
+        f"</svg>"
+    )

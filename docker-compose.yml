@@ -1,0 +1,23 @@
+services:
+  freevpn-gateway:
+    build: .
+    container_name: freevpn-gateway
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+      - net.ipv4.conf.all.src_valid_mark=1
+    ports:
+      - "51820:51820/udp"
+      - "8787:8787/tcp"
+    environment:
+      FREEVPN_WG_TAILSCALE: "${FREEVPN_WG_TAILSCALE:-100.125.10.57}"
+      FREEVPN_WG_LAN: "${FREEVPN_WG_LAN:-192.168.18.57}"
+    volumes:
+      - freevpn_data:/data
+
+volumes:
+  freevpn_data:

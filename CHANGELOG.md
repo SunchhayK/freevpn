@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-11-25
+
+### Added
+
+- Self-hosted Linux OpenVPN + WireGuard VPN gateway (`us_proxy/linux_gateway.py`) with container policy routing (`eth0` table `100`), WireGuard peer key generation (`wg0`, `10.66.66.0/24`, MTU `1360`), `iptables` NAT + kill switch + TCP MSS clamping, and `us-proxy gateway` CLI subcommand.
+- Mobile-first iPhone PWA web app (`us_proxy/web_app.py`, `us_proxy/web_ui/`) served via stdlib `ThreadingHTTPServer` with live speed sparkline, country/provider picker, Kill Switch toggle, Speed Test, and an in-app iPhone WireGuard QR setup sheet powered by `us_proxy.qr.render_svg()`.
+- `Dockerfile` and `docker-compose.yml` for isolated one-command deployment on a Linux home server.
+
 ## [2.3.2] - 2026-11-25
 
 ### Fixed

@@ -632,6 +632,8 @@ class VpnBackend:
             return False
         if self._use_helper is not None:
             return bool(self._use_helper)
+        if getattr(self._runner, "__name__", "") != "osascript_runner":
+            return False
         return privileged_helper.is_ready()
 
     # -- paths ------------------------------------------------------------
