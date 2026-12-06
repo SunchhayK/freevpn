@@ -1278,7 +1278,6 @@ class LinuxVpnGateway:
         vless_uri = self._vless_uri(scheme, host, port)
         sub_url = f"{origin}/api/tunnel/sub?key={key}"
         singbox_profile_url = f"{origin}/api/tunnel/singbox.json?key={key}"
-        quoted = urllib.parse.quote(vless_uri, safe="")
         try:
             qr_svg = qr.render_svg(qr.encode(vless_uri, level="L"), quiet=4)
         except qr.QrError:
@@ -1295,8 +1294,8 @@ class LinuxVpnGateway:
             "sub_url": sub_url,
             "singbox_profile_url": singbox_profile_url,
             "deep_links": {
-                "hiddify": f"hiddify://import/{quoted}#FreeVPN",
-                "streisand": f"streisand://import/{quoted}",
+                "hiddify": f"hiddify://import/{sub_url}#FreeVPN",
+                "streisand": f"streisand://import/{sub_url}",
                 "singbox": (
                     "sing-box://import-remote-profile?url="
                     f"{urllib.parse.quote(singbox_profile_url, safe='')}#FreeVPN"

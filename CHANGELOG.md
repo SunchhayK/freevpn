@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.1] - 2026-12-06
+
+### Fixed
+
+- Fixed `hiddify://import/` and `streisand://import/` deep links by passing the unencoded `https://.../api/tunnel/sub?key=...` subscription URL instead of a percent-encoded `vless://` URI, preventing `No host specified in URI` errors when opening links on iOS and Android.
+
 ## [2.6.0] - 2026-12-06
 
 ### Added

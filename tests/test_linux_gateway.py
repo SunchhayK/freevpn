@@ -536,9 +536,8 @@ class TestQuickTunnelGateway(unittest.TestCase):
             self.assertTrue(cfg["qr_svg"].startswith("<svg "))
             self.assertEqual(cfg["sub_url"], f"https://vpn.example.com/api/tunnel/sub?key={key}")
             self.assertEqual(cfg["singbox_profile_url"], f"https://vpn.example.com/api/tunnel/singbox.json?key={key}")
-            quoted = urllib.parse.quote(uri, safe="")
-            self.assertEqual(cfg["deep_links"]["hiddify"], f"hiddify://import/{quoted}#FreeVPN")
-            self.assertEqual(cfg["deep_links"]["streisand"], f"streisand://import/{quoted}")
+            self.assertEqual(cfg["deep_links"]["hiddify"], f"hiddify://import/{cfg['sub_url']}#FreeVPN")
+            self.assertEqual(cfg["deep_links"]["streisand"], f"streisand://import/{cfg['sub_url']}")
             self.assertEqual(
                 cfg["deep_links"]["singbox"],
                 "sing-box://import-remote-profile?url="
