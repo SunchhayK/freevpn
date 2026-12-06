@@ -5,27 +5,59 @@
     riseup: "RiseupVPN",
     coopvpn: "CoopVPN",
   };
+  const POLL_IDLE_MS = 2500;
+  const POLL_BUSY_MS = 1000;
+  const TRANSITION_TIMEOUT_MS = 120000;
+
+  function readStore(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? fallback : v;
+    } catch (_) {
+      return fallback;
+    }
+  }
+  function writeStore(key, value) {
+    try {
+      if (value === null || value === undefined || value === "") localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch (_) {}
+  }
 
   const state = {
     status: {},
     providers: [],
     countries: [],
     serversByCountry: {},
-    selectedCountry: localStorage.getItem("freevpn_country") || "US",
+    selectedCountry: readStore("freevpn_country", "US"),
     selectedProvider: "all",
     expandedCountry: null,
     search: "",
     action: null,
-    favorites: new Set(JSON.parse(localStorage.getItem("freevpn_favs") || "[]")),
+    favorites: new Set(JSON.parse(readStore("freevpn_favs", "[]"))),
+    token: readStore("freevpn_token", ""),
+    quickStartDismissed: readStore("freevpn_qs_dismissed", "") === "1",
+    tunnelOrigin: readStore("freevpn_tunnel_origin", ""),
     lastBytesIn: null,
     lastBytesOut: null,
     lastSampleAt: null,
     samples: [],
     wgConfigText: "",
     wgEndpoint: "",
+    tunnel: null,
+    pollTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
 
   function providerLabel(id) {
     if (!id || id === "all") return "Auto";
@@ -35,7 +67,7 @@
 
   function flagOf(code) {
     const cc = (code || "").toUpperCase();
-    if (cc.length !== 2) return "🌐";
+    if (!/^[A-Z]{2}$/.test(cc)) return "🌐";
     return String.fromCodePoint(...[...cc].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65));
   }
 
@@ -54,15 +86,37 @@
     return Math.round(val) + " B/s";
   }
 
+  // Download links cannot send headers, so they carry the token in the query.
+  function withToken(path) {
+    if (!state.token) return path;
+    return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(state.token);
+  }
+
+  class UnauthorizedError extends Error {}
+
   async function api(path, options = {}) {
-    const res = await fetch(path, {
-      cache: "no-store",
-      headers: { "Content-Type": "application/json" },
-      ...options,
-    });
-    const data = await res.json();
+    const headers = { "Content-Type": "application/json" };
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+    const res = await fetch(path, { cache: "no-store", ...options, headers });
+    if (res.status === 401) {
+      showTokenModal(Boolean(state.token));
+      throw new UnauthorizedError("Gateway token required");
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch (_) {
+      throw new Error("Request failed: " + res.status);
+    }
     if (!res.ok && !data.error) throw new Error("Request failed: " + res.status);
     return data;
+  }
+
+  function showTokenModal(rejected) {
+    $("tokenError").hidden = !rejected;
+    if (!$("tokenModal").hidden) return;
+    $("tokenModal").hidden = false;
+    setTimeout(() => $("tokenInput").focus(), 50);
   }
 
   function showError(msg) {
@@ -127,11 +181,14 @@
       !isDisconnecting &&
       (state.action === "connecting" || state.action === "rotating" || Boolean(st.connecting));
     const busy = isConnecting || isDisconnecting;
-    const deviceBypassed = running && !busy && st.client_protected === false;
+    // Quick Tunnel / WireGuard users reach this page outside the tunnel, so only
+    // warn when no phone tunnel is active and the request IP is not the VPN IP.
+    const deviceBypassed =
+      running && !busy && !st.phone_tunnel_active && st.client_protected === false;
 
     if (running && st.country && state.selectedCountry !== st.country) {
       state.selectedCountry = st.country;
-      localStorage.setItem("freevpn_country", st.country);
+      writeStore("freevpn_country", st.country);
     }
     const code = (running && st.country) ? st.country : state.selectedCountry;
     const countryObj = state.countries.find((c) => c.code === code);
@@ -194,8 +251,8 @@
       ipEl.textContent = st.client_ip || "Not routed through VPN";
       ipEl.className = "ip-value mono";
       noticeEl.textContent =
-        `Gateway is connected to ${countryName} (${st.ip}), but this device is NOT using it. ` +
-        `Enable Tailscale -> Exit Node: ${st.ts_hostname || "freevpn-gateway"} (tap for setup).`;
+        `Phone not connected: the gateway is in ${countryName} (${st.ip}), but this device is ` +
+        "not using it. Tap here for the 2-tap Phone Setup.";
       noticeEl.hidden = false;
     } else if (running && st.ip) {
       $("ipLabel").textContent = "Public IP";
@@ -245,26 +302,25 @@
     $("ksPill").textContent = ks ? "Kill Switch ON" : "Kill Switch OFF";
     $("ksPill").className = "pill" + (ks ? " ok" : "");
 
+    const tunnelOn = Boolean(st.tunnel_connected);
     const wgConnected = Boolean(st.wg_peer_connected);
     const tsRunning = Boolean(st.ts_running);
-    if (tsRunning) {
-      $("wgPill").textContent = "Tailscale Exit: ON";
-      $("wgPill").className = "pill pill-btn ok";
-    } else if (wgConnected) {
-      $("wgPill").textContent = "WireGuard: ON";
-      $("wgPill").className = "pill pill-btn ok";
-    } else {
-      $("wgPill").textContent = "iPhone Tunnel: Setup";
-      $("wgPill").className = "pill pill-btn";
-    }
+    const pillText = tunnelOn
+      ? "Quick Tunnel: ON"
+      : wgConnected
+        ? "WireGuard: ON"
+        : tsRunning
+          ? "Tailscale: ON"
+          : "Set Up Phone";
+    $("wgPill").textContent = pillText;
+    $("wgPill").className = "pill pill-btn" + (tunnelOn || wgConnected || tsRunning ? " ok" : "");
+
+    $("quickStart").hidden = state.quickStartDismissed || tunnelOn || wgConnected || tsRunning;
 
     const wgBanner = $("wgLiveBanner");
-    if (wgBanner) {
-      wgBanner.textContent = wgConnected
-        ? "iPhone WireGuard Connected!"
-        : "Waiting for iPhone WireGuard handshake...";
-      wgBanner.className = "wg-live-banner" + (wgConnected ? " connected" : "");
-    }
+    wgBanner.textContent = wgConnected ? "WireGuard connected!" : "Waiting for WireGuard handshake...";
+    wgBanner.className = "wg-live-banner" + (wgConnected ? " connected" : "");
+    renderTunnelBanner();
 
     if (st.error) {
       showError(st.error);
@@ -341,14 +397,17 @@
         row.onclick = () => connectCountry(c.code);
 
         const tags = (c.providers || [])
-          .map((p) => `<span class="mini-tag ${p}">${providerLabel(p)}</span>`)
+          .map((p) => {
+            const cls = String(p).replace(/[^a-z0-9-]/gi, "");
+            return `<span class="mini-tag ${cls}">${escapeHtml(providerLabel(p))}</span>`;
+          })
           .join("");
-        const ping = c.best_ping_ms ? `${c.best_ping_ms}ms` : "";
+        const ping = c.best_ping_ms ? `${escapeHtml(c.best_ping_ms)}ms` : "";
 
         row.innerHTML = `
           <span class="flag">${flagOf(c.code)}</span>
           <div class="country-main">
-            <div class="country-title">${c.name} <span class="country-count">${c.servers}</span></div>
+            <div class="country-title">${escapeHtml(c.name)} <span class="country-count">${escapeHtml(c.servers)}</span></div>
             <div class="country-tags">${tags}</div>
           </div>
           <span class="ping-label">${ping}</span>
@@ -361,7 +420,7 @@
           e.stopPropagation();
           if (state.favorites.has(c.code)) state.favorites.delete(c.code);
           else state.favorites.add(c.code);
-          localStorage.setItem("freevpn_favs", JSON.stringify([...state.favorites]));
+          writeStore("freevpn_favs", JSON.stringify([...state.favorites]));
           renderCountries();
         };
 
@@ -398,10 +457,10 @@
               item.className = "server-item";
               item.innerHTML = `
                 <div>
-                  <div><strong>${s.hostname || s.ip}</strong></div>
-                  <div class="server-meta">${s.provider_name} · ${(s.proto || "udp").toUpperCase()}:${s.port}</div>
+                  <div><strong>${escapeHtml(s.hostname || s.ip)}</strong></div>
+                  <div class="server-meta">${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())}:${escapeHtml(s.port)}</div>
                 </div>
-                <div class="ping-label">${s.ping_ms ? s.ping_ms + " ms" : ""}</div>
+                <div class="ping-label">${s.ping_ms ? escapeHtml(s.ping_ms) + " ms" : ""}</div>
               `;
               item.onclick = () => connectCountry(c.code, s.provider, s.id);
               drawer.appendChild(item);
@@ -425,70 +484,50 @@
     }
   }
 
-  async function reconcileStatus(fallbackError, expectedRunning = null) {
-    const delays = [700, 1000, 1400, 1800, 2200];
-    let gotStatus = false;
-    for (let i = 0; i < delays.length; i += 1) {
-      await new Promise((r) => setTimeout(r, delays[i]));
-      try {
-        state.status = await api("/api/status");
-        gotStatus = true;
-        renderStatus();
-        // If a connect or disconnect is still settling on the gateway, wait for completion.
-        if (state.status.connecting || state.status.disconnecting) {
-          const deadline = Date.now() + 35000;
-          while ((state.status.connecting || state.status.disconnecting) && Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, state.status.disconnecting ? 600 : 1200));
-            try {
-              state.status = await api("/api/status");
-              renderStatus();
-            } catch (_) {}
-          }
-        }
-        break;
-      } catch (_) {
-        // Route switches (eth0 <-> tun0) briefly rebind Tailscale; retry quietly.
-      }
-    }
-    if (!gotStatus) {
-      if (fallbackError) showError(fallbackError);
-      return;
-    }
-    if (state.status.error) {
-      showError(state.status.error);
-    } else if (expectedRunning === false && !state.status.running) {
-      showError("");
-    } else if (expectedRunning === true && state.status.running) {
-      showError("");
-    } else if (expectedRunning === null) {
-      showError("");
-    } else if (fallbackError) {
-      showError(fallbackError);
-    }
+  function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
   }
 
-  async function connectCountry(code, provider = null, serverId = null) {
+  // Poll fast until the gateway finishes connecting/disconnecting. Each poll is a
+  // short request, so mobile Safari never hits a long-request timeout.
+  async function waitForTransition() {
+    const deadline = Date.now() + TRANSITION_TIMEOUT_MS;
+    let failures = 0;
+    while (Date.now() < deadline) {
+      await sleep(POLL_BUSY_MS);
+      try {
+        state.status = await api("/api/status");
+        failures = 0;
+        renderStatus();
+        if (!state.status.connecting && !state.status.disconnecting) return true;
+      } catch (err) {
+        if (err instanceof UnauthorizedError) return false;
+        failures += 1; // route switches can drop a request or two; keep polling
+        if (failures > 20) return false;
+      }
+    }
+    return false;
+  }
+
+  async function runTransition(action, path, body, expectRunning) {
     if (state.action) return;
-    state.selectedCountry = code;
-    localStorage.setItem("freevpn_country", code);
-    state.action = "connecting";
+    state.action = action;
     showError("");
     renderStatus();
     renderCountries();
     try {
-      const res = await api("/api/connect", {
-        method: "POST",
-        body: JSON.stringify({
-          country: code,
-          provider: provider || (state.selectedProvider === "all" ? null : state.selectedProvider),
-          server_id: serverId,
-          killswitch: $("killSwitchToggle").checked,
-        }),
-      });
-      state.status = res;
-      if (res.error) showError(res.error);
-    } catch (err) {
-      await reconcileStatus(err.message, true);
+      try {
+        state.status = await api(path, { method: "POST", body: JSON.stringify({ ...body, async: true }) });
+        renderStatus();
+      } catch (err) {
+        if (err instanceof UnauthorizedError) return;
+        // The request may have landed even if the response was lost.
+      }
+      const settled = await waitForTransition();
+      const st = state.status;
+      if (st.error) showError(st.error);
+      else if (!settled) showError("The gateway is taking longer than usual. Check again in a moment.");
+      else if (Boolean(st.running) === expectRunning) showError("");
     } finally {
       state.action = null;
       renderStatus();
@@ -496,49 +535,42 @@
     }
   }
 
-  async function disconnect() {
+  function connectCountry(code, provider = null, serverId = null) {
     if (state.action) return;
-    state.action = "disconnecting";
-    showError("");
-    renderStatus();
-    try {
-      state.status = await api("/api/disconnect", {
-        method: "POST",
-        body: JSON.stringify({ async: true }),
-      });
-      renderStatus();
-      await reconcileStatus("", false);
-    } catch (err) {
-      await reconcileStatus(err.message, false);
-    } finally {
-      state.action = null;
-      renderStatus();
-      renderCountries();
-    }
+    state.selectedCountry = code;
+    writeStore("freevpn_country", code);
+    return runTransition("connecting", "/api/connect", {
+      country: code,
+      provider: provider || (state.selectedProvider === "all" ? null : state.selectedProvider),
+      server_id: serverId,
+      killswitch: $("killSwitchToggle").checked,
+    }, true);
   }
 
-  async function rotate() {
-    if (state.action) return;
-    state.action = "rotating";
-    showError("");
-    renderStatus();
-    try {
-      const res = await api("/api/rotate", { method: "POST", body: "{}" });
-      state.status = res;
-      if (res.error) showError(res.error);
-    } catch (err) {
-      await reconcileStatus(err.message, true);
-    } finally {
-      state.action = null;
-      renderStatus();
-    }
+  function disconnect() {
+    return runTransition("disconnecting", "/api/disconnect", {}, false);
+  }
+
+  function rotate() {
+    return runTransition("rotating", "/api/rotate", {}, true);
+  }
+
+  function schedulePoll(delay) {
+    clearTimeout(state.pollTimer);
+    if (document.hidden) return;
+    state.pollTimer = setTimeout(pollStatus, delay);
   }
 
   async function pollStatus() {
+    if (document.hidden || !$("tokenModal").hidden) return;
     try {
-      state.status = await api("/api/status");
-      renderStatus();
+      if (!state.action) {
+        state.status = await api("/api/status");
+        renderStatus();
+      }
     } catch (_) {}
+    const busy = state.status.connecting || state.status.disconnecting;
+    schedulePoll(busy ? POLL_BUSY_MS : POLL_IDLE_MS);
   }
 
   async function loadAll() {
@@ -556,8 +588,9 @@
       renderProviders();
       renderCountries();
     } catch (err) {
-      showError(err.message);
+      if (!(err instanceof UnauthorizedError)) showError(err.message);
     }
+    schedulePoll(POLL_IDLE_MS);
   }
 
   async function loadWireGuardConfig(endpointHost = "") {
@@ -568,8 +601,8 @@
       state.wgConfigText = res.config || "";
       state.wgEndpoint = res.endpoint || "";
       $("customEndpointInput").value = res.endpoint || "";
-      $("downloadConfBtn").href = "/api/wireguard/config?download=1" +
-        (endpointHost ? "&endpoint=" + encodeURIComponent(endpointHost) : "");
+      $("downloadConfBtn").href = withToken("/api/wireguard/config?download=1" +
+        (endpointHost ? "&endpoint=" + encodeURIComponent(endpointHost) : ""));
 
       const presets = $("endpointPresets");
       presets.innerHTML = "";
@@ -587,7 +620,7 @@
         $("qrBox").innerHTML = '<div class="empty-msg">Endpoint too long for QR; use Download .conf below.</div>';
       }
     } catch (err) {
-      $("qrBox").innerHTML = `<div class="empty-msg">${err.message}</div>`;
+      $("qrBox").innerHTML = `<div class="empty-msg">${escapeHtml(err.message)}</div>`;
     }
   }
 
@@ -674,62 +707,197 @@
     }
   }
 
-  async function loadTailscaleStatus() {
+  async function tailscaleAction(path, method = "GET") {
     try {
-      const ts = await api("/api/tailscale/status");
-      renderTailscale(ts);
+      const opts = method === "POST" ? { method: "POST", body: "{}" } : {};
+      renderTailscale(await api(path, opts));
     } catch (err) {
       $("tsLiveBanner").textContent = err.message;
     }
   }
 
-  function switchSetupTab(tab) {
-    const isTs = tab === "tailscale";
-    $("tabTailscale").className = "tab-btn" + (isTs ? " active" : "");
-    $("tabWireguard").className = "tab-btn" + (!isTs ? " active" : "");
-    $("panelTailscale").hidden = !isTs;
-    $("panelWireguard").hidden = isTs;
-    if (isTs) loadTailscaleStatus();
-    else loadWireGuardConfig();
+  // -- Quick Tunnel ---------------------------------------------------------
+
+  function renderTunnelBanner() {
+    const banner = $("tunnelLiveBanner");
+    const st = state.status;
+    if (st.tunnel_connected) {
+      const n = Number(st.tunnel_active_conns) || 0;
+      banner.textContent = "Quick Tunnel Connected" + (n ? ` · ${n} active` : "");
+      banner.className = "wg-live-banner connected";
+    } else if (st.tunnel_ready === false) {
+      banner.textContent = "Quick Tunnel engine (sing-box) is not running on the gateway.";
+      banner.className = "wg-live-banner";
+    } else {
+      banner.textContent = "Ready — works anywhere, no Tailscale";
+      banner.className = "wg-live-banner ready";
+    }
   }
 
-  function openSetup() {
-    $("setupModal").hidden = false;
-    switchSetupTab("tailscale");
+  async function loadTunnelConfig() {
+    const qs = state.tunnelOrigin ? "?origin=" + encodeURIComponent(state.tunnelOrigin) : "";
+    try {
+      const cfg = await api("/api/tunnel/config" + qs);
+      state.tunnel = cfg;
+      $("tunnelOriginChip").textContent = cfg.origin || window.location.origin;
+      $("originInput").value = cfg.origin || "";
+      $("tunnelLanNote").hidden = !cfg.is_lan;
+      const links = cfg.deep_links || {};
+      $("openHiddifyBtn").href = links.hiddify || "#";
+      $("openStreisandBtn").href = links.streisand || "#";
+      $("openSingboxBtn").href = links.singbox || "#";
+      $("tunnelQrBox").innerHTML = cfg.qr_svg ||
+        '<div class="empty-msg">Address too long for a QR code; use Copy Link.</div>';
+    } catch (err) {
+      $("tunnelOriginChip").textContent = window.location.origin;
+      if (!(err instanceof UnauthorizedError)) showError(err.message);
+    }
   }
-  $("setupBtn").onclick = openSetup;
-  $("footerSetupBtn").onclick = openSetup;
-  $("wgPill").onclick = openSetup;
-  $("deviceNotice").onclick = openSetup;
-  $("tabTailscale").onclick = () => switchSetupTab("tailscale");
-  $("tabWireguard").onclick = () => switchSetupTab("wireguard");
-  $("tsRefreshBtn").onclick = loadTailscaleStatus;
+
+  // -- Direct OpenVPN -------------------------------------------------------
+
+  function fillOvpnCountries() {
+    const sel = $("ovpnCountrySelect");
+    const current = sel.value || state.selectedCountry;
+    const items = state.countries.length
+      ? state.countries
+      : [{ code: state.selectedCountry, name: state.selectedCountry }];
+    sel.innerHTML = items
+      .map((c) => `<option value="${escapeHtml(c.code)}">${flagOf(c.code)} ${escapeHtml(c.name)}</option>`)
+      .join("");
+    sel.value = items.some((c) => c.code === current) ? current : items[0].code;
+  }
+
+  async function loadOvpnProfile() {
+    const country = $("ovpnCountrySelect").value || state.selectedCountry;
+    const banner = $("ovpnLoginBanner");
+    banner.textContent = "Preparing profile...";
+    banner.className = "wg-live-banner";
+    $("ovpnQrBox").innerHTML = '<div class="empty-msg">Generating QR code...</div>';
+    const dl = "/api/ovpn/profile?country=" + encodeURIComponent(country) + "&download=1";
+    $("downloadOvpnBtn").href = withToken(dl);
+    try {
+      const res = await api("/api/ovpn/profile?country=" + encodeURIComponent(country));
+      if (!res.ok) {
+        banner.textContent = res.error || "No profile available for this country.";
+        $("ovpnQrBox").innerHTML = "";
+        return;
+      }
+      banner.textContent = res.requires_login
+        ? `${res.provider_name}: public login ${res.username} / ${res.password} — save once`
+        : `${res.provider_name}: zero login needed — cert included`;
+      banner.className = "wg-live-banner" + (res.requires_login ? "" : " connected");
+      $("ovpnQrBox").innerHTML = res.qr_svg ||
+        '<div class="empty-msg">Use Download .ovpn on the phone.</div>';
+    } catch (err) {
+      banner.textContent = err.message;
+      $("ovpnQrBox").innerHTML = "";
+    }
+  }
+
+  // -- setup modal ----------------------------------------------------------
+
+  const SETUP_PANELS = { tunnel: "panelTunnel", ovpn: "panelOvpn", wireguard: "panelWireguard" };
+
+  function switchSetupTab(tab) {
+    document.querySelectorAll(".setup-tabs .tab-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
+    });
+    Object.entries(SETUP_PANELS).forEach(([key, id]) => { $(id).hidden = key !== tab; });
+    if (tab === "tunnel") loadTunnelConfig();
+    else if (tab === "ovpn") {
+      fillOvpnCountries();
+      loadOvpnProfile();
+    } else loadWireGuardConfig();
+  }
+
+  function openSetup(tab = "tunnel") {
+    $("setupModal").hidden = false;
+    switchSetupTab(tab);
+  }
+
+  async function copyText(btn, text, label) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = label; }, 1400);
+    } catch (_) {}
+  }
+
+  $("setupBtn").onclick = () => openSetup();
+  $("footerSetupBtn").onclick = () => openSetup();
+  $("wgPill").onclick = () => openSetup();
+  $("deviceNotice").onclick = () => openSetup();
+  $("quickStartBtn").onclick = () => openSetup();
+  $("dismissQuickStartBtn").onclick = () => {
+    state.quickStartDismissed = true;
+    writeStore("freevpn_qs_dismissed", "1");
+    $("quickStart").hidden = true;
+  };
+  document.querySelectorAll(".setup-tabs .tab-btn").forEach((btn) => {
+    btn.onclick = () => switchSetupTab(btn.dataset.tab);
+  });
+
+  $("toggleOriginBtn").onclick = () => { $("originEditor").hidden = !$("originEditor").hidden; };
+  $("applyOriginBtn").onclick = () => {
+    const value = $("originInput").value.trim().replace(/\/+$/, "");
+    if (value && !/^https?:\/\/[^/\s@]+$/i.test(value)) {
+      $("originInput").focus();
+      return;
+    }
+    state.tunnelOrigin = value;
+    writeStore("freevpn_tunnel_origin", value);
+    $("originEditor").hidden = true;
+    loadTunnelConfig();
+  };
+  $("copyVlessBtn").onclick = () =>
+    copyText($("copyVlessBtn"), state.tunnel && state.tunnel.vless_uri, "Copy Link");
+  $("toggleTunnelQrBtn").onclick = () => {
+    const box = $("tunnelQrBox");
+    box.hidden = !box.hidden;
+    $("toggleTunnelQrBtn").textContent = box.hidden ? "Show QR Code" : "Hide QR Code";
+  };
+
+  $("ovpnCountrySelect").onchange = loadOvpnProfile;
+
+  $("legacyTailscale").addEventListener("toggle", () => {
+    if ($("legacyTailscale").open) tailscaleAction("/api/tailscale/status");
+  });
+  $("tsRefreshBtn").onclick = () => tailscaleAction("/api/tailscale/status");
+  $("tsLogoutBtn").onclick = () => tailscaleAction("/api/tailscale/logout", "POST");
   $("tsConnectBtn").onclick = async () => {
     $("tsConnectBtn").disabled = true;
     $("tsConnectBtn").textContent = "Starting...";
     try {
-      const ts = await api("/api/tailscale/up", { method: "POST", body: "{}" });
-      renderTailscale(ts);
-    } catch (err) {
-      $("tsLiveBanner").textContent = err.message;
+      await tailscaleAction("/api/tailscale/up", "POST");
     } finally {
       $("tsConnectBtn").disabled = false;
     }
   };
+
   $("closeSetupBtn").onclick = () => { $("setupModal").hidden = true; };
   $("setupModal").onclick = (e) => {
     if (e.target === $("setupModal")) $("setupModal").hidden = true;
   };
   $("applyEndpointBtn").onclick = () => loadWireGuardConfig($("customEndpointInput").value.trim());
-  $("copyConfBtn").onclick = async () => {
-    if (!state.wgConfigText) return;
-    try {
-      await navigator.clipboard.writeText(state.wgConfigText);
-      $("copyConfBtn").textContent = "Copied!";
-      setTimeout(() => { $("copyConfBtn").textContent = "Copy Config"; }, 1400);
-    } catch (_) {}
+  $("copyConfBtn").onclick = () => copyText($("copyConfBtn"), state.wgConfigText, "Copy Config");
+
+  $("tokenForm").onsubmit = (e) => {
+    e.preventDefault();
+    const value = $("tokenInput").value.trim();
+    if (!value) return;
+    state.token = value;
+    writeStore("freevpn_token", value);
+    $("tokenModal").hidden = true;
+    $("tokenInput").value = "";
+    loadAll();
   };
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearTimeout(state.pollTimer);
+    else pollStatus();
+  });
+
   loadAll();
-  setInterval(pollStatus, 2000);
 })();

@@ -1,18 +1,27 @@
-"""Stdlib HTTP server & JSON API for the FreeVPN iPhone PWA web app."""
+"""Stdlib HTTP server & JSON API for the FreeVPN phone PWA web app.
+
+Also multiplexes the Quick Tunnel: ``GET /ws`` WebSocket upgrades are spliced
+as raw TCP into the gateway's local sing-box VLESS inbound, so phones connect
+through the same port (and Cloudflare Tunnel) as the web UI.
+"""
 
 from __future__ import annotations
 
+import base64
 import hmac
 import ipaddress
 import json
 import os
+import selectors
+import socket
+import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from . import linux_gateway
+from . import linux_gateway, qr
 
 __all__ = ["DEFAULT_WEB_PORT", "create_server", "run_gateway_server"]
 
@@ -43,8 +52,24 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, GatewayRequestHandler)
 
 
+_SPLICE_CHUNK = 32 * 1024
+_WS_FORWARD_HEADERS = (
+    "Host",
+    "Upgrade",
+    "Connection",
+    "Sec-WebSocket-Key",
+    "Sec-WebSocket-Version",
+    "Sec-WebSocket-Protocol",
+    "Sec-WebSocket-Extensions",
+    "User-Agent",
+)
+
+
 class GatewayRequestHandler(BaseHTTPRequestHandler):
     server: GatewayHTTPServer  # type: ignore[assignment]
+    # Unbuffered reads: nothing past the request headers is ever buffered, so
+    # a /ws upgrade can hand the raw socket to the tunnel without losing bytes.
+    rbufsize = 0
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep container stdout concise.
@@ -80,7 +105,140 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         enriched["client_ip"] = client_ip
         enriched["client_is_public"] = is_public
         enriched["client_protected"] = client_protected
+        # Quick Tunnel clients reach the PWA outside the tunnel (so controls
+        # survive country switches), so their client IP never matches the VPN.
+        enriched["phone_tunnel_active"] = bool(
+            payload.get("tunnel_connected")
+            or payload.get("wg_peer_connected")
+            or client_protected is True
+        )
         return enriched
+
+    def _request_origin(self, query: Dict[str, Any]) -> str:
+        """Public origin the phone used: ?origin= override, then proxy headers, then Host."""
+        override = str((query.get("origin") or [""])[0]).strip().rstrip("/")
+        if override:
+            parsed = urllib.parse.urlsplit(override)
+            if parsed.scheme in ("http", "https") and parsed.netloc and "@" not in parsed.netloc:
+                return f"{parsed.scheme}://{parsed.netloc}"
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        if not proto:
+            try:
+                visitor = json.loads(self.headers.get("CF-Visitor") or "{}")
+                proto = str(visitor.get("scheme") or "").lower() if isinstance(visitor, dict) else ""
+            except ValueError:
+                proto = ""
+        if proto not in ("http", "https"):
+            proto = "http"
+        host = (self.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        host = host or (self.headers.get("Host") or "").strip()
+        if not host or any(c in host for c in "/@ "):
+            return ""
+        return f"{proto}://{host}"
+
+    def _tunnel_origin(self, query: Dict[str, Any]) -> str:
+        """?origin= wins, then FREEVPN_PUBLIC_URL, then whatever host the phone used."""
+        if (query.get("origin") or [""])[0]:
+            explicit = self._request_origin({"origin": query["origin"]})
+            if explicit:
+                return explicit
+        return self.server.gateway.public_url or self._request_origin({})
+
+    def _profile_key_ok(self, query: Dict[str, Any]) -> bool:
+        key = str((query.get("key") or [""])[0])
+        return bool(key) and self.server.gateway.verify_profile_key(key)
+
+    def _send_bytes(
+        self,
+        body: bytes,
+        content_type: str,
+        *,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None:
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _handle_ws_tunnel(self) -> None:
+        """Splice a WebSocket upgrade into sing-box's local VLESS/WS inbound."""
+        self.close_connection = True
+        if "websocket" not in (self.headers.get("Upgrade") or "").lower():
+            body = b"WebSocket upgrade required\n"
+            self.send_response(HTTPStatus.UPGRADE_REQUIRED)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        gw = self.server.gateway
+        try:
+            upstream = socket.create_connection(("127.0.0.1", gw.tunnel_ws_port), timeout=5.0)
+        except OSError:
+            self._send_json({"ok": False, "error": "Quick Tunnel is not running"}, HTTPStatus.BAD_GATEWAY)
+            return
+
+        client = self.connection
+        for sock in (client, upstream):
+            try:
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            except OSError:
+                pass
+            sock.settimeout(None)
+
+        lines = [f"GET {self.path} HTTP/1.1"]
+        for name in _WS_FORWARD_HEADERS:
+            value = self.headers.get(name)
+            if value:
+                lines.append(f"{name}: {value}")
+        gw.record_tunnel_connect()
+        rx = tx = 0
+        last_flush = time.monotonic()
+        sel = selectors.DefaultSelector()
+        try:
+            upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            sel.register(client, selectors.EVENT_READ, upstream)
+            sel.register(upstream, selectors.EVENT_READ, client)
+            open_sides = 2
+            while open_sides:
+                for key, _mask in sel.select(timeout=30.0):
+                    src, dst = key.fileobj, key.data
+                    data = src.recv(_SPLICE_CHUNK)  # type: ignore[union-attr]
+                    if not data:
+                        sel.unregister(src)
+                        open_sides -= 1
+                        try:
+                            dst.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                        continue
+                    dst.sendall(data)
+                    if src is client:
+                        rx += len(data)
+                    else:
+                        tx += len(data)
+                if rx or tx:
+                    now = time.monotonic()
+                    if now - last_flush >= 1.0:
+                        gw.record_tunnel_activity(rx, tx)
+                        rx = tx = 0
+                        last_flush = now
+        except OSError:
+            pass
+        finally:
+            sel.close()
+            if rx or tx:
+                gw.record_tunnel_activity(rx, tx)
+            gw.record_tunnel_disconnect()
+            upstream.close()
 
     def _send_json(self, payload: Dict[str, Any], status: int = HTTPStatus.OK) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -124,8 +282,16 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             return {}
         if length > 65536:
             raise ValueError("Request body too large")
-        raw = self.rfile.read(length)
-        data = json.loads(raw.decode("utf-8"))
+        # rfile is unbuffered (rbufsize = 0), so a single read may return short.
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = json.loads(b"".join(chunks).decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object")
         return data
@@ -141,15 +307,41 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         if path in ("/style.css", "/app.js", "/manifest.json", "/icon.svg"):
             self._send_file(path.lstrip("/"))
             return
+        if path == "/ws":
+            # VLESS authenticates each session with its 128-bit UUID.
+            self._handle_ws_tunnel()
+            return
 
         if not path.startswith("/api/"):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
+
+        gw = self.server.gateway
+        if path in ("/api/tunnel/singbox.json", "/api/tunnel/sub"):
+            # Profile URLs are imported by phone apps that cannot send a Bearer header.
+            if not (self._profile_key_ok(query) or self._authorized()):
+                self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return
+            origin = self._tunnel_origin(query)
+            if path == "/api/tunnel/singbox.json":
+                body = json.dumps(gw.render_singbox_client_json(public_origin=origin), indent=2)
+                self._send_bytes(body.encode("utf-8"), "application/json; charset=utf-8")
+            else:
+                uri = gw.render_tunnel_client_config(public_origin=origin)["vless_uri"]
+                self._send_bytes(
+                    base64.b64encode((uri + "\n").encode("utf-8")),
+                    "text/plain; charset=utf-8",
+                    extra_headers={
+                        "Profile-Title": "base64:" + base64.b64encode(b"FreeVPN").decode("ascii"),
+                        "Profile-Update-Interval": "24",
+                    },
+                )
+            return
+
         if not self._authorized():
             self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
 
-        gw = self.server.gateway
         try:
             if path == "/api/status":
                 check_egress = (query.get("egress") or ["0"])[0] in ("1", "true", "yes")
@@ -168,6 +360,26 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(gw.list_servers(country=country, provider=prov, limit=limit))
             elif path == "/api/tailscale/status":
                 self._send_json(gw.tailscale_status())
+            elif path == "/api/tunnel/config":
+                self._send_json(gw.render_tunnel_client_config(public_origin=self._tunnel_origin(query)))
+            elif path == "/api/ovpn/profile":
+                payload = gw.render_direct_ovpn(
+                    country=(query.get("country") or ["US"])[0],
+                    provider=(query.get("provider") or [None])[0] or None,
+                    server_id=(query.get("server_id") or [None])[0] or None,
+                )
+                if not payload.get("ok"):
+                    self._send_json(payload, HTTPStatus.NOT_FOUND)
+                elif (query.get("download") or ["0"])[0] in ("1", "true"):
+                    self._send_bytes(
+                        payload["config"].encode("utf-8"),
+                        "application/x-openvpn-profile",
+                        extra_headers={
+                            "Content-Disposition": f'attachment; filename="{payload["filename"]}"'
+                        },
+                    )
+                else:
+                    self._send_json(self._with_ovpn_download(payload, query))
             elif path == "/api/wireguard/config":
                 endpoint = (query.get("endpoint") or [None])[0]
                 payload = gw.render_client_config(endpoint_host=endpoint)
@@ -188,6 +400,23 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
 
+    def _with_ovpn_download(self, payload: Dict[str, Any], query: Dict[str, Any]) -> Dict[str, Any]:
+        """Add a phone-scannable download URL (and its QR) for a direct .ovpn."""
+        params = {"country": payload["country"], "download": "1"}
+        for name in ("provider", "server_id"):
+            value = (query.get(name) or [""])[0]
+            if value:
+                params[name] = value
+        if self.server.auth_token:
+            params["token"] = self.server.auth_token
+        origin = self._tunnel_origin(query) or "http://127.0.0.1:8787"
+        url = f"{origin}/api/ovpn/profile?{urllib.parse.urlencode(params)}"
+        try:
+            qr_svg = qr.render_svg(qr.encode(url, level="L"), quiet=4)
+        except qr.QrError:
+            qr_svg = ""
+        return {**payload, "download_url": url, "qr_svg": qr_svg}
+
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
@@ -202,7 +431,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json_body()
             if path == "/api/connect":
-                res = gw.connect(
+                connect = gw.connect_async if body.get("async") else gw.connect
+                res = connect(
                     country=str(body.get("country") or "US"),
                     provider=body.get("provider") or None,
                     server_id=body.get("server_id") or None,
@@ -216,7 +446,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(self._attach_client_status(gw.disconnect()))
             elif path == "/api/rotate":
-                res = gw.rotate(
+                rotate = gw.rotate_async if body.get("async") else gw.rotate
+                res = rotate(
                     country=body.get("country") or None,
                     provider=body.get("provider") or None,
                 )
@@ -265,6 +496,7 @@ def run_gateway_server(
         wg_public_host=wg_public_host or os.environ.get("FREEVPN_WG_PUBLIC", ""),
         wg_tailscale_host=wg_tailscale_host or os.environ.get("FREEVPN_WG_TAILSCALE", ""),
         ts_hostname=os.environ.get("FREEVPN_TS_HOSTNAME", linux_gateway.TS_DEFAULT_HOSTNAME),
+        public_url=os.environ.get("FREEVPN_PUBLIC_URL", ""),
     )
     if bootstrap:
         gw.bootstrap()

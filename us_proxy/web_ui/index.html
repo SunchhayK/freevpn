@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="stylesheet" href="/style.css?v=2.5.4">
+  <link rel="stylesheet" href="/style.css?v=2.6.0">
 </head>
 <body>
   <div class="app">
@@ -26,7 +26,7 @@
         <span class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Unprotected</span></span>
       </div>
       <div class="top-actions">
-        <button class="icon-btn accent" id="setupBtn" title="iPhone WireGuard Setup">iPhone</button>
+        <button class="icon-btn accent" id="setupBtn" title="Connect your phone">Phone</button>
         <button class="icon-btn" id="refreshBtn" title="Refresh" aria-label="Refresh">↻</button>
       </div>
     </header>
@@ -70,6 +70,22 @@
         </div>
       </section>
 
+      <section class="card quickstart-card" id="quickStart" hidden>
+        <div class="quickstart-head">
+          <div>
+            <div class="quickstart-title">Connect your phone (no Tailscale)</div>
+            <div class="quickstart-sub">iPhone &amp; Android · works on 4G/5G and any Wi-Fi</div>
+          </div>
+          <button class="close-x" id="dismissQuickStartBtn" aria-label="Hide">✕</button>
+        </div>
+        <ol class="quickstart-steps">
+          <li>Install a free app: Hiddify, Streisand, sing-box or v2rayNG.</li>
+          <li>Tap <strong>Open in app</strong> to import FreeVPN, then turn it ON once.</li>
+          <li>Switch countries right here anytime.</li>
+        </ol>
+        <button class="primary-btn" id="quickStartBtn" type="button">Set up in 2 taps</button>
+      </section>
+
       <section class="card telemetry-card">
         <div class="telemetry-top">
           <div class="speeds">
@@ -85,7 +101,7 @@
           <span class="pill" id="totalsPill">↓ 0 B / ↑ 0 B</span>
           <span class="pill" id="pingPill">Ping --</span>
           <span class="pill" id="ksPill">Kill Switch ON</span>
-          <button class="pill pill-btn" id="wgPill" type="button">iPhone Tunnel: Setup</button>
+          <button class="pill pill-btn" id="wgPill" type="button">Set Up Phone</button>
         </div>
         <div class="speedtest-line" id="speedTestLine" hidden></div>
       </section>
@@ -109,50 +125,88 @@
         <span class="toggle-track"><span class="toggle-thumb"></span></span>
         <span class="toggle-label">Kill Switch</span>
       </label>
-      <button class="setup-link" id="footerSetupBtn">iPhone Setup</button>
+      <button class="setup-link" id="footerSetupBtn">Phone Setup</button>
     </footer>
   </div>
 
   <div class="modal-backdrop" id="setupModal" hidden>
     <div class="modal-sheet">
       <div class="modal-header">
-        <h2>iPhone Setup</h2>
+        <h2>Phone Setup</h2>
         <button class="close-x" id="closeSetupBtn" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div class="setup-tabs">
-          <button class="tab-btn active" id="tabTailscale" type="button">Tailscale (Anywhere)</button>
-          <button class="tab-btn" id="tabWireguard" type="button">WireGuard (Wi-Fi)</button>
+        <div class="setup-tabs three">
+          <button class="tab-btn active" data-tab="tunnel" type="button">Quick Tunnel<span class="tab-tag">Best</span></button>
+          <button class="tab-btn" data-tab="ovpn" type="button">Direct OpenVPN</button>
+          <button class="tab-btn" data-tab="wireguard" type="button">WireGuard</button>
         </div>
 
-        <div id="panelTailscale">
-          <div class="wg-live-banner" id="tsLiveBanner">Checking Tailscale status...</div>
+        <div id="panelTunnel" class="setup-panel">
+          <div class="wg-live-banner" id="tunnelLiveBanner">Ready — works anywhere, no Tailscale</div>
 
-          <ol class="steps">
-            <li>Tap <strong>Connect Tailscale</strong> below and sign in to your Tailscale account.</li>
-            <li>In <a class="inline-link" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale Admin Console</a>, open <strong>freevpn-gateway</strong> → <strong>Edit route settings</strong> → enable <strong>Use as exit node</strong>.</li>
-            <li>In the free <strong>Tailscale</strong> iOS app, select <strong>Exit Node → freevpn-gateway</strong> and turn Tailscale ON. Works anywhere on 4G/5G/Wi-Fi behind CGNAT.</li>
-          </ol>
+          <div class="addr-row">
+            <span class="addr-label">Server</span>
+            <span class="addr-chip mono" id="tunnelOriginChip">—</span>
+            <button class="chip-btn" id="toggleOriginBtn" type="button">Change</button>
+          </div>
+          <div class="lan-note" id="tunnelLanNote" hidden>
+            This is a home-network address, so it only works on your Wi-Fi. Open FreeVPN through
+            your public URL (e.g. Cloudflare Tunnel) or set <code>FREEVPN_PUBLIC_URL</code> to use it on 4G/5G.
+          </div>
+          <div class="custom-endpoint" id="originEditor" hidden>
+            <input id="originInput" type="url" placeholder="https://vpn.example.com" autocomplete="off">
+            <button class="chip-btn" id="applyOriginBtn" type="button">Update</button>
+          </div>
 
+          <div class="step-title"><span class="step-num">1</span>Install a free app <span class="muted">· no account needed</span></div>
+          <div class="app-pills">
+            <a class="app-pill" href="https://apps.apple.com/app/id6596777532" target="_blank" rel="noopener">Hiddify <small>iOS</small></a>
+            <a class="app-pill" href="https://play.google.com/store/apps/details?id=app.hiddify.com" target="_blank" rel="noopener">Hiddify <small>Android</small></a>
+            <a class="app-pill" href="https://apps.apple.com/app/id6450534064" target="_blank" rel="noopener">Streisand <small>iOS</small></a>
+            <a class="app-pill" href="https://sing-box.sagernet.org/clients/apple/" target="_blank" rel="noopener">sing-box <small>iOS</small></a>
+            <a class="app-pill" href="https://play.google.com/store/apps/details?id=io.nekohasekai.sfa" target="_blank" rel="noopener">sing-box <small>Android</small></a>
+            <a class="app-pill" href="https://github.com/2dust/v2rayNG/releases/latest" target="_blank" rel="noopener">v2rayNG <small>Android</small></a>
+          </div>
+
+          <div class="step-title"><span class="step-num">2</span>Import FreeVPN with one tap</div>
+          <div class="deep-links">
+            <a class="primary-btn" id="openHiddifyBtn" href="#">Open in Hiddify</a>
+            <a class="secondary-btn" id="openStreisandBtn" href="#">Open in Streisand</a>
+            <a class="secondary-btn" id="openSingboxBtn" href="#">Open in sing-box</a>
+          </div>
           <div class="modal-actions">
-            <button class="primary-btn" id="tsConnectBtn" type="button">Connect Tailscale</button>
-            <button class="secondary-btn" id="tsRefreshBtn" type="button">Refresh Status</button>
+            <button class="secondary-btn" id="copyVlessBtn" type="button">Copy Link</button>
+            <button class="secondary-btn" id="toggleTunnelQrBtn" type="button">Show QR Code</button>
           </div>
+          <div class="qr-box" id="tunnelQrBox" hidden></div>
 
-          <div id="tsAuthBox" hidden>
-            <div class="modal-actions">
-              <a class="primary-btn" id="tsAuthLink" href="#" target="_blank" rel="noopener">Open Tailscale Sign-In</a>
-            </div>
-            <div class="qr-box" id="tsQrBox"></div>
-          </div>
+          <div class="step-title"><span class="step-num">3</span>Turn it ON once, then switch countries right here in FreeVPN anytime.</div>
         </div>
 
-        <div id="panelWireguard" hidden>
-          <div class="wg-live-banner" id="wgLiveBanner">Waiting for iPhone WireGuard handshake...</div>
+        <div id="panelOvpn" class="setup-panel" hidden>
+          <p class="hint">Connect straight to a free relay with <strong>OpenVPN Connect</strong>. No home server in the path.</p>
+          <div class="addr-row">
+            <span class="addr-label">Country</span>
+            <select id="ovpnCountrySelect" class="select-input"></select>
+          </div>
+          <div class="wg-live-banner" id="ovpnLoginBanner">Preparing profile...</div>
+          <div class="modal-actions">
+            <a class="primary-btn" id="downloadOvpnBtn" href="#">Download .ovpn</a>
+          </div>
+          <div class="qr-box" id="ovpnQrBox"><div class="empty-msg">Generating QR code...</div></div>
+          <ol class="steps">
+            <li>Install the free <strong>OpenVPN Connect</strong> app (App Store / Google Play).</li>
+            <li>Tap <strong>Download .ovpn</strong> on the phone (or scan the QR), open it in OpenVPN Connect, then tap <strong>Connect</strong>.</li>
+          </ol>
+        </div>
+
+        <div id="panelWireguard" class="setup-panel" hidden>
+          <div class="wg-live-banner" id="wgLiveBanner">Waiting for WireGuard handshake...</div>
 
           <ol class="steps">
-            <li>Install the free <strong>WireGuard</strong> app from the App Store.</li>
-            <li>Use <strong>Home Wi-Fi</strong> while on LAN, or enter a port-forwarded / <code>playit.gg</code> UDP endpoint:</li>
+            <li>Install the free <strong>WireGuard</strong> app.</li>
+            <li>Use <strong>Home Wi-Fi</strong> while on LAN, or enter a port-forwarded UDP endpoint:</li>
           </ol>
 
           <div class="preset-row" id="endpointPresets"></div>
@@ -171,10 +225,41 @@
             <button class="secondary-btn" id="copyConfBtn">Copy Config</button>
           </div>
         </div>
+
+        <details class="legacy-box" id="legacyTailscale">
+          <summary>Legacy: Tailscale Exit Node</summary>
+          <div class="wg-live-banner" id="tsLiveBanner">Checking Tailscale status...</div>
+          <ol class="steps">
+            <li>Tap <strong>Connect Tailscale</strong> and sign in.</li>
+            <li>In the <a class="inline-link" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale admin console</a>, allow <strong>freevpn-gateway</strong> as an exit node.</li>
+            <li>In the Tailscale app, pick <strong>Exit Node → freevpn-gateway</strong>.</li>
+          </ol>
+          <div class="modal-actions">
+            <button class="primary-btn" id="tsConnectBtn" type="button">Connect Tailscale</button>
+            <button class="secondary-btn" id="tsRefreshBtn" type="button">Refresh</button>
+            <button class="secondary-btn" id="tsLogoutBtn" type="button">Log out</button>
+          </div>
+          <div id="tsAuthBox" hidden>
+            <div class="modal-actions">
+              <a class="primary-btn" id="tsAuthLink" href="#" target="_blank" rel="noopener">Open Tailscale Sign-In</a>
+            </div>
+            <div class="qr-box" id="tsQrBox"></div>
+          </div>
+        </details>
       </div>
     </div>
   </div>
 
-  <script src="/app.js?v=2.5.4"></script>
+  <div class="modal-backdrop center" id="tokenModal" hidden>
+    <form class="token-card" id="tokenForm">
+      <h2>Unlock FreeVPN</h2>
+      <p class="hint">This gateway needs its access token (<code>FREEVPN_TOKEN</code>). It is saved on this device only.</p>
+      <input id="tokenInput" type="password" placeholder="Gateway token" autocomplete="current-password" required>
+      <div class="token-error" id="tokenError" hidden>That token was rejected.</div>
+      <button class="primary-btn" type="submit">Unlock</button>
+    </form>
+  </div>
+
+  <script src="/app.js?v=2.6.0"></script>
 </body>
 </html>

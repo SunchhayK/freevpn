@@ -1,7 +1,7 @@
 {
   "name": "FreeVPN",
   "short_name": "FreeVPN",
-  "description": "Self-hosted multi-provider OpenVPN + WireGuard controller for iPhone",
+  "description": "Self-hosted multi-country VPN gateway for iPhone & Android (Quick Tunnel, OpenVPN, WireGuard)",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0b1017",

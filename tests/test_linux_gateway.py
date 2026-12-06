@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import os
+import socket
+import stat
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
+import uuid
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -74,6 +81,38 @@ class FakeRunner:
             self.tun_up = True
             return subprocess.CompletedProcess(cmd, 0, "", "")
         return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+US_GEO = geo.GeoInfo(ip="198.51.100.10", country="United States", country_code="US", city="NYC")
+
+
+def make_server(provider: str, ip: str, *, proto: str = "udp", sid: str = "", config: str = SAMPLE_OVPN):
+    volunteer = provider.startswith("vpngate")
+    return vpn_providers.VpnServer(
+        id=sid or f"{provider}:{ip}",
+        provider=provider,
+        provider_name={"riseup": "RiseupVPN", "coopvpn": "CoopVPN"}.get(provider, "VPNGate"),
+        hostname=f"{ip}.example.net",
+        ip=ip,
+        port=1194,
+        proto=proto,
+        country_code="US",
+        country_name="United States",
+        username="vpn" if volunteer else "",
+        password="vpn" if volunteer else "",
+        config_ovpn=config,
+    )
+
+
+def make_gateway(tmp: str, **kwargs):
+    runner = FakeRunner(Path(tmp) / "openvpn" / "openvpn.pid")
+    kwargs.setdefault("geo_lookup", lambda **kw: US_GEO)
+    gw = linux_gateway.LinuxVpnGateway(data_dir=tmp, runner=runner, **kwargs)
+    return gw, runner
+
+
+def chain_rules(commands, chain):
+    return [c for c in commands if len(c) > 2 and c[1] == "-A" and c[2] == chain]
 
 
 class TestQrSvg(unittest.TestCase):
@@ -326,3 +365,613 @@ class TestWebAppEndpoints(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+class TestQuickTunnelGateway(unittest.TestCase):
+    def test_singbox_server_config_schema_and_persisted_secrets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner = make_gateway(tmp)
+            cfg = gw.build_singbox_server_config()
+            uuid_file = Path(tmp) / "tunnel" / "uuid"
+            key_file = Path(tmp) / "tunnel" / "profile_key"
+            self.assertEqual(stat.S_IMODE(uuid_file.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+            tunnel_uuid = uuid_file.read_text(encoding="utf-8").strip()
+            self.assertEqual(uuid.UUID(tunnel_uuid).version, 4)
+
+            self.assertEqual(cfg["log"]["level"], "warn")
+            dns = cfg["dns"]
+            self.assertEqual(dns["final"], "cf-dns")
+            self.assertEqual(dns["strategy"], "ipv4_only")
+            self.assertEqual([s["tag"] for s in dns["servers"]], ["cf-dns", "quad9-dns"])
+            for server in dns["servers"]:
+                self.assertEqual(server["type"], "udp")
+                self.assertEqual(server["routing_mark"], 0x100)
+
+            (inbound,) = cfg["inbounds"]
+            self.assertEqual(inbound["type"], "vless")
+            self.assertEqual(inbound["listen"], "127.0.0.1")
+            self.assertEqual(inbound["listen_port"], linux_gateway.TUNNEL_WS_PORT)
+            self.assertEqual(inbound["users"][0]["uuid"], tunnel_uuid)
+            self.assertEqual(
+                inbound["transport"],
+                {
+                    "type": "ws",
+                    "path": "/ws",
+                    "max_early_data": 2048,
+                    "early_data_header_name": "Sec-WebSocket-Protocol",
+                },
+            )
+            (outbound,) = cfg["outbounds"]
+            self.assertEqual(outbound["type"], "direct")
+            self.assertEqual(outbound["routing_mark"], 0x100)
+            self.assertEqual(outbound["domain_resolver"], {"server": "cf-dns", "strategy": "ipv4_only"})
+            self.assertEqual(cfg["route"]["final"], "direct")
+            self.assertEqual(
+                cfg["route"]["default_domain_resolver"], {"server": "cf-dns", "strategy": "ipv4_only"}
+            )
+            raw = json.dumps(cfg)
+            for deprecated in ("inet4_address", '"block"', '"address":'):
+                self.assertNotIn(deprecated, raw)
+
+            # Secrets are stable across restarts and the key is checked safely.
+            gw2, _ = make_gateway(tmp)
+            self.assertEqual(gw2.build_singbox_server_config()["inbounds"][0]["users"][0]["uuid"], tunnel_uuid)
+            key = key_file.read_text(encoding="utf-8").strip()
+            self.assertTrue(gw2.verify_profile_key(key))
+            self.assertFalse(gw2.verify_profile_key("wrong"))
+            self.assertFalse(gw2.verify_profile_key(""))
+
+    def test_bootstrap_is_hermetic_and_tailscale_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FREEVPN_ENABLE_TAILSCALE", None)
+            gw, runner = make_gateway(tmp)
+            st = gw.bootstrap()
+            self.assertTrue(st["tunnel_ready"])
+            self.assertFalse(st["tunnel_connected"])
+            self.assertEqual(st["tunnel_ws_port"], 10808)
+            self.assertTrue((Path(tmp) / "tunnel" / "singbox-server.json").is_file())
+            self.assertFalse(any("sing-box" in c[0] or "tailscaled" in c[0] for c in runner.commands))
+            self.assertIsNone(gw._watchdog_thread)
+
+            self.assertFalse(gw._tailscale_enabled())
+            os.environ["FREEVPN_ENABLE_TAILSCALE"] = "TRUE"
+            self.assertTrue(gw._tailscale_enabled())
+            os.environ["FREEVPN_ENABLE_TAILSCALE"] = "0"
+            self.assertFalse(gw._tailscale_enabled())
+            (Path(tmp) / "tailscale" / "tailscaled.state").write_text("{}", encoding="utf-8")
+            self.assertTrue(gw._tailscale_enabled())
+            gw_off, _ = make_gateway(tmp, enable_tailscale=False)
+            self.assertFalse(gw_off._tailscale_enabled())
+            # Manual tailscale_up still works on demand.
+            self.assertTrue(gw.tailscale_up()["ts_auth_url"].startswith("https://login.tailscale.com/"))
+
+    def test_fwmark_rule_and_output_killswitch_across_states(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_gateway(tmp)
+            eth_accept = ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "eth0", "-j", "ACCEPT"]
+            reject4 = [
+                "iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100",
+                "-j", "REJECT", "--reject-with", "icmp-net-prohibited",
+            ]
+
+            gw.bootstrap()
+            self.assertIn(["ip", "rule", "add", "fwmark", "0x100/0x100", "table", "main", "priority", "85"], runner.commands)
+            self.assertIn(["ip", "rule", "del", "fwmark", "0x100/0x100", "table", "main"], runner.commands)
+            for tool, chain in (("iptables", "FREEVPN_OUT"), ("ip6tables", "FREEVPN_OUT6")):
+                self.assertIn([tool, "-N", chain], runner.commands)
+                self.assertIn([tool, "-D", "OUTPUT", "-j", chain], runner.commands)
+                self.assertIn([tool, "-I", "OUTPUT", "1", "-j", chain], runner.commands)
+                self.assertIn([tool, "-F", chain], runner.commands)
+            out4 = chain_rules(runner.commands, "FREEVPN_OUT")
+            self.assertIn(eth_accept, out4)
+            self.assertNotIn(reject4, out4)
+            self.assertIn(
+                ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "tun0", "-j", "ACCEPT"], out4
+            )
+            self.assertIn(
+                ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "lo", "-j", "ACCEPT"], out4
+            )
+            self.assertEqual(
+                chain_rules(runner.commands, "FREEVPN_OUT6"),
+                [
+                    ["ip6tables", "-A", "FREEVPN_OUT6", "-m", "mark", "--mark", "0x100/0x100", "-o", "lo", "-j", "ACCEPT"],
+                    [
+                        "ip6tables", "-A", "FREEVPN_OUT6", "-m", "mark", "--mark", "0x100/0x100",
+                        "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited",
+                    ],
+                ],
+            )
+
+            # Connected: marked traffic may only use lo/tun0.
+            runner.commands.clear()
+            with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "198.51.100.10")], {})):
+                with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                    self.assertTrue(gw.connect(country="US", timeout=5.0)["running"])
+            final4 = chain_rules(runner.commands, "FREEVPN_OUT")[-3:]
+            self.assertIn(reject4, final4)
+            self.assertNotIn(eth_accept, final4)
+
+            # Explicit disconnect: passthrough again.
+            runner.commands.clear()
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                gw.disconnect()
+            self.assertIn(eth_accept, chain_rules(runner.commands, "FREEVPN_OUT"))
+            self.assertNotIn(reject4, chain_rules(runner.commands, "FREEVPN_OUT"))
+
+            # Unexpected crash with kill switch ON: blocked.
+            runner.commands.clear()
+            gw._state["running"] = True
+            gw._user_disconnected = False
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                gw.status(check_egress=False)
+            self.assertIn(reject4, chain_rules(runner.commands, "FREEVPN_OUT"))
+            self.assertNotIn(eth_accept, chain_rules(runner.commands, "FREEVPN_OUT"))
+
+            # Kill switch OFF after the crash: passthrough.
+            runner.commands.clear()
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                gw.set_killswitch(False)
+            self.assertIn(eth_accept, chain_rules(runner.commands, "FREEVPN_OUT"))
+            self.assertNotIn(reject4, chain_rules(runner.commands, "FREEVPN_OUT"))
+
+    def test_render_tunnel_client_config_https_and_lan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp, wg_lan_host="192.168.18.57")
+            tunnel_uuid = gw.build_singbox_server_config()["inbounds"][0]["users"][0]["uuid"]
+            key = (Path(tmp) / "tunnel" / "profile_key").read_text(encoding="utf-8").strip()
+
+            cfg = gw.render_tunnel_client_config("https://vpn.example.com/")
+            self.assertEqual(cfg["origin"], "https://vpn.example.com")
+            self.assertFalse(cfg["is_lan"])
+            self.assertTrue(cfg["tls"])
+            uri = cfg["vless_uri"]
+            self.assertEqual(
+                uri,
+                f"vless://{tunnel_uuid}@vpn.example.com:443?encryption=none&security=tls"
+                "&sni=vpn.example.com&alpn=http%2F1.1&type=ws&host=vpn.example.com"
+                "&path=%2Fws%3Fed%3D2048#FreeVPN",
+            )
+            self.assertLess(len(uri), 240)
+            self.assertTrue(cfg["qr_svg"].startswith("<svg "))
+            self.assertEqual(cfg["sub_url"], f"https://vpn.example.com/api/tunnel/sub?key={key}")
+            self.assertEqual(cfg["singbox_profile_url"], f"https://vpn.example.com/api/tunnel/singbox.json?key={key}")
+            quoted = urllib.parse.quote(uri, safe="")
+            self.assertEqual(cfg["deep_links"]["hiddify"], f"hiddify://import/{quoted}#FreeVPN")
+            self.assertEqual(cfg["deep_links"]["streisand"], f"streisand://import/{quoted}")
+            self.assertEqual(
+                cfg["deep_links"]["singbox"],
+                "sing-box://import-remote-profile?url="
+                + urllib.parse.quote(cfg["singbox_profile_url"], safe="")
+                + "#FreeVPN",
+            )
+
+            lan = gw.render_tunnel_client_config()
+            self.assertEqual(lan["origin"], "http://192.168.18.57:8787")
+            self.assertTrue(lan["is_lan"])
+            self.assertIn(
+                "@192.168.18.57:8787?encryption=none&security=none&type=ws&host=192.168.18.57&",
+                lan["vless_uri"],
+            )
+            self.assertNotIn("sni=", lan["vless_uri"])
+            self.assertTrue(lan["qr_svg"].startswith("<svg "))
+
+            gw_pub, _ = make_gateway(tmp, public_url="https://edge.example.org/")
+            self.assertEqual(gw_pub.render_tunnel_client_config()["origin"], "https://edge.example.org")
+            self.assertTrue(gw_pub.render_tunnel_client_config("http://freevpn.local:8787")["is_lan"])
+
+    def test_render_singbox_client_json_domain_and_ip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp, wg_lan_host="192.168.18.57")
+            cfg = gw.render_singbox_client_json("https://vpn.example.com")
+            (tun,) = cfg["inbounds"]
+            self.assertEqual(tun["type"], "tun")
+            self.assertEqual(tun["address"], ["172.19.0.1/30"])
+            self.assertEqual((tun["mtu"], tun["auto_route"], tun["strict_route"], tun["stack"]), (1400, True, True, "system"))
+            dns = cfg["dns"]
+            self.assertEqual(dns["final"], "dns-proxy")
+            self.assertEqual(dns["strategy"], "ipv4_only")
+            servers = {s["tag"]: s for s in dns["servers"]}
+            self.assertEqual(servers["dns-direct"], {"type": "udp", "tag": "dns-direct", "server": "1.1.1.1", "server_port": 53})
+            self.assertEqual(servers["dns-proxy"]["type"], "https")
+            self.assertEqual(servers["dns-proxy"]["detour"], "freevpn")
+            self.assertEqual(dns["rules"], [{"domain": ["vpn.example.com"], "action": "route", "server": "dns-direct"}])
+            vless = cfg["outbounds"][0]
+            self.assertEqual((vless["type"], vless["tag"], vless["server"], vless["server_port"]), ("vless", "freevpn", "vpn.example.com", 443))
+            self.assertEqual(vless["tls"], {"enabled": True, "server_name": "vpn.example.com", "alpn": ["http/1.1"]})
+            self.assertEqual(vless["transport"]["path"], "/ws")
+            self.assertEqual(vless["transport"]["headers"], {"Host": "vpn.example.com"})
+            self.assertEqual(vless["transport"]["max_early_data"], 2048)
+            self.assertEqual(vless["domain_resolver"], {"server": "dns-direct", "strategy": "ipv4_only"})
+            self.assertEqual(cfg["outbounds"][1], {"type": "direct", "tag": "direct"})
+            route = cfg["route"]
+            self.assertEqual(route["rules"][:3], [
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                {"ip_is_private": True, "action": "route", "outbound": "direct"},
+            ])
+            self.assertIn({"domain": ["vpn.example.com"], "action": "route", "outbound": "direct"}, route["rules"])
+            self.assertEqual(route["final"], "freevpn")
+            self.assertTrue(route["auto_detect_interface"])
+            self.assertEqual(route["default_domain_resolver"], {"server": "dns-direct", "strategy": "ipv4_only"})
+            self.assertNotIn("inet4_address", json.dumps(cfg))
+
+            ip_cfg = gw.render_singbox_client_json("http://203.0.113.7:8787")
+            self.assertNotIn("tls", ip_cfg["outbounds"][0])
+            self.assertEqual(ip_cfg["outbounds"][0]["server_port"], 8787)
+            self.assertNotIn("rules", ip_cfg["dns"])
+            self.assertIn({"ip_cidr": ["203.0.113.7/32"], "action": "route", "outbound": "direct"}, ip_cfg["route"]["rules"])
+            self.assertFalse(any("domain" in r for r in ip_cfg["route"]["rules"]))
+
+
+class TestDirectOvpn(unittest.TestCase):
+    def test_auto_prefers_cert_only_provider_without_login(self):
+        servers = [
+            make_server("vpngate", "203.0.113.1"),
+            make_server("riseup", "198.51.100.1"),
+            make_server("riseup", "198.51.100.2"),
+            make_server("riseup", "198.51.100.3"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(servers, {})) as fetch:
+                res = gw.render_direct_ovpn(country="us")
+            fetch.assert_called_once_with(country="US", provider=None)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["provider"], "riseup")
+            self.assertFalse(res["requires_login"])
+            self.assertEqual((res["username"], res["password"]), ("", ""))
+            self.assertEqual(res["filename"], "freevpn-us.ovpn")
+            self.assertEqual(res["remotes"], 3)
+            cfg = res["config"]
+            self.assertNotIn("auth-user-pass", cfg)
+            for directive in ("client", "dev tun", "nobind", "persist-key", "persist-tun", "ping 5",
+                              "ping-restart 20", "connect-timeout 10", "dhcp-option DNS 1.1.1.1"):
+                self.assertIn(directive + "\n", cfg)
+            self.assertIn("remote 198.51.100.1 1194 udp\n", cfg)
+            self.assertIn("remote 198.51.100.3 1194 udp\n", cfg)
+            self.assertNotIn("203.0.113.1", cfg)
+            self.assertIn("<ca>", cfg)
+            self.assertIn("<key>", cfg)
+
+    def test_vpngate_uses_bare_auth_user_pass(self):
+        servers = [make_server("vpngate", "203.0.113.1"), make_server("vpngate", "203.0.113.2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(servers, {})):
+                res = gw.render_direct_ovpn(country="US", provider="vpngate")
+                missing = gw.render_direct_ovpn(country="US", server_id="nope")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["requires_login"])
+            self.assertEqual((res["username"], res["password"]), ("vpn", "vpn"))
+            lines = res["config"].splitlines()
+            self.assertIn("auth-user-pass", lines)
+            self.assertNotIn("<auth-user-pass>", res["config"])
+            self.assertEqual(res["remotes"], 2)
+            self.assertFalse(missing["ok"])
+
+
+class TestFailoverAndAsync(unittest.TestCase):
+    def test_order_candidates_and_diverse_batches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            vg1 = make_server("vpngate", "203.0.113.1")
+            vg2 = make_server("vpngate-mirror", "203.0.113.2")
+            coop = make_server("coopvpn", "192.0.2.9")
+            rise_bad = make_server("riseup", "198.51.100.1")
+            rise_ok = make_server("riseup", "198.51.100.2")
+            servers = [vg1, vg2, coop, rise_bad, rise_ok]
+
+            auto = gw._order_candidates(servers, {"198.51.100.1"}, provider_explicit=False)
+            self.assertEqual(auto, [rise_ok, coop, vg1, vg2, rise_bad])
+            explicit = gw._order_candidates(servers, {"203.0.113.1"}, provider_explicit=True)
+            self.assertEqual(explicit, [vg2, coop, rise_bad, rise_ok, vg1])
+
+            batches = gw._candidate_batches(auto)
+            self.assertEqual([b[0].provider for b in batches], ["riseup", "coopvpn", "vpngate"])
+            single = [make_server("riseup", f"198.51.100.{i}") for i in range(10)]
+            starts = [b[0].ip for b in gw._candidate_batches(single)]
+            self.assertEqual(starts, ["198.51.100.0", "198.51.100.4", "198.51.100.8"])
+
+    def test_connect_async_and_rotate_async_return_immediately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            gw.bootstrap()
+            gate = threading.Event()
+            srv = make_server("riseup", "198.51.100.10")
+
+            def slow_fetch(**kwargs):
+                gate.wait(5)
+                return [srv], {}
+
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=slow_fetch), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                snap = gw.connect_async(country="us")
+                self.assertTrue(snap["connecting"])
+                self.assertFalse(snap["running"])
+                self.assertEqual(snap["country"], "US")
+                self.assertIn("United States", snap["status_detail"])
+                # A second request while one is in flight does not start another.
+                again = gw.connect_async(country="DE")
+                self.assertTrue(again["connecting"])
+                self.assertEqual(again["country"], "US")
+                gate.set()
+                gw._async_thread.join(5)
+                st = gw.status()
+                self.assertTrue(st["running"])
+                self.assertFalse(st["connecting"])
+
+                snap = gw.rotate_async()
+                self.assertTrue(snap["connecting"])
+                gw._async_thread.join(5)
+                st = gw.status()
+                self.assertTrue(st["running"])
+                self.assertEqual(st["country"], "US")
+
+
+class TestWatchdog(unittest.TestCase):
+    def _connected_gateway(self, tmp):
+        gw, runner = make_gateway(tmp)
+        gw.bootstrap()
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "198.51.100.10")], {})):
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                self.assertTrue(gw.connect(country="US", timeout=5.0)["running"])
+        return gw, runner
+
+    def test_failover_on_crash_respects_user_disconnect_and_retry_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected_gateway(tmp)
+            seen = {}
+
+            def fake_connect(**kwargs):
+                seen.update(kwargs)
+                seen["armed"] = gw._wd_reconnecting
+                return gw.status()
+
+            runner.tun_up = False
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False), \
+                    mock.patch.object(gw, "connect", side_effect=fake_connect) as conn:
+                self.assertEqual(gw._watchdog_tick(), "reconnect")
+                conn.assert_called_once()
+                self.assertEqual(seen["country"], "US")
+                self.assertEqual(seen["index"], 1)
+                self.assertTrue(seen["armed"])
+                self.assertFalse(gw._wd_reconnecting)
+                self.assertIn("198.51.100.10", gw._state["bad_servers"])
+                self.assertEqual(gw._wd_retries, 1)
+
+                conn.reset_mock()
+                gw._wd_retries = linux_gateway.WATCHDOG_MAX_RETRIES
+                self.assertEqual(gw._watchdog_tick(), "gave_up")
+                conn.assert_not_called()
+                self.assertIn("automatic reconnects failed", gw._state["error"])
+
+                gw._wd_retries = 0
+                gw._user_disconnected = True
+                self.assertEqual(gw._watchdog_tick(), "idle")
+                conn.assert_not_called()
+
+    def test_watchdog_reconnect_keeps_killswitch_armed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected_gateway(tmp)
+            runner.tun_up = False
+            with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                self.assertEqual(gw._watchdog_tick(), "reconnect")
+            self.assertFalse(gw._user_disconnected)
+            self.assertFalse(gw.status()["running"])
+
+    def test_stalled_tunnel_rotates_after_two_failed_probes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected_gateway(tmp)
+            runner.tun_up = True
+            gw._egress_probe = lambda: None
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                    mock.patch.object(linux_gateway, "_read_sys_net_bytes", return_value=(5000, 100)), \
+                    mock.patch.object(gw, "connect", return_value={}) as conn:
+                self.assertEqual(gw._watchdog_tick(), "healthy")  # RX grew
+                gw._wd_last_rx_change -= linux_gateway.WATCHDOG_PROBE_INTERVAL + 1
+                self.assertEqual(gw._watchdog_tick(), "probe_failed")
+                gw._wd_last_rx_change -= linux_gateway.WATCHDOG_PROBE_INTERVAL + 1
+                self.assertEqual(gw._watchdog_tick(), "reconnect")
+                conn.assert_called_once()
+
+                conn.reset_mock()
+                gw._egress_probe = lambda: US_GEO
+                gw._wd_last_rx_change -= linux_gateway.WATCHDOG_PROBE_INTERVAL + 1
+                self.assertEqual(gw._watchdog_tick(), "healthy")
+                self.assertEqual((gw._wd_retries, gw._wd_probe_failures), (0, 0))
+                conn.assert_not_called()
+
+
+class FakeSingBox:
+    """Loopback stand-in for sing-box's VLESS/WS inbound: 101 + echo."""
+
+    def __init__(self) -> None:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = self.sock.getsockname()[1]
+        self.request_head = b""
+        self.early = b""
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        try:
+            conn, _ = self.sock.accept()
+        except OSError:  # closed by a test that never opened /ws
+            return
+        with conn:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            self.request_head, self.early = buf.split(b"\r\n\r\n", 1)
+            conn.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+            if self.early:
+                conn.sendall(b"ECHO:" + self.early)
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    break
+                conn.sendall(b"ECHO:" + data)
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def recv_until(sock: socket.socket, marker: bytes, timeout: float = 5.0) -> bytes:
+    sock.settimeout(timeout)
+    buf = b""
+    while marker not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+class TestTunnelWebEndpoints(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.fake_sb = FakeSingBox()
+        self.gw, self.runner = make_gateway(self._tmp.name, wg_lan_host="192.168.18.57", tunnel_ws_port=self.fake_sb.port)
+        self.gw.bootstrap()
+        self.srv = web_app.create_server(self.gw, host="127.0.0.1", port=0, auth_token="secret123")
+        self.port = self.srv.server_address[1]
+        self.base = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.fake_sb.close()
+        self._tmp.cleanup()
+
+    def _get(self, path, headers=None, auth=True):
+        hdrs = dict(headers or {})
+        if auth:
+            hdrs["Authorization"] = "Bearer secret123"
+        return urllib.request.urlopen(urllib.request.Request(self.base + path, headers=hdrs), timeout=5)
+
+    def test_ws_upgrade_is_spliced_to_singbox(self):
+        client = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            # Early payload in the same segment as the headers must not be lost.
+            client.sendall(
+                b"GET /ws?ed=2048 HTTP/1.1\r\nHost: vpn.example.com\r\nUpgrade: websocket\r\n"
+                b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: early-data\r\n"
+                b"X-Secret: drop-me\r\n\r\nHELLO"
+            )
+            resp = recv_until(client, b"ECHO:HELLO")
+            self.assertTrue(resp.startswith(b"HTTP/1.1 101 Switching Protocols"))
+            self.assertIn(b"ECHO:HELLO", resp)
+            client.sendall(b"PING")
+            self.assertIn(b"ECHO:PING", recv_until(client, b"ECHO:PING"))
+
+            head = self.fake_sb.request_head.decode("latin-1")
+            self.assertTrue(head.startswith("GET /ws?ed=2048 HTTP/1.1\r\n"))
+            for line in ("Host: vpn.example.com", "Upgrade: websocket", "Connection: Upgrade",
+                         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13",
+                         "Sec-WebSocket-Protocol: early-data"):
+                self.assertIn(line, head)
+            self.assertNotIn("X-Secret", head)
+
+            stats = self.gw.tunnel_stats()
+            self.assertEqual(stats["tunnel_active_conns"], 1)
+            self.assertTrue(stats["tunnel_connected"])
+        finally:
+            client.close()
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.gw.tunnel_stats()["tunnel_active_conns"]:
+            time.sleep(0.05)
+        stats = self.gw.tunnel_stats()
+        self.assertEqual(stats["tunnel_active_conns"], 0)
+        self.assertEqual(stats["tunnel_total_conns"], 1)
+        self.assertEqual(stats["tunnel_rx_bytes"], len(b"HELLO") + len(b"PING"))
+        self.assertGreater(stats["tunnel_tx_bytes"], len(b"ECHO:HELLOECHO:PING"))
+        self.assertTrue(stats["tunnel_connected"])  # recent activity window
+
+        # Phone on Quick Tunnel reaches the PWA outside the tunnel: no false warning.
+        self.gw._state.update({"running": True, "ip": "47.153.119.84"})
+        self.runner.tun_up = True
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+            with self._get("/api/status", {"CF-Connecting-IP": "103.206.79.2"}) as resp:
+                data = json.loads(resp.read())
+        self.assertTrue(data["running"])
+        self.assertFalse(data["client_protected"])
+        self.assertTrue(data["phone_tunnel_active"])
+        self.assertTrue(data["tunnel_connected"])
+
+    def test_plain_get_ws_returns_426(self):
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(self.base + "/ws", timeout=5)
+        self.assertEqual(ctx.exception.code, 426)
+
+    def test_tunnel_and_ovpn_endpoints(self):
+        key = (Path(self._tmp.name) / "tunnel" / "profile_key").read_text(encoding="utf-8").strip()
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._get("/api/tunnel/config", auth=False)
+        self.assertEqual(ctx.exception.code, 401)
+        with self._get("/api/tunnel/config", {"Host": "vpn.example.com", "X-Forwarded-Proto": "https"}) as resp:
+            cfg = json.loads(resp.read())
+        self.assertEqual(cfg["origin"], "https://vpn.example.com")
+        self.assertIn("security=tls", cfg["vless_uri"])
+        self.assertFalse(cfg["is_lan"])
+        with self._get("/api/tunnel/config", {"Host": "vpn.example.com", "CF-Visitor": '{"scheme":"https"}'}) as resp:
+            self.assertEqual(json.loads(resp.read())["origin"], "https://vpn.example.com")
+        with self._get("/api/tunnel/config?origin=" + urllib.parse.quote("http://10.0.0.5:8787")) as resp:
+            self.assertEqual(json.loads(resp.read())["origin"], "http://10.0.0.5:8787")
+        with self._get("/api/tunnel/config?origin=javascript:alert(1)", {"Host": "vpn.example.com"}) as resp:
+            self.assertEqual(json.loads(resp.read())["origin"], "http://vpn.example.com")
+
+        with self._get(f"/api/tunnel/singbox.json?key={key}", {"Host": "vpn.example.com", "X-Forwarded-Proto": "https"}, auth=False) as resp:
+            self.assertTrue(resp.headers["Content-Type"].startswith("application/json"))
+            sb = json.loads(resp.read())
+        self.assertEqual(sb["outbounds"][0]["server"], "vpn.example.com")
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._get("/api/tunnel/singbox.json?key=bad", auth=False)
+        self.assertEqual(ctx.exception.code, 401)
+        with self._get("/api/tunnel/singbox.json") as resp:  # bearer also works
+            self.assertEqual(resp.status, 200)
+
+        with self._get(f"/api/tunnel/sub?key={key}", auth=False) as resp:
+            self.assertEqual(resp.headers["Profile-Title"], "base64:RnJlZVZQTg==")
+            self.assertTrue(resp.headers["Content-Type"].startswith("text/plain"))
+            decoded = base64.b64decode(resp.read()).decode("utf-8")
+        self.assertTrue(decoded.startswith("vless://"))
+        self.assertTrue(decoded.strip().endswith("#FreeVPN"))
+
+        servers = [make_server("vpngate", "203.0.113.1"), make_server("riseup", "198.51.100.1")]
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(servers, {})):
+            with self._get("/api/ovpn/profile?country=US&download=1") as resp:
+                self.assertEqual(resp.headers["Content-Type"], "application/x-openvpn-profile")
+                self.assertEqual(resp.headers["Content-Disposition"], 'attachment; filename="freevpn-us.ovpn"')
+                body = resp.read().decode("utf-8")
+            with self._get("/api/ovpn/profile?country=US", {"Host": "vpn.example.com", "X-Forwarded-Proto": "https"}) as resp:
+                meta = json.loads(resp.read())
+        self.assertIn("remote 198.51.100.1 1194 udp", body)
+        self.assertNotIn("auth-user-pass", body)
+        self.assertFalse(meta["requires_login"])
+        self.assertTrue(meta["download_url"].startswith("https://vpn.example.com/api/ovpn/profile?country=US&download=1"))
+        self.assertIn("token=secret123", meta["download_url"])
+        self.assertTrue(meta["qr_svg"].startswith("<svg "))
+
+    def test_connect_and_rotate_async_flag(self):
+        snap = self.gw.status()
+        hdrs = {"Authorization": "Bearer secret123", "Content-Type": "application/json"}
+        with mock.patch.object(self.gw, "connect_async", return_value=snap) as ca, \
+                mock.patch.object(self.gw, "rotate_async", return_value=snap) as ra, \
+                mock.patch.object(self.gw, "connect", return_value=snap) as sync_connect:
+            for path, body in (("/api/connect", {"country": "DE", "async": True}), ("/api/rotate", {"async": True}), ("/api/connect", {"country": "FR"})):
+                req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), headers=hdrs, method="POST")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertTrue(json.loads(resp.read())["ok"])
+        self.assertEqual(ca.call_args.kwargs["country"], "DE")
+        ra.assert_called_once()
+        self.assertEqual(sync_connect.call_args.kwargs["country"], "FR")

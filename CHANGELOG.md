@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.6.0] - 2026-12-06
+
+### Added
+
+- **Quick Tunnel (no Tailscale needed):** the gateway image now bundles `sing-box` v1.12 (`Dockerfile`), and `LinuxVpnGateway` runs a localhost VLESS-over-WebSocket server whose outbound sockets carry `fwmark 0x100`. `web_app` splices `GET /ws` WebSocket upgrades into it on the existing port `8787`, so iPhone and Android phones connect from 4G/5G or any Wi-Fi (including through Cloudflare Tunnel) with Hiddify, Streisand, sing-box or v2rayNG. There are no new ports.
+- New endpoints: `GET /api/tunnel/config` (vless:// link, one-tap Hiddify/Streisand/sing-box deep links, QR), `GET /api/tunnel/singbox.json` and `GET /api/tunnel/sub` (accept a per-gateway `?key=` profile key so phone apps can import and refresh them), and `GET /api/ovpn/profile` (a direct OpenVPN profile that skips the home server).
+- **Direct OpenVPN** export for OpenVPN Connect. Auto mode prefers the cert-only Riseup/CoopVPN servers, so the phone never asks for a login, and merges up to 6 same-CA `remote` lines for failover. VPNGate profiles use a bare `auth-user-pass` with the public `vpn`/`vpn` login, because OpenVPN 3 rejects an inline `<auth-user-pass>` block.
+- `connect_async()` / `rotate_async()`, used when `/api/connect` and `/api/rotate` get `"async": true`, plus a background watchdog. It restarts `sing-box` if it exits. If OpenVPN dies, `tun0` disappears, or the tunnel stops passing traffic, it blacklists the relay and reconnects in the same country (up to 3 times) while keeping the kill switch armed.
+- Optional `FREEVPN_PUBLIC_URL` and `FREEVPN_ENABLE_TAILSCALE` settings in `docker-compose.yml`.
+
+### Changed
+
+- Tailscale is now opt-in. `tailscaled` starts at boot only with `FREEVPN_ENABLE_TAILSCALE=1` or when an earlier login left state behind. Starting it from the UI still works.
+- Relay selection: Auto mode tries Riseup/CoopVPN before volunteer VPNGate relays, keeps blacklisted relays last, spreads the 3 attempts across providers and fresh relays, and checks TCP relays with a 1.5 s connect before handing them to OpenVPN.
+- The phone PWA has been rebuilt for iPhone and Android: a "Connect your phone (no Tailscale)" banner, a Phone Setup sheet with **Quick Tunnel / Direct OpenVPN / WireGuard** tabs, and Tailscale moved into a collapsed "Legacy" section. Connect and rotate are async with 1 s polling, polling pauses while the app is in the background, a token unlock prompt appears on `401`, and dynamic strings are HTML-escaped.
+
+### Security
+
+- Kill switch for Quick Tunnel: new `FREEVPN_OUT` / `FREEVPN_OUT6` `OUTPUT` chains let marked traffic out only through `lo`/`tun0` (or `eth0` while the VPN is intentionally off), reject it while switching or after a crash, and always reject marked IPv6. An `ip rule` at priority `85` pins `fwmark 0x100/0x100` to the main table.
+
+### Fixed
+
+- The amber **Not on VPN** warning no longer appears for Quick Tunnel and WireGuard phones. The status response now includes `phone_tunnel_active`, because those phones reach the PWA outside the tunnel on purpose.
+
 ## [2.5.4] - 2026-11-25
 
 ### Fixed

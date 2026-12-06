@@ -1,4 +1,5 @@
 FROM tailscale/tailscale:stable AS tailscale-bin
+FROM ghcr.io/sagernet/sing-box:v1.12.23 AS singbox-bin
 
 FROM python:3.12-slim
 
@@ -11,6 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=tailscale-bin /usr/local/bin/tailscale /usr/local/bin/tailscaled /usr/local/bin/
+# Quick Tunnel (VLESS over WebSocket) is served on /ws through port 8787.
+COPY --from=singbox-bin /usr/local/bin/sing-box /usr/local/bin/sing-box
 
 WORKDIR /app
 COPY us_proxy /app/us_proxy

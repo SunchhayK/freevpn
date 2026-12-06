@@ -426,6 +426,35 @@ py -3 us-proxy vpngate export --embed-credentials --output us-vpn.ovpn
 `us-proxy start`, `vpngate`, `pool` and `tor` work on Windows; `mac` and
 `vpn start`/`stop`/`rotate` print that they are macOS-only.
 
+## Home gateway for phones (Docker, no Tailscale)
+
+`docker compose up -d --build` runs `freevpn-gateway`: a Linux container that
+holds the OpenVPN connection to the selected country and serves a phone web app
+on port `8787`. Open `http://<server-lan-ip>:8787` (or your Cloudflare Tunnel
+URL) on the phone, add it to the home screen, then tap **Phone Setup**. You
+can connect a phone three ways:
+
+| Option | Works from | Phone app | Notes |
+| --- | --- | --- | --- |
+| **Quick Tunnel** (recommended) | 4G/5G and any Wi-Fi | Hiddify, Streisand, sing-box, v2rayNG | VLESS over WebSocket on `/ws`, same port as the web app. Import with one tap, then switch countries in FreeVPN. |
+| **Direct OpenVPN** | Anywhere | OpenVPN Connect | Download a `.ovpn` for any country. Connects straight to the relay, not through the home server. Riseup/CoopVPN profiles need no login; VPNGate uses `vpn` / `vpn`. |
+| **WireGuard** | Home Wi-Fi or a forwarded UDP `51820` | WireGuard | The original LAN setup. |
+
+Quick Tunnel works through Cloudflare Tunnel because it is ordinary HTTPS/WebSocket
+traffic. Set `FREEVPN_PUBLIC_URL=https://vpn.example.com` so the generated links
+use your public address even when you open the app over the LAN. Phone traffic
+on the Quick Tunnel only leaves the gateway through the VPN: if the relay drops
+while the kill switch is on, it is blocked, and the gateway reconnects to
+another relay in the same country by itself.
+
+Environment variables (all optional; set them under `environment:` in `docker-compose.yml`):
+
+- `FREEVPN_PUBLIC_URL`: public `https://` origin used in phone links and QR codes.
+- `FREEVPN_TOKEN`: require a token for the web app and API (the app asks for it once).
+- `FREEVPN_WG_LAN` / `FREEVPN_WG_PUBLIC`: WireGuard endpoints shown in the QR presets.
+- `FREEVPN_ENABLE_TAILSCALE=1`: start the legacy Tailscale exit node at boot.
+  It also starts when it finds an earlier Tailscale login in `/data/tailscale`.
+
 ## CLI command reference
 
 | Command | Description |

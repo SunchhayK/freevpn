@@ -22,6 +22,8 @@ services:
       FREEVPN_WG_LAN: "${FREEVPN_WG_LAN:-192.168.18.57}"
       FREEVPN_WG_PUBLIC: "${FREEVPN_WG_PUBLIC:-103.206.79.2}"
       FREEVPN_TS_HOSTNAME: "${FREEVPN_TS_HOSTNAME:-freevpn-gateway}"
+      FREEVPN_PUBLIC_URL: "${FREEVPN_PUBLIC_URL:-https://freevpn.labyrinth.buzz}"
+      FREEVPN_ENABLE_TAILSCALE: "${FREEVPN_ENABLE_TAILSCALE:-0}"
     volumes:
       - freevpn_data:/data
 

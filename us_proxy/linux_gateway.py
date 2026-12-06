@@ -8,23 +8,34 @@ Designed to run inside a Docker container with ``NET_ADMIN`` and ``/dev/net/tun`
   on ``tun0``, with an ``iptables`` kill switch and TCP MSS clamping.
 - Keeps inbound WireGuard and web UI traffic on ``eth0`` via a dedicated Linux
   policy-routing table so switching OpenVPN countries never cuts off control.
+- Runs a local ``sing-box`` VLESS-over-WebSocket server (Quick Tunnel) that the
+  web app exposes on ``/ws`` so phones connect from anywhere without Tailscale;
+  its outbound sockets carry ``fwmark 0x100`` and are kernel-pinned to ``tun0``.
+- Exports direct OpenVPN profiles for OpenVPN Connect and runs a watchdog that
+  fails over to the next relay when the active one drops.
 
 Standard library only.
 """
 
 from __future__ import annotations
 
+import concurrent.futures
+import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -51,6 +62,15 @@ __all__ = [
     "WG_CLIENT_IP",
     "WG_DEFAULT_PORT",
     "TUN_INTERFACE",
+    "TUNNEL_WS_PORT",
+    "TUNNEL_WS_PATH",
+    "TUNNEL_FWMARK",
+    "TUNNEL_OUT_CHAIN",
+    "TUNNEL_OUT6_CHAIN",
+    "WATCHDOG_INTERVAL",
+    "WATCHDOG_PROBE_INTERVAL",
+    "WATCHDOG_MAX_RETRIES",
+    "PREFERRED_AUTO_PROVIDERS",
 ]
 
 WG_INTERFACE = "wg0"
@@ -68,6 +88,29 @@ TUN_INTERFACE = "tun0"
 ETH_POLICY_TABLE = "100"
 CONNECT_TIMEOUT = 35.0
 SPEEDTEST_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
+
+#: Local sing-box VLESS/WebSocket inbound that web_app splices ``/ws`` into.
+TUNNEL_WS_PORT = 10808
+TUNNEL_WS_PATH = "/ws"
+#: fwmark on sing-box outbound sockets; ``ip rule`` pins it to the main table.
+TUNNEL_FWMARK = 0x100
+TUNNEL_FWMARK_MASK = "0x100/0x100"
+TUNNEL_OUT_CHAIN = "FREEVPN_OUT"
+TUNNEL_OUT6_CHAIN = "FREEVPN_OUT6"
+#: A tunnel client counts as connected for this long after its last byte.
+TUNNEL_ACTIVITY_WINDOW = 120.0
+TUNNEL_EARLY_DATA = 2048
+
+WATCHDOG_INTERVAL = 15.0
+WATCHDOG_PROBE_INTERVAL = 45.0
+WATCHDOG_MAX_RETRIES = 3
+#: Cert-only providers tried first in Auto mode (no login prompt, stable relays).
+PREFERRED_AUTO_PROVIDERS = ("riseup", "coopvpn")
+VOLUNTEER_PROVIDERS = ("vpngate", "vpngate-mirror")
+TCP_PROBE_TIMEOUT = 1.5
+TCP_PROBE_MAX = 16
+DIRECT_OVPN_MAX_REMOTES = 6
+_TRUTHY = ("1", "true", "yes", "on")
 
 CommandRunner = Callable[..., subprocess.CompletedProcess]
 
@@ -124,6 +167,35 @@ def _read_sys_net_bytes(interface: str) -> Tuple[int, int]:
         return (max(0, rx), max(0, tx))
     except (OSError, ValueError):
         return (0, 0)
+
+
+def _relay_key(server: Any) -> str:
+    return str(getattr(server, "ip", "") or getattr(server, "hostname", "") or "")
+
+
+def _tcp_reachable(host: str, port: int, timeout: float = TCP_PROBE_TIMEOUT) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_lan_host(host: str) -> bool:
+    if host.lower().endswith(".local") or host.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
+def _is_ipv4_literal(host: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv4Address)
+    except ValueError:
+        return False
 
 
 def _server_requires_auth(server: Any) -> bool:
@@ -187,10 +259,15 @@ class LinuxVpnGateway:
         openvpn_bin: str = "/usr/sbin/openvpn",
         killswitch: bool = True,
         resolv_conf_path: Optional[str | Path] = None,
+        public_url: str = "",
+        tunnel_ws_port: int = TUNNEL_WS_PORT,
+        enable_tailscale: Optional[bool] = None,
+        enable_watchdog: Optional[bool] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
         self.ts_dir = self.data_dir / "tailscale"
+        self.tunnel_dir = self.data_dir / "tunnel"
         self.ovpn_dir = self.data_dir / "openvpn"
         self.cache_dir = self.data_dir / "cache"
         self.resolv_conf_path: Optional[Path] = (
@@ -205,7 +282,34 @@ class LinuxVpnGateway:
         self.ts_hostname = (ts_hostname or TS_DEFAULT_HOSTNAME).strip()
         self._ts_proc: Optional[subprocess.Popen[Any]] = None
         self._ts_auth_url: str = ""
+        self._enable_tailscale = enable_tailscale
+        self.public_url = (public_url or "").strip().rstrip("/")
+        self.tunnel_ws_port = int(tunnel_ws_port)
         self._runner = runner
+        self._enable_watchdog = (
+            bool(enable_watchdog) if enable_watchdog is not None else runner is _default_runner
+        )
+        # Quick Tunnel (sing-box) process + telemetry.
+        self._singbox_proc: Optional[subprocess.Popen[Any]] = None
+        self._singbox_ready = False
+        self._tunnel_uuid = ""
+        self._profile_key = ""
+        self._tunnel_lock = threading.Lock()
+        self._tunnel_active_conns = 0
+        self._tunnel_total_conns = 0
+        self._tunnel_last_activity = 0.0
+        self._tunnel_rx_bytes = 0
+        self._tunnel_tx_bytes = 0
+        # Async connect/rotate + watchdog bookkeeping.
+        self._async_thread: Optional[threading.Thread] = None
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._watchdog_stop = threading.Event()
+        self._requested_provider: Optional[str] = None
+        self._wd_reconnecting = False
+        self._wd_retries = 0
+        self._wd_probe_failures = 0
+        self._wd_last_rx = 0
+        self._wd_last_rx_change = time.monotonic()
         self._geo_lookup = geo_lookup or geo.get_geo
         self._egress_probe = (
             egress_probe
@@ -303,12 +407,24 @@ class LinuxVpnGateway:
             self.ts_dir.mkdir(parents=True, exist_ok=True)
             self.ovpn_dir.mkdir(parents=True, exist_ok=True)
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.tunnel_dir.mkdir(parents=True, exist_ok=True)
             self._configure_resolv_conf()
             self._setup_policy_routing()
             self._ensure_wireguard()
-            self._ensure_tailscale()
+            if self._tailscale_enabled():
+                self._ensure_tailscale()
             self._apply_firewall(vpn_running=self._is_openvpn_running())
+            self._ensure_singbox()
+            if self._enable_watchdog:
+                self._start_watchdog()
             return self.status(check_egress=False)
+
+    def _tailscale_enabled(self) -> bool:
+        """Tailscale is opt-in: explicit flag/env, or state left by an earlier login."""
+        if self._enable_tailscale is not None:
+            return bool(self._enable_tailscale)
+        env = os.environ.get("FREEVPN_ENABLE_TAILSCALE", "").strip().lower()
+        return env in _TRUTHY or (self.ts_dir / "tailscaled.state").exists()
 
     def _configure_resolv_conf(self) -> None:
         """Replace Docker's 127.0.0.11 host-leaking stub with direct public DNS.
@@ -386,6 +502,25 @@ class LinuxVpnGateway:
                     prio,
                 ]
             )
+        # sing-box (Quick Tunnel) outbound sockets carry fwmark 0x100. Pin them
+        # to the main table (tun0 while VPN is up) ahead of Tailscale's rule 90
+        # and the eth0 source rule 100; the FREEVPN_OUT chain enforces the rest.
+        self._runner(
+            ["ip", "rule", "del", "fwmark", TUNNEL_FWMARK_MASK, "table", "main"]
+        )
+        self._runner(
+            [
+                "ip",
+                "rule",
+                "add",
+                "fwmark",
+                TUNNEL_FWMARK_MASK,
+                "table",
+                "main",
+                "priority",
+                "85",
+            ]
+        )
         # Keep Tailscale's own control/DERP/WireGuard sockets (fwmark 0x80000)
         # routed out eth0 so switching OpenVPN countries never drops Tailscale.
         self._runner(
@@ -764,7 +899,9 @@ class LinuxVpnGateway:
         # OR when the kill switch is disabled. Only block client -> eth0 when the
         # kill switch is armed AND OpenVPN is connecting/switching or crashed
         # unexpectedly.
-        if not vpn_running and (not self._killswitch or self._user_disconnected):
+        passthrough = not vpn_running and (not self._killswitch or self._user_disconnected)
+        self._apply_tunnel_output_chains(passthrough=passthrough)
+        if passthrough:
             for client_if in CLIENT_INTERFACES:
                 self._runner(
                     [
@@ -809,6 +946,33 @@ class LinuxVpnGateway:
                     "MASQUERADE",
                 ]
             )
+
+    def _apply_tunnel_output_chains(self, *, passthrough: bool) -> None:
+        """Kernel kill switch for Quick Tunnel traffic (sing-box sockets, fwmark 0x100).
+
+        Marked traffic may only leave via lo or tun0. It may use eth0 only when
+        the VPN is intentionally off (or the kill switch is disabled); otherwise
+        it is rejected so phone traffic never leaks while switching or after a
+        relay crash. Marked IPv6 is always rejected (relays are IPv4-only).
+        """
+        for tool, chain in (("iptables", TUNNEL_OUT_CHAIN), ("ip6tables", TUNNEL_OUT6_CHAIN)):
+            self._runner([tool, "-N", chain])
+            self._runner([tool, "-D", "OUTPUT", "-j", chain])
+            self._runner([tool, "-I", "OUTPUT", "1", "-j", chain])
+            self._runner([tool, "-F", chain])
+
+        mark = ["-m", "mark", "--mark", TUNNEL_FWMARK_MASK]
+        out4 = ["iptables", "-A", TUNNEL_OUT_CHAIN, *mark]
+        self._runner([*out4, "-o", "lo", "-j", "ACCEPT"])
+        self._runner([*out4, "-o", TUN_INTERFACE, "-j", "ACCEPT"])
+        if passthrough:
+            self._runner([*out4, "-o", self._eth_if, "-j", "ACCEPT"])
+        else:
+            self._runner([*out4, "-j", "REJECT", "--reject-with", "icmp-net-prohibited"])
+
+        out6 = ["ip6tables", "-A", TUNNEL_OUT6_CHAIN, *mark]
+        self._runner([*out6, "-o", "lo", "-j", "ACCEPT"])
+        self._runner([*out6, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"])
 
     def render_client_config(
         self,
@@ -916,6 +1080,313 @@ class LinuxVpnGateway:
             "wg_tx_bytes": tx,
         }
 
+    # -- Quick Tunnel: sing-box VLESS over WebSocket --------------------------
+
+    def _ensure_tunnel_secrets(self) -> Tuple[str, str]:
+        """Return (uuid, profile_key), creating and persisting them on first use."""
+        with self._tunnel_lock:
+            if self._tunnel_uuid and self._profile_key:
+                return self._tunnel_uuid, self._profile_key
+            self.tunnel_dir.mkdir(parents=True, exist_ok=True)
+            uuid_file = self.tunnel_dir / "uuid"
+            key_file = self.tunnel_dir / "profile_key"
+            try:
+                value = uuid_file.read_text(encoding="utf-8").strip()
+                self._tunnel_uuid = str(uuid.UUID(value))
+            except (OSError, ValueError):
+                self._tunnel_uuid = str(uuid.uuid4())
+                _write_private(uuid_file, self._tunnel_uuid + "\n")
+            try:
+                self._profile_key = key_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                self._profile_key = ""
+            if len(self._profile_key) < 16:
+                self._profile_key = secrets.token_urlsafe(24)
+                _write_private(key_file, self._profile_key + "\n")
+            return self._tunnel_uuid, self._profile_key
+
+    def verify_profile_key(self, candidate: str) -> bool:
+        _uuid, key = self._ensure_tunnel_secrets()
+        return bool(candidate) and hmac.compare_digest(str(candidate), key)
+
+    def build_singbox_server_config(self) -> Dict[str, Any]:
+        """sing-box v1.12 server config: VLESS/WS on localhost, direct out via fwmark."""
+        tunnel_uuid, _key = self._ensure_tunnel_secrets()
+        resolver = {"server": "cf-dns", "strategy": "ipv4_only"}
+        return {
+            "log": {"level": "warn"},
+            "dns": {
+                "servers": [
+                    {
+                        "type": "udp",
+                        "tag": "cf-dns",
+                        "server": "1.1.1.1",
+                        "server_port": 53,
+                        "routing_mark": TUNNEL_FWMARK,
+                    },
+                    {
+                        "type": "udp",
+                        "tag": "quad9-dns",
+                        "server": "9.9.9.9",
+                        "server_port": 53,
+                        "routing_mark": TUNNEL_FWMARK,
+                    },
+                ],
+                "final": "cf-dns",
+                "strategy": "ipv4_only",
+            },
+            "inbounds": [
+                {
+                    "type": "vless",
+                    "tag": "vless-ws-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": self.tunnel_ws_port,
+                    "users": [{"name": "freevpn", "uuid": tunnel_uuid}],
+                    "transport": {
+                        "type": "ws",
+                        "path": TUNNEL_WS_PATH,
+                        "max_early_data": TUNNEL_EARLY_DATA,
+                        "early_data_header_name": "Sec-WebSocket-Protocol",
+                    },
+                }
+            ],
+            "outbounds": [
+                {
+                    "type": "direct",
+                    "tag": "direct",
+                    "routing_mark": TUNNEL_FWMARK,
+                    "domain_resolver": dict(resolver),
+                }
+            ],
+            "route": {
+                "default_domain_resolver": dict(resolver),
+                "final": "direct",
+            },
+        }
+
+    @property
+    def singbox_config_file(self) -> Path:
+        return self.tunnel_dir / "singbox-server.json"
+
+    def _ensure_singbox(self) -> None:
+        """Write the server config and (re)start sing-box when it is not running."""
+        _write_private(
+            self.singbox_config_file,
+            json.dumps(self.build_singbox_server_config(), indent=2) + "\n",
+        )
+        if self._runner is not _default_runner:
+            self._singbox_ready = True
+            return
+        if self._singbox_proc is not None and self._singbox_proc.poll() is None:
+            self._singbox_ready = True
+            return
+        binary = shutil.which("sing-box")
+        if not binary:
+            self._singbox_ready = False
+            return
+        log_fp = open(self.tunnel_dir / "singbox.log", "ab")
+        try:
+            self._singbox_proc = subprocess.Popen(
+                [binary, "run", "-c", str(self.singbox_config_file)],
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=log_fp,
+                close_fds=True,
+                start_new_session=True,
+            )
+        finally:
+            log_fp.close()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self._singbox_proc.poll() is None:
+            if _tcp_reachable("127.0.0.1", self.tunnel_ws_port, timeout=0.3):
+                break
+            time.sleep(0.2)
+        self._singbox_ready = self._singbox_proc.poll() is None
+
+    def _singbox_alive(self) -> bool:
+        if self._runner is not _default_runner:
+            return self._singbox_ready
+        return self._singbox_proc is not None and self._singbox_proc.poll() is None
+
+    def record_tunnel_connect(self) -> None:
+        with self._tunnel_lock:
+            self._tunnel_active_conns += 1
+            self._tunnel_total_conns += 1
+            self._tunnel_last_activity = time.time()
+
+    def record_tunnel_activity(self, rx_bytes: int, tx_bytes: int) -> None:
+        with self._tunnel_lock:
+            self._tunnel_rx_bytes += max(0, int(rx_bytes))
+            self._tunnel_tx_bytes += max(0, int(tx_bytes))
+            self._tunnel_last_activity = time.time()
+
+    def record_tunnel_disconnect(self) -> None:
+        with self._tunnel_lock:
+            self._tunnel_active_conns = max(0, self._tunnel_active_conns - 1)
+            self._tunnel_last_activity = time.time()
+
+    def tunnel_stats(self) -> Dict[str, Any]:
+        with self._tunnel_lock:
+            active = self._tunnel_active_conns
+            last = self._tunnel_last_activity
+            recent = bool(last) and (time.time() - last) < TUNNEL_ACTIVITY_WINDOW
+            return {
+                "tunnel_ready": self._singbox_alive(),
+                "tunnel_connected": active > 0 or recent,
+                "tunnel_active_conns": active,
+                "tunnel_total_conns": self._tunnel_total_conns,
+                "tunnel_last_activity": last or None,
+                "tunnel_rx_bytes": self._tunnel_rx_bytes,
+                "tunnel_tx_bytes": self._tunnel_tx_bytes,
+                "tunnel_ws_port": self.tunnel_ws_port,
+            }
+
+    def _resolve_origin(self, public_origin: str = "") -> Tuple[str, str, str, int]:
+        """Return (origin, scheme, host, port) for phone-facing tunnel URLs."""
+        origin = (
+            (public_origin or "").strip()
+            or self.public_url
+            or f"http://{self.wg_lan_host or '127.0.0.1'}:8787"
+        ).rstrip("/")
+        parsed = urllib.parse.urlsplit(origin if "://" in origin else f"http://{origin}")
+        scheme = parsed.scheme.lower() if parsed.scheme.lower() in ("http", "https") else "http"
+        host = parsed.hostname or "127.0.0.1"
+        try:
+            port = parsed.port or (443 if scheme == "https" else 80)
+        except ValueError:
+            port = 443 if scheme == "https" else 80
+        host_fmt = f"[{host}]" if ":" in host else host
+        default_port = 443 if scheme == "https" else 80
+        netloc = host_fmt if port == default_port else f"{host_fmt}:{port}"
+        return f"{scheme}://{netloc}", scheme, host, port
+
+    def _vless_uri(self, scheme: str, host: str, port: int) -> str:
+        tunnel_uuid, _key = self._ensure_tunnel_secrets()
+        host_fmt = f"[{host}]" if ":" in host else host
+        params = ["encryption=none"] + (
+            ["security=tls", f"sni={host}", "alpn=http%2F1.1"]
+            if scheme == "https"
+            else ["security=none"]
+        )
+        params += ["type=ws", f"host={host}", "path=%2Fws%3Fed%3D2048"]
+        return f"vless://{tunnel_uuid}@{host_fmt}:{port}?{'&'.join(params)}#FreeVPN"
+
+    def render_tunnel_client_config(self, public_origin: str = "") -> Dict[str, Any]:
+        """Quick Tunnel import data: vless:// link, deep links, profile URLs, and QR."""
+        origin, scheme, host, port = self._resolve_origin(public_origin)
+        _uuid, key = self._ensure_tunnel_secrets()
+        vless_uri = self._vless_uri(scheme, host, port)
+        sub_url = f"{origin}/api/tunnel/sub?key={key}"
+        singbox_profile_url = f"{origin}/api/tunnel/singbox.json?key={key}"
+        quoted = urllib.parse.quote(vless_uri, safe="")
+        try:
+            qr_svg = qr.render_svg(qr.encode(vless_uri, level="L"), quiet=4)
+        except qr.QrError:
+            qr_svg = ""
+        return {
+            "ok": True,
+            "origin": origin,
+            "host": host,
+            "port": port,
+            "tls": scheme == "https",
+            "is_lan": _is_lan_host(host),
+            "ws_path": TUNNEL_WS_PATH,
+            "vless_uri": vless_uri,
+            "sub_url": sub_url,
+            "singbox_profile_url": singbox_profile_url,
+            "deep_links": {
+                "hiddify": f"hiddify://import/{quoted}#FreeVPN",
+                "streisand": f"streisand://import/{quoted}",
+                "singbox": (
+                    "sing-box://import-remote-profile?url="
+                    f"{urllib.parse.quote(singbox_profile_url, safe='')}#FreeVPN"
+                ),
+            },
+            "qr_svg": qr_svg,
+            **self.tunnel_stats(),
+        }
+
+    def render_singbox_client_json(self, public_origin: str = "") -> Dict[str, Any]:
+        """sing-box v1.12 mobile TUN profile that sends everything via the gateway."""
+        _origin, scheme, host, port = self._resolve_origin(public_origin)
+        tunnel_uuid, _key = self._ensure_tunnel_secrets()
+        resolver = {"server": "dns-direct", "strategy": "ipv4_only"}
+        try:
+            is_literal = bool(ipaddress.ip_address(host))
+        except ValueError:
+            is_literal = False
+
+        outbound: Dict[str, Any] = {
+            "type": "vless",
+            "tag": "freevpn",
+            "server": host,
+            "server_port": port,
+            "uuid": tunnel_uuid,
+            "transport": {
+                "type": "ws",
+                "path": TUNNEL_WS_PATH,
+                "headers": {"Host": host},
+                "max_early_data": TUNNEL_EARLY_DATA,
+                "early_data_header_name": "Sec-WebSocket-Protocol",
+            },
+            "domain_resolver": dict(resolver),
+        }
+        if scheme == "https":
+            outbound["tls"] = {"enabled": True, "server_name": host, "alpn": ["http/1.1"]}
+
+        dns: Dict[str, Any] = {
+            "servers": [
+                {"type": "udp", "tag": "dns-direct", "server": "1.1.1.1", "server_port": 53},
+                {
+                    "type": "https",
+                    "tag": "dns-proxy",
+                    "server": "1.1.1.1",
+                    "server_port": 443,
+                    "path": "/dns-query",
+                    "detour": "freevpn",
+                },
+            ],
+            "final": "dns-proxy",
+            "strategy": "ipv4_only",
+        }
+        route_rules: List[Dict[str, Any]] = [
+            {"action": "sniff"},
+            {"protocol": "dns", "action": "hijack-dns"},
+            {"ip_is_private": True, "action": "route", "outbound": "direct"},
+        ]
+        # Keep the FreeVPN PWA itself off the tunnel so the controls keep
+        # working while the gateway switches countries or the kill switch fires.
+        if not is_literal:
+            dns["rules"] = [{"domain": [host], "action": "route", "server": "dns-direct"}]
+            route_rules.append({"domain": [host], "action": "route", "outbound": "direct"})
+        elif _is_ipv4_literal(host):
+            route_rules.append(
+                {"ip_cidr": [f"{host}/32"], "action": "route", "outbound": "direct"}
+            )
+
+        return {
+            "log": {"level": "warn"},
+            "dns": dns,
+            "inbounds": [
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": ["172.19.0.1/30"],
+                    "mtu": 1400,
+                    "auto_route": True,
+                    "strict_route": True,
+                    "stack": "system",
+                }
+            ],
+            "outbounds": [outbound, {"type": "direct", "tag": "direct"}],
+            "route": {
+                "rules": route_rules,
+                "final": "freevpn",
+                "auto_detect_interface": True,
+                "default_domain_resolver": dict(resolver),
+            },
+        }
+
     # -- discovery -----------------------------------------------------------
 
     def list_providers(self) -> Dict[str, Any]:
@@ -1004,7 +1475,12 @@ class LinuxVpnGateway:
         except OSError:
             return ""
 
-    def _build_profile(self, servers: Sequence[vpn_providers.VpnServer]) -> Tuple[vpn_providers.VpnServer, bool]:
+    @staticmethod
+    def _collect_profile_parts(
+        servers: Sequence[vpn_providers.VpnServer],
+        max_remotes: int = 4,
+    ) -> Tuple[vpn_providers.VpnServer, Dict[str, str], str, List[Tuple[str, int, str]]]:
+        """Pick the first usable server plus same-CA remotes for built-in failover."""
         usable_primary: Optional[vpn_providers.VpnServer] = None
         blocks: Dict[str, str] = {}
         primary_cfg = ""
@@ -1032,12 +1508,15 @@ class LinuxVpnGateway:
                 continue
             if all(blocks[tag] == extract_inline_block(sanitized, tag) for tag in ALL_INLINE_BLOCKS):
                 remotes.append((srv.ip or srv.hostname, int(srv.port), srv.proto or "udp"))
-            if len(remotes) >= 4:
+            if len(remotes) >= max_remotes:
                 break
 
         if usable_primary is None:
             raise LinuxGatewayError("No usable OpenVPN server configuration found for that region.")
+        return usable_primary, blocks, primary_cfg, remotes
 
+    def _build_profile(self, servers: Sequence[vpn_providers.VpnServer]) -> Tuple[vpn_providers.VpnServer, bool]:
+        usable_primary, blocks, primary_cfg, remotes = self._collect_profile_parts(servers)
         requires_auth = _server_requires_auth(usable_primary)
         lines: List[str] = [
             f"# FreeVPN Linux gateway profile ({usable_primary.provider_name})",
@@ -1102,6 +1581,157 @@ class LinuxVpnGateway:
             _write_private(self.creds_file, f"{username}\n{password}\n", 0o600)
         return usable_primary, requires_auth
 
+    def render_direct_ovpn(
+        self,
+        country: str = "US",
+        provider: Optional[str] = None,
+        server_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Mobile .ovpn for OpenVPN Connect (iOS/Android) that skips the home server.
+
+        Auto mode prefers cert-only providers (Riseup, CoopVPN) so the phone
+        never prompts for a login. VPNGate profiles use a bare
+        ``auth-user-pass`` (OpenVPN 3 rejects inline ``<auth-user-pass>``) and
+        report the public ``vpn``/``vpn`` login for the user to save once.
+        """
+        target = geo.normalize_country(country)
+        prov = provider if provider and provider not in ("all", "auto") else None
+        servers, _errors = vpn_providers.fetch_all_servers(country=target, provider=prov)
+        if server_id:
+            servers = [s for s in servers if s.id == server_id]
+        if not servers:
+            return {"ok": False, "error": f"No servers available for {target}."}
+        with self._lock:
+            bad = set(self._state.get("bad_servers") or [])
+        ordered = self._order_candidates(servers, bad, provider_explicit=prov is not None)
+        try:
+            primary, blocks, primary_cfg, remotes = self._collect_profile_parts(
+                ordered, max_remotes=DIRECT_OVPN_MAX_REMOTES
+            )
+        except LinuxGatewayError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        is_volunteer = primary.provider in VOLUNTEER_PROVIDERS
+        requires_login = is_volunteer or _server_requires_auth(primary)
+        lines: List[str] = [
+            f"# FreeVPN direct profile - {primary.provider_name} - {geo.country_name(target)}",
+            "client",
+            "dev tun",
+            "nobind",
+            "persist-key",
+            "persist-tun",
+            "resolv-retry infinite",
+            "ping 5",
+            "ping-restart 20",
+            "connect-timeout 10",
+            "dhcp-option DNS 1.1.1.1",
+        ]
+        lines.extend(f"remote {host} {port} {proto}" for host, port, proto in remotes)
+        preserved = _preserved_directives(primary_cfg)
+        lines.extend(preserved)
+        if is_volunteer and not any(ln.lower().startswith("data-ciphers ") for ln in preserved):
+            lines.append("data-ciphers AES-256-GCM:AES-128-GCM:AES-128-CBC")
+        if requires_login:
+            lines.append("auth-user-pass")
+        lines.append("verb 3")
+        for tag in ALL_INLINE_BLOCKS:
+            if blocks.get(tag):
+                lines.append(blocks[tag])
+        config = "\n".join(lines) + "\n"
+
+        username = str(primary.username or VPNGATE_USERNAME) if requires_login else ""
+        password = str(primary.password or VPNGATE_PASSWORD) if requires_login else ""
+        return {
+            "ok": True,
+            "country": target,
+            "country_name": geo.country_name(target),
+            "provider": primary.provider,
+            "provider_name": primary.provider_name,
+            "server": primary.ip or primary.hostname,
+            "remotes": len(remotes),
+            "requires_login": requires_login,
+            "username": username,
+            "password": password,
+            "filename": f"freevpn-{target.lower()}.ovpn",
+            "config": config,
+        }
+
+    def _order_candidates(
+        self,
+        servers: Sequence[vpn_providers.VpnServer],
+        bad_servers: Any,
+        provider_explicit: bool,
+    ) -> List[vpn_providers.VpnServer]:
+        """Healthy relays first; in Auto mode cert-only providers before volunteers."""
+        bad = set(bad_servers or ())
+
+        def rank(srv: vpn_providers.VpnServer) -> Tuple[int, int]:
+            is_bad = 1 if _relay_key(srv) in bad else 0
+            if provider_explicit:
+                return (is_bad, 0)
+            if srv.provider in PREFERRED_AUTO_PROVIDERS:
+                return (is_bad, PREFERRED_AUTO_PROVIDERS.index(srv.provider))
+            return (is_bad, len(PREFERRED_AUTO_PROVIDERS))
+
+        return sorted(servers, key=rank)
+
+    @staticmethod
+    def _candidate_batches(
+        ordered: Sequence[vpn_providers.VpnServer],
+        max_attempts: int = 3,
+        stride: int = 4,
+    ) -> List[List[vpn_providers.VpnServer]]:
+        """Spread attempts across providers / fresh relays instead of retrying one batch.
+
+        Each batch starts at a relay no earlier batch began with, round-robin
+        over providers (in preference order) and skipping ``stride`` relays
+        within a provider since one profile merges up to that many remotes.
+        """
+        groups: Dict[str, List[vpn_providers.VpnServer]] = {}
+        for srv in ordered:
+            groups.setdefault(srv.provider, []).append(srv)
+        offsets = {prov: 0 for prov in groups}
+        batches: List[List[vpn_providers.VpnServer]] = []
+        while len(batches) < max_attempts:
+            progressed = False
+            for prov, group in groups.items():
+                if len(batches) >= max_attempts:
+                    break
+                if offsets[prov] >= len(group):
+                    continue
+                batches.append(group[offsets[prov]:])
+                offsets[prov] += stride
+                progressed = True
+            if not progressed:
+                break
+        return batches
+
+    def _prioritize_reachable_tcp(
+        self, servers: Sequence[vpn_providers.VpnServer]
+    ) -> List[vpn_providers.VpnServer]:
+        """Demote TCP relays that refuse a 1.5s connect so OpenVPN never waits on them."""
+        ordered = list(servers)
+        if self._runner is not _default_runner:
+            return ordered
+        tcp = [s for s in ordered if (s.proto or "").lower().startswith("tcp")][:TCP_PROBE_MAX]
+        if not tcp:
+            return ordered
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tcp)) as pool:
+            results = list(
+                pool.map(lambda s: _tcp_reachable(s.ip or s.hostname, int(s.port)), tcp)
+            )
+        dead = {id(s) for s, ok in zip(tcp, results) if not ok}
+        return [s for s in ordered if id(s) not in dead] + [s for s in ordered if id(s) in dead]
+
+    def _mark_bad(self, relay: str) -> None:
+        if not relay:
+            return
+        with self._lock:
+            bad_list = list(self._state.get("bad_servers") or [])
+            if relay not in bad_list:
+                bad_list.append(relay)
+            self._state["bad_servers"] = bad_list[-20:]
+
     def _stop_openvpn_process(self) -> None:
         pid = self._read_pid()
         if pid and _pid_alive(pid):
@@ -1149,6 +1779,7 @@ class LinuxVpnGateway:
                 if killswitch is not None:
                     self._killswitch = bool(killswitch)
                 was_running = self._is_openvpn_running()
+                self._requested_provider = provider if provider and provider != "all" else None
                 self._state["running"] = False
                 self._state["connecting"] = True
                 self._state["disconnecting"] = False
@@ -1158,7 +1789,10 @@ class LinuxVpnGateway:
                 self._state["country_name"] = geo.country_name(target)
                 self._state["killswitch"] = self._killswitch
                 self._stop_openvpn_process()
-                self._user_disconnected = not was_running
+                if not self._wd_reconnecting:
+                    # A watchdog failover keeps the kill switch armed; a user
+                    # connect from an idle gateway keeps passthrough while dialing.
+                    self._user_disconnected = not was_running
                 self._apply_firewall(vpn_running=False)
                 bad = set(self._state.get("bad_servers") or [])
 
@@ -1187,13 +1821,11 @@ class LinuxVpnGateway:
                     return self.status(check_egress=False)
                 candidate_batches = [matched]
             else:
-                ordered = [s for s in servers if (s.ip or s.hostname) not in bad] + [
-                    s for s in servers if (s.ip or s.hostname) in bad
-                ]
+                ordered = self._order_candidates(servers, bad, provider_explicit=prov is not None)
                 start_idx = max(0, int(index)) % len(ordered)
                 rotated = ordered[start_idx:] + ordered[:start_idx]
-                max_attempts = min(3, len(rotated))
-                candidate_batches = [rotated[i:] for i in range(max_attempts)]
+                rotated = self._prioritize_reachable_tcp(rotated)
+                candidate_batches = self._candidate_batches(rotated)
 
             per_attempt_timeout = (
                 max(5.0, float(timeout))
@@ -1269,6 +1901,11 @@ class LinuxVpnGateway:
                 if pid and _pid_alive(pid) and tun_up and egress_info and egress_info.country_code.upper() == target:
                     with self._lock:
                         self._user_disconnected = False
+                        self._wd_last_rx = 0
+                        self._wd_last_rx_change = time.monotonic()
+                        self._wd_probe_failures = 0
+                        if not self._wd_reconnecting:
+                            self._wd_retries = 0
                         self._apply_firewall(vpn_running=True)
                         self._state.update(
                             {
@@ -1298,12 +1935,7 @@ class LinuxVpnGateway:
                     return self.status(check_egress=False)
 
                 self._stop_openvpn_process()
-                srv_ip = primary.ip or primary.hostname
-                with self._lock:
-                    bad_list = list(self._state.get("bad_servers") or [])
-                    if srv_ip and srv_ip not in bad_list:
-                        bad_list.append(srv_ip)
-                    self._state["bad_servers"] = bad_list[-20:]
+                self._mark_bad(_relay_key(primary))
                 if not tun_up:
                     tail = self._tail_log(3)
                     last_error = tail or f"Could not connect via {primary.hostname or primary.ip}"
@@ -1335,6 +1967,8 @@ class LinuxVpnGateway:
         with self._op_lock:
             with self._lock:
                 self._user_disconnected = True
+                self._wd_retries = 0
+                self._wd_probe_failures = 0
                 self._state["disconnecting"] = True
                 self._state["running"] = False
                 self._state["status_detail"] = "Stopping VPN tunnel..."
@@ -1404,6 +2038,162 @@ class LinuxVpnGateway:
             prov = provider if provider is not None else (self._state.get("provider") or None)
             next_index = int(self._state.get("index", 0)) + 1
         return self.connect(country=target, provider=prov, index=next_index)
+
+    # -- async connect/rotate ------------------------------------------------
+
+    def _run_async(self, name: str, detail: str, target: Optional[str], fn: Callable[[], Any]) -> Dict[str, Any]:
+        """Mark the gateway as connecting, run ``fn`` on a daemon thread, return now."""
+        with self._lock:
+            if self._async_thread is not None and self._async_thread.is_alive():
+                return self.status(check_egress=False)
+            self._state.update(
+                {"connecting": True, "disconnecting": False, "status_detail": detail, "error": None}
+            )
+            if target:
+                self._state["country"] = target
+                self._state["country_name"] = geo.country_name(target)
+            snapshot = self.status(check_egress=False)
+
+            def _worker() -> None:
+                try:
+                    fn()
+                except Exception as exc:  # surface unexpected failures to the UI
+                    with self._lock:
+                        self._state.update(
+                            {"connecting": False, "status_detail": "", "error": str(exc)}
+                        )
+
+            self._async_thread = threading.Thread(target=_worker, name=name, daemon=True)
+            self._async_thread.start()
+            return snapshot
+
+    def connect_async(
+        self,
+        *,
+        country: str = "US",
+        provider: Optional[str] = None,
+        server_id: Optional[str] = None,
+        killswitch: Optional[bool] = None,
+        index: int = 0,
+    ) -> Dict[str, Any]:
+        target = geo.normalize_country(country)
+        return self._run_async(
+            "freevpn-connect",
+            f"Fetching {geo.country_name(target)} servers...",
+            target,
+            lambda: self.connect(
+                country=target,
+                provider=provider,
+                server_id=server_id,
+                killswitch=killswitch,
+                index=index,
+            ),
+        )
+
+    def rotate_async(
+        self,
+        *,
+        country: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        target = geo.normalize_country(country) if country else None
+        return self._run_async(
+            "freevpn-rotate",
+            "Switching to another server...",
+            target,
+            lambda: self.rotate(country=target, provider=provider),
+        )
+
+    # -- health watchdog -----------------------------------------------------
+
+    def _start_watchdog(self) -> None:
+        if self._watchdog_thread is not None and self._watchdog_thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+
+        def _loop() -> None:
+            while not self._watchdog_stop.wait(WATCHDOG_INTERVAL):
+                try:
+                    self._watchdog_tick()
+                except Exception:
+                    pass
+
+        self._watchdog_thread = threading.Thread(target=_loop, name="freevpn-watchdog", daemon=True)
+        self._watchdog_thread.start()
+
+    def stop_watchdog(self) -> None:
+        self._watchdog_stop.set()
+
+    def _watchdog_failover(self, reason: str) -> str:
+        """Blacklist the active relay and reconnect to the next one in the same country."""
+        with self._lock:
+            if self._wd_retries >= WATCHDOG_MAX_RETRIES:
+                if not self._state.get("error"):
+                    self._state["error"] = (
+                        f"{reason}; {WATCHDOG_MAX_RETRIES} automatic reconnects failed. "
+                        "Pick another country or server."
+                    )
+                return "gave_up"
+            self._wd_retries += 1
+            self._wd_probe_failures = 0
+            country = self._state.get("country") or "US"
+            index = int(self._state.get("index", 0)) + 1
+            dead = str(self._state.get("server") or "")
+            self._state["status_detail"] = "Relay dropped — reconnecting..."
+            self._wd_reconnecting = True
+        self._mark_bad(dead)
+        try:
+            self.connect(country=country, provider=self._requested_provider, index=index)
+        finally:
+            with self._lock:
+                self._wd_reconnecting = False
+        return "reconnect"
+
+    def _watchdog_tick(self) -> str:
+        """One health check; returns the action taken (for logs and tests)."""
+        if self._runner is _default_runner and self._singbox_proc is not None and not self._singbox_alive():
+            self._ensure_singbox()
+
+        with self._lock:
+            busy = bool(
+                self._state.get("connecting")
+                or self._state.get("disconnecting")
+                or (self._async_thread is not None and self._async_thread.is_alive())
+            )
+            if self._user_disconnected or busy:
+                return "idle"
+            proc_alive = self._is_openvpn_running()
+            tun_up = proc_alive and self._is_tun_up()
+            country = str(self._state.get("country") or "US").upper()
+
+        if not tun_up:
+            return self._watchdog_failover("Relay dropped")
+
+        rx, _tx = _read_sys_net_bytes(TUN_INTERFACE)
+        now = time.monotonic()
+        with self._lock:
+            if rx > self._wd_last_rx:
+                self._wd_last_rx = rx
+                self._wd_last_rx_change = now
+                self._wd_probe_failures = 0
+                self._wd_retries = 0
+                return "healthy"
+            if now - self._wd_last_rx_change < WATCHDOG_PROBE_INTERVAL:
+                return "healthy"
+            self._wd_last_rx_change = now
+
+        info = self._probe_egress()
+        if info is not None and info.country_code.upper() == country:
+            with self._lock:
+                self._wd_probe_failures = 0
+                self._wd_retries = 0
+            return "healthy"
+        with self._lock:
+            self._wd_probe_failures += 1
+            failures = self._wd_probe_failures
+        if failures < 2:
+            return "probe_failed"
+        return self._watchdog_failover("Relay stopped passing traffic")
 
     def set_killswitch(self, enabled: bool) -> Dict[str, Any]:
         with self._lock:
@@ -1511,4 +2301,6 @@ class LinuxVpnGateway:
                 "ts_ip": ts.get("ts_ip", ""),
                 "ts_hostname": ts.get("ts_hostname", self.ts_hostname),
                 "ts_exit_node": ts.get("ts_exit_node", False),
+                "reconnecting": self._wd_reconnecting,
+                **self.tunnel_stats(),
             }
