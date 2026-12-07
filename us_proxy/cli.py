@@ -59,6 +59,7 @@ from .vpn_backend import (
     VpnBackend,
     VpnBackendError,
 )
+from . import latency
 from .vpn_providers import (
     PROVIDERS,
     VpnProviderError,
@@ -783,13 +784,16 @@ def _cmd_vpngate_countries(args: argparse.Namespace) -> int:
 
 def _cmd_vpn_countries(args: argparse.Namespace) -> int:
     json_mode = bool(getattr(args, "json", False))
+    probe = bool(getattr(args, "probe", False))
     raw_provider = getattr(args, "provider", None)
-    if not json_mode and not raw_provider:
+    if not json_mode and not raw_provider and not probe:
         return _print_vpngate_countries()
 
     provider: Optional[str] = None
     if raw_provider is not None and str(raw_provider).strip():
         cand = str(raw_provider).strip().lower()
+        if cand == "auto":
+            cand = "all"
         if cand != "all":
             try:
                 get_provider(cand)
@@ -801,7 +805,16 @@ def _cmd_vpn_countries(args: argparse.Namespace) -> int:
                 return 1
             provider = cand
 
-    countries, provider_errors = list_all_countries(provider=provider)
+    if probe:
+        # One live probe per (country, provider), capped so the sweep stays quick.
+        all_servers, _ = fetch_all_servers(country=None, provider=provider)
+        _codes, targets = latency.pick_country_probe_targets(
+            all_servers, max_countries=12, max_probes=24
+        )
+        probes = latency.probe_servers(targets, max_per_provider=None)
+        countries, provider_errors = list_all_countries(provider=provider, probes=probes)
+    else:
+        countries, provider_errors = list_all_countries(provider=provider)
     providers_queried = [provider] if provider else list(PROVIDERS.keys())
     if json_mode:
         _print_json(
@@ -816,6 +829,14 @@ def _cmd_vpn_countries(args: argparse.Namespace) -> int:
 
     if not countries:
         print("No countries with active OpenVPN servers were reported right now.")
+        return 0
+    if probe:
+        print(f"{'Code':<6}{'Country':<24}{'Servers':>8}{'Ping':>9}  Fastest")
+        print("-" * 64)
+        for row in countries:
+            ping = f"{row['best_ping_ms']} ms" if row.get("best_ping_ms") else "--"
+            best = row.get("best_provider") or ""
+            print(f"{row['code']:<6}{row['name']:<24}{row['servers']:>8}{ping:>9}  {best}")
         return 0
     print(f"{'Code':<6}{'Country':<24}{'Region':<22}{'Servers':>8}")
     print("-" * 60)
@@ -871,6 +892,11 @@ def _vpn_status_payload(
         "tunnel_if": str(data.get("tunnel_if") or ""),
         "connected_at": data.get("connected_at"),
         "ping_ms": data.get("ping_ms"),
+        "measured_ping_ms": data.get("measured_ping_ms"),
+        "requested_provider": str(data.get("requested_provider") or ""),
+        "auto_provider": bool(
+            data.get("auto_provider", not bool(data.get("requested_provider")))
+        ),
         "speed_mbps": data.get("speed_mbps"),
         "bytes_in": int(data.get("bytes_in") or 0),
         "bytes_out": int(data.get("bytes_out") or 0),
@@ -1171,6 +1197,8 @@ def _cmd_vpn_list(args: argparse.Namespace) -> int:
     provider: Optional[str] = None
     if raw_provider is not None and str(raw_provider).strip():
         cand = str(raw_provider).strip().lower()
+        if cand == "auto":
+            cand = "all"
         if cand != "all":
             try:
                 get_provider(cand)
@@ -1183,6 +1211,8 @@ def _cmd_vpn_list(args: argparse.Namespace) -> int:
             provider = cand
 
     raw_limit = getattr(args, "limit", None)
+    if getattr(args, "probe", False):
+        return _vpn_list_probed(country, provider, raw_limit, json_mode)
     if json_mode:
         limit = max(1, int(raw_limit)) if raw_limit is not None else None
         servers, provider_errors = fetch_all_servers(
@@ -1230,6 +1260,59 @@ def _cmd_vpn_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _vpn_list_probed(
+    country: str, provider: Optional[str], raw_limit: Optional[int], json_mode: bool
+) -> int:
+    """``vpn list --probe``: measure relays live and rank them lowest latency first."""
+    servers, provider_errors = fetch_all_servers(country=country, provider=provider)
+    if not servers and provider_errors and (
+        provider is not None or len(provider_errors) == len(PROVIDERS)
+    ):
+        err_msg = "; ".join(f"{k}: {v}" for k, v in provider_errors.items())
+        if json_mode:
+            _print_json({"ok": False, "country": country, "country_name": country_name(country), "servers": [], "providers": [], "error": err_msg})
+        else:
+            print(f"Could not load servers: {err_msg}", file=sys.stderr)
+        return 1
+    probes = latency.probe_servers(servers)
+    ranked = latency.rank_servers_by_latency(
+        servers, probes=probes, provider_explicit=provider is not None
+    )
+    if raw_limit is not None:
+        ranked = ranked[: max(1, int(raw_limit))]
+    elif not json_mode:
+        ranked = ranked[:10]
+    summary = latency.summarize_country_providers(servers, probes=probes)
+    rows = [latency.enrich_server_dict(s, probes) for s in ranked]
+    if json_mode:
+        _print_json(
+            {
+                "ok": True,
+                "country": country,
+                "country_name": country_name(country),
+                "providers": summary,
+                "best_provider": summary[0]["id"] if summary else None,
+                "servers": rows,
+                "provider_errors": provider_errors,
+            }
+        )
+        return 0
+    if not rows:
+        print(f"No {country} ({country_name(country)}) servers available right now.")
+        return 1
+    print("Providers (fastest first): " + ", ".join(
+        f"{p['name']} {p['best_ping_ms']} ms" if p.get("best_ping_ms") else f"{p['name']} --"
+        for p in summary
+    ))
+    print(f"{'#':<4}{'Provider':<16}{'IP':<18}{'Proto':<7}{'Ping':>8}")
+    print("-" * 53)
+    for idx, row in enumerate(rows):
+        ping = f"{row['ping_ms']} ms" if row.get("ping_ms") else "--"
+        endpoint = f"{str(row.get('proto') or 'udp').upper()}"
+        print(f"{idx:<4}{row.get('provider_name', ''):<16}{row.get('ip', ''):<18}{endpoint:<7}{ping:>8}")
+    return 0
+
+
 def _require_macos(action: str, *, json_mode: bool = False) -> bool:
     """Return True on macOS; otherwise explain that ``action`` needs it."""
     if sys.platform == "darwin":
@@ -1271,6 +1354,8 @@ def _cmd_vpn_start(args: argparse.Namespace) -> int:
     provider: Optional[str] = None
     if raw_provider is not None and str(raw_provider).strip():
         cand = str(raw_provider).strip().lower()
+        if cand == "auto":
+            cand = "all"
         if cand != "all":
             try:
                 get_provider(cand)
@@ -1466,6 +1551,8 @@ def _cmd_vpn_rotate(args: argparse.Namespace) -> int:
     provider: Optional[str] = None
     if raw_provider is not None and str(raw_provider).strip():
         cand = str(raw_provider).strip().lower()
+        if cand == "auto":
+            cand = "all"
         if cand != "all":
             try:
                 get_provider(cand)
@@ -1876,7 +1963,12 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_list.add_argument(
         "--provider",
         default=None,
-        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn)",
+        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn, or auto)",
+    )
+    vpn_list.add_argument(
+        "--probe",
+        action="store_true",
+        help="measure relay latency live and sort servers fastest first",
     )
     vpn_list.add_argument(
         "--json", action="store_true", help="output machine-readable JSON"
@@ -1902,7 +1994,7 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_start.add_argument(
         "--provider",
         default=None,
-        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn)",
+        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn), or auto for the fastest",
     )
     vpn_start.add_argument(
         "--server-id",
@@ -1963,7 +2055,7 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_rotate.add_argument(
         "--provider",
         default=None,
-        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn)",
+        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn), or auto for the fastest",
     )
     vpn_rotate.add_argument(
         "--no-killswitch",
@@ -1982,7 +2074,12 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_countries.add_argument(
         "--provider",
         default=None,
-        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn)",
+        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn, or auto)",
+    )
+    vpn_countries.add_argument(
+        "--probe",
+        action="store_true",
+        help="measure one relay per country/provider live for real latency",
     )
     vpn_countries.add_argument(
         "--json", action="store_true", help="output machine-readable JSON"

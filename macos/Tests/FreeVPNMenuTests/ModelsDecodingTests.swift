@@ -228,4 +228,88 @@ final class ModelsDecodingTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempURL) }
         try DecodeChecker.validate(kindName: "helper", filePath: tempURL.path)
     }
+
+    func testDecodeLatencyRoutingFieldsAndBackwardCompatibility() throws {
+        let countriesJSON = Data("""
+        {
+          "ok": true,
+          "countries": [
+            {
+              "code": "US", "name": "United States", "region": "Americas", "servers": 19,
+              "providers": ["coopvpn", "riseup", "vpngate"], "best_ping_ms": 22, "best_speed_mbps": null,
+              "provider_details": [
+                {"id": "coopvpn", "name": "CoopVPN", "servers": 3, "best_ping_ms": 22, "measured_ping_ms": 22, "reachable": true, "best_speed_mbps": null},
+                {"id": "riseup", "name": "RiseupVPN", "servers": 4, "best_ping_ms": 31, "measured_ping_ms": 31, "reachable": true, "best_speed_mbps": null},
+                {"id": "vpngate", "name": "VPNGate", "servers": 12, "best_ping_ms": 58, "measured_ping_ms": null, "reachable": null, "best_speed_mbps": 120.5}
+              ],
+              "best_provider": "coopvpn",
+              "latency_measured": true
+            },
+            {"code": "JP", "name": "Japan", "region": "Asia-Pacific", "servers": 5, "providers": ["vpngate"], "best_ping_ms": 95}
+          ],
+          "providers_queried": ["vpngate", "riseup", "coopvpn"],
+          "provider_errors": {}
+        }
+        """.utf8)
+        let countries = try JSONDecoder().decode(CountriesResponse.self, from: countriesJSON)
+        let us = countries.countries[0]
+        XCTAssertEqual(us.bestProvider, "coopvpn")
+        XCTAssertTrue(us.latencyMeasured)
+        XCTAssertEqual(us.providerDetails.map(\.id), ["coopvpn", "riseup", "vpngate"])
+        XCTAssertEqual(us.providerDetails[0].measuredPingMs, 22)
+        XCTAssertEqual(us.providerDetails[0].reachable, true)
+        XCTAssertNil(us.providerDetails[2].measuredPingMs)
+        XCTAssertNil(us.providerDetails[2].reachable)
+        XCTAssertEqual(us.providerDetails[2].bestSpeedMbps, 120.5)
+        let jp = countries.countries[1]
+        XCTAssertEqual(jp.providerDetails, [])
+        XCTAssertNil(jp.bestProvider)
+        XCTAssertFalse(jp.latencyMeasured)
+
+        let serversJSON = Data("""
+        {
+          "ok": true, "country": "US", "country_name": "United States",
+          "providers": [{"id": "coopvpn", "name": "CoopVPN", "servers": 3, "best_ping_ms": 22, "measured_ping_ms": 22, "reachable": true}],
+          "servers": [
+            {"id": "coopvpn:1", "provider": "coopvpn", "provider_name": "CoopVPN", "hostname": "c1", "ip": "192.0.2.1",
+             "port": 1194, "proto": "udp", "country_code": "US", "country_name": "United States",
+             "ping_ms": 22, "measured_ping_ms": 22, "reachable": true},
+            {"id": "vpngate:1", "provider": "vpngate", "provider_name": "VPNGate", "hostname": "v1", "ip": "203.0.113.1",
+             "port": 1194, "proto": "udp", "country_code": "US", "country_name": "United States", "ping_ms": 58}
+          ]
+        }
+        """.utf8)
+        let servers = try JSONDecoder().decode(ServersResponse.self, from: serversJSON)
+        XCTAssertEqual(servers.providers.first?.name, "CoopVPN")
+        XCTAssertEqual(servers.servers[0].measuredPingMs, 22)
+        XCTAssertEqual(servers.servers[0].reachable, true)
+        XCTAssertNil(servers.servers[1].measuredPingMs)
+        XCTAssertNil(servers.servers[1].reachable)
+
+        let pinnedJSON = Data("""
+        {"ok": true, "running": true, "provider": "riseup", "requested_provider": "riseup", "auto_provider": false}
+        """.utf8)
+        let pinned = try JSONDecoder().decode(VPNStatusResponse.self, from: pinnedJSON)
+        XCTAssertEqual(pinned.requestedProvider, "riseup")
+        XCTAssertFalse(pinned.autoProvider)
+
+        let legacy = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(#"{"ok": true, "running": true, "provider": "vpngate"}"#.utf8))
+        XCTAssertEqual(legacy.requestedProvider, "")
+        XCTAssertTrue(legacy.autoProvider)
+        let legacyPinned = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(#"{"ok": true, "requested_provider": "coopvpn"}"#.utf8))
+        XCTAssertFalse(legacyPinned.autoProvider)
+
+        let merged = VPNStatusResponse(running: true, pid: 7, ip: "", requestedProvider: "riseup", autoProvider: false)
+            .preservingDetails(from: VPNStatusResponse(running: true, pid: 7, ip: "198.51.100.1"))
+        XCTAssertEqual(merged.ip, "198.51.100.1")
+        XCTAssertEqual(merged.requestedProvider, "riseup")
+        XCTAssertFalse(merged.autoProvider)
+
+        let refreshed = us.withProviderLatency([
+            CountryProviderInfo(id: "riseup", name: "RiseupVPN", servers: 4, bestPingMs: 18, measuredPingMs: 18, reachable: true),
+        ])
+        XCTAssertEqual(refreshed.bestProvider, "riseup")
+        XCTAssertEqual(refreshed.bestPingMs, 18)
+        XCTAssertEqual(refreshed.providers, ["riseup"])
+    }
 }

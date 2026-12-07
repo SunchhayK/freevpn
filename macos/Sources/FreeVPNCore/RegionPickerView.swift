@@ -68,13 +68,15 @@ public struct RegionPickerView: View {
         let pillsRow = HStack(spacing: 5) {
             let totalServers = store.providers.reduce(0) { $0 + $1.serverCount }
             ProviderPillButton(
-                title: totalServers > 0 ? "All \(totalServers)" : "All",
+                title: totalServers > 0 ? "Auto \(totalServers)" : "Auto",
                 isSelected: store.selectedProviderId == nil,
                 tint: palette.emerald,
-                palette: palette
+                palette: palette,
+                icon: "bolt.fill"
             ) {
                 store.selectProvider(nil)
             }
+            .help("Auto: connect to the lowest-latency provider in each country")
 
             ForEach(store.providers) { provider in
                 ProviderPillButton(
@@ -179,14 +181,21 @@ private struct ProviderPillButton: View {
     let isSelected: Bool
     let tint: Color
     let palette: FreeVPNPalette
+    var icon: String? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 10, weight: .semibold))
-                .lineLimit(1)
-                .fixedSize()
+            HStack(spacing: 3) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 8.5, weight: .bold))
+                }
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
                 .foregroundColor(isSelected ? .white : palette.textSecondary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
@@ -253,8 +262,10 @@ private struct CountryRowView: View {
                             }
 
                             HStack(spacing: 4) {
+                                // Ordered fastest first; the fastest provider gets an outline.
                                 ForEach(country.providers.prefix(3), id: \.self) { pid in
                                     let tint = palette.providerTint(pid)
+                                    let isFastest = country.bestProvider == pid
                                     Text(CountryFilter.providerDisplayName(id: pid, providers: store.providers))
                                         .font(.system(size: 8.5, weight: .semibold))
                                         .foregroundColor(tint)
@@ -262,6 +273,10 @@ private struct CountryRowView: View {
                                         .padding(.vertical, 1)
                                         .background(tint.opacity(0.12))
                                         .clipShape(RoundedRectangle(cornerRadius: 3))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 3)
+                                                .stroke(isFastest ? tint.opacity(0.7) : Color.clear, lineWidth: 0.75)
+                                        )
                                 }
                             }
                         }
@@ -302,7 +317,7 @@ private struct CountryRowView: View {
                         .frame(width: 18, height: 20)
                 }
                 .buttonStyle(.plain)
-                .help("Show servers in \(country.name)")
+                .help("Choose a provider or server in \(country.name)")
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 5)
@@ -319,21 +334,122 @@ private struct CountryRowView: View {
         }
     }
 
+    /// Lowest latency first; measured-unreachable relays last, ties keep CLI order.
+    private func sortedByLatency(_ servers: [ServerInfo]) -> [ServerInfo] {
+        servers.enumerated().sorted { lhs, rhs in
+            func key(_ item: (offset: Int, element: ServerInfo)) -> (Int, Int, Int) {
+                let server = item.element
+                let down = server.reachable == false ? 1 : 0
+                let ping = server.measuredPingMs ?? ((server.pingMs ?? 0) > 0 ? server.pingMs! : Int.max)
+                return (down, ping, item.offset)
+            }
+            return key(lhs) < key(rhs)
+        }.map(\.element)
+    }
+
+    @ViewBuilder
+    private var providerRoutingSection: some View {
+        let code = country.code.uppercased()
+        let details = store.providerDetails(for: country)
+        let autoActive = isConnectedCountry && store.status.autoProvider
+        let pinned = isConnectedCountry ? store.pinnedProviderId : nil
+        let fastest = details.first
+        let items: [RouteChoice] = [RouteChoice.auto(fastest)] + details.map { RouteChoice.provider($0) }
+        let rows: [[RouteChoice]] = stride(from: 0, to: items.count, by: 2).map {
+            Array(items[$0..<min($0 + 2, items.count)])
+        }
+
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Text("PROVIDER ROUTING")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundColor(palette.textMuted)
+                Spacer(minLength: 4)
+                Button {
+                    Task { await store.loadServersIfNeeded(for: code, forceProbe: true) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(palette.textSecondary)
+                        .frame(width: 16, height: 14)
+                }
+                .buttonStyle(.plain)
+                .disabled(store.loadingServersFor.contains(code))
+                .help("Re-measure provider latency in \(country.name)")
+            }
+
+            ForEach(rows.indices, id: \.self) { rowIdx in
+                HStack(spacing: 4) {
+                    ForEach(rows[rowIdx]) { choice in
+                        routeButton(choice, autoActive: autoActive, pinned: pinned)
+                    }
+                    if rows[rowIdx].count == 1 {
+                        Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                    }
+                }
+            }
+        }
+        .padding(.bottom, 2)
+    }
+
+    @ViewBuilder
+    private func routeButton(_ choice: RouteChoice, autoActive: Bool, pinned: String?) -> some View {
+        switch choice {
+        case .auto(let fastest):
+            let subtitle: String = {
+                guard let fastest else { return "Lowest latency" }
+                if let ping = fastest.bestPingMs {
+                    return "\(fastest.name) \(ping)ms"
+                }
+                return fastest.name
+            }()
+            RoutePill(
+                title: "Auto (Fastest)",
+                subtitle: subtitle,
+                pingMs: nil,
+                icon: "bolt.fill",
+                tint: palette.emerald,
+                isActive: autoActive,
+                isDown: false,
+                palette: palette
+            ) {
+                Task { await store.connect(countryCode: country.code, providerId: nil, serverId: nil, forceAuto: true) }
+            }
+            .help("Connect to \(country.name) using the fastest provider")
+        case .provider(let info):
+            RoutePill(
+                title: info.name,
+                subtitle: info.servers > 0 ? "\(info.servers) servers" : nil,
+                pingMs: info.bestPingMs,
+                icon: nil,
+                tint: palette.providerTint(info.id),
+                isActive: pinned?.caseInsensitiveCompare(info.id) == .orderedSame,
+                isDown: info.reachable == false,
+                palette: palette
+            ) {
+                Task { await store.connect(countryCode: country.code, providerId: info.id, serverId: nil) }
+            }
+            .help("Connect to \(country.name) using \(info.name) only")
+        }
+    }
+
     @ViewBuilder
     private var expandedServerList: some View {
         let code = country.code.uppercased()
         let rawServers = store.serversByCountry[code] ?? []
         let servers: [ServerInfo] = {
             if let pid = store.selectedProviderId, !pid.isEmpty {
-                return rawServers.filter { $0.provider.caseInsensitiveCompare(pid) == .orderedSame }
+                return sortedByLatency(rawServers.filter { $0.provider.caseInsensitiveCompare(pid) == .orderedSame })
             }
-            return rawServers
+            return sortedByLatency(rawServers)
         }()
         VStack(spacing: 3) {
+            providerRoutingSection
+
             if store.loadingServersFor.contains(code) {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text("Loading servers...")
+                    Text("Measuring latency...")
                         .font(.system(size: 10))
                         .foregroundColor(palette.textMuted)
                 }
@@ -369,10 +485,14 @@ private struct CountryRowView: View {
 
                             Spacer(minLength: 4)
 
-                            if let ping = server.pingMs, ping > 0 {
+                            if server.reachable == false {
+                                Text("down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(palette.danger)
+                            } else if let ping = server.measuredPingMs ?? server.pingMs, ping > 0 {
                                 Text("\(ping)ms")
                                     .font(.system(size: 9.5).monospacedDigit())
-                                    .foregroundColor(palette.textSecondary)
+                                    .foregroundColor(server.measuredPingMs != nil ? latencyColor(ping) : palette.textSecondary)
                             }
                             if let speed = server.speedMbps, speed > 0 {
                                 Text(String(format: "%.0fM", speed))
@@ -398,6 +518,89 @@ private struct CountryRowView: View {
         .padding(.trailing, 4)
         .padding(.top, 3)
         .padding(.bottom, 4)
+    }
+
+    private func latencyColor(_ ping: Int) -> Color {
+        if ping <= 60 { return palette.emerald }
+        if ping <= 140 { return palette.amber }
+        return palette.danger
+    }
+}
+
+/// One option in the per-country provider routing row.
+private enum RouteChoice: Identifiable {
+    case auto(CountryProviderInfo?)
+    case provider(CountryProviderInfo)
+
+    var id: String {
+        switch self {
+        case .auto: return "__auto__"
+        case .provider(let info): return info.id
+        }
+    }
+}
+
+private struct RoutePill: View {
+    let title: String
+    let subtitle: String?
+    let pingMs: Int?
+    let icon: String?
+    let tint: Color
+    let isActive: Bool
+    let isDown: Bool
+    let palette: FreeVPNPalette
+    let action: () -> Void
+
+    private var pingColor: Color {
+        guard let pingMs else { return palette.textMuted }
+        if pingMs <= 60 { return palette.emerald }
+        if pingMs <= 140 { return palette.amber }
+        return palette.danger
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(tint)
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(isActive ? tint : palette.textPrimary)
+                        .lineLimit(1)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 8.5))
+                            .foregroundColor(palette.textMuted)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 2)
+                if isDown {
+                    Text("down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(palette.danger)
+                } else if let pingMs {
+                    Text("\(pingMs)ms")
+                        .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                        .foregroundColor(pingColor)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(isActive ? tint.opacity(0.14) : palette.cardElevated.opacity(0.6))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(isActive ? tint.opacity(0.8) : palette.hairline, lineWidth: 1)
+            )
+            .opacity(isDown ? 0.65 : 1)
+        }
+        .buttonStyle(.plain)
     }
 }
 

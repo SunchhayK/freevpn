@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.7.0] - 2026-12-06
+
+### Added
+
+- **Latency probing (`us_proxy/latency.py`)**, standard library only, shared by the Linux gateway, the macOS backend and the CLI. TCP relays are timed with a plain connect and UDP relays with one 14-byte OpenVPN `P_CONTROL_HARD_RESET_CLIENT_V2` round trip. UDP relays protected by `tls-auth`/`tls-crypt` are reported as unprobeable rather than down. Up to 4 relays per provider are probed in parallel and results are cached for 90 s.
+- **Auto lowest-latency routing.** In Auto mode (no provider, `all` or `auto`), connecting to a country probes every provider there and dials the lowest-RTT relay first, whether it is RiseupVPN, CoopVPN or VPNGate. Each attempt goes to a different provider, so every provider in the country gets a turn before the connect fails. On the gateway, probes are bound to `eth0`, so an active `tun0` never skews the numbers.
+- **Per-country provider picker.** `vpn countries --json` and `GET /api/countries` now return `provider_details` (servers, best/measured ping, reachability per provider, fastest first), `best_provider` and `latency_measured`. `vpn list --probe` and `GET /api/servers?probe=1` return a `providers` summary, and every server carries `measured_ping_ms` and `reachable`.
+- `POST /api/probe` re-measures one country (`{"country": "US"}`, forced by default) or sweeps up to 12 countries with one relay per provider (`{"countries": [...]}`). The CLI equivalent is `vpn countries --probe`.
+- Phone PWA: an **⚡ Auto (All)** filter pill and a **Ping** button next to search. Country rows show color-coded latency badges, with provider tags ordered fastest first. The country drawer adds a **Choose provider** row: **⚡ Auto (Fastest)** or any single provider with its RTT, plus **Re-ping**. The hero badge reads **⚡ Auto · CoopVPN**, or shows the pinned provider with a one-tap switch back to Auto.
+- macOS app: an **Auto** filter pill, a **Provider Routing** section (Auto or per-provider pills with live ping, plus a re-probe button) in each country drawer, servers sorted by measured latency, and an **Auto · Provider** hero badge with an **Auto** switch-back button when pinned.
+- `--provider auto` is accepted as an alias for `all` by `vpn start`, `vpn rotate`, `vpn list` and `vpn countries`.
+
+### Changed
+
+- **Cross-provider rotation.** In Auto mode, Rotate now moves to the next fastest *provider* in the country and wraps around once every provider has been used (gateway `rotate()`, `vpn rotate --json` and the macOS app). A pinned provider still rotates between its own relays. The gateway used to rotate inside whichever provider Auto had landed on, and the macOS app passed that provider to `vpn rotate`.
+- With the passwordless helper installed, `vpn start` in Auto mode rolls back a provider whose relay fails the egress check and tries the next fastest provider without another prompt. With an interactive admin prompt, only the fastest batch is tried.
+- Status output (gateway, `vpn status`/`start`/`rotate --json`) now includes `requested_provider`, `auto_provider` and `measured_ping_ms`, and `ping_ms` reports the measured RTT when one is available. The gateway remembers the requested mode across restarts.
+- The macOS hero shows **Auto (Fastest)** instead of guessing a provider when disconnected in Auto mode.
+
 ## [2.6.1] - 2026-12-06
 
 ### Fixed

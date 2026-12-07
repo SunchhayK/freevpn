@@ -19,7 +19,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from us_proxy import geo, linux_gateway, qr, vpn_providers, web_app
+from us_proxy import geo, latency, linux_gateway, qr, vpn_providers, web_app
 
 SAMPLE_CA = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----"
 SAMPLE_CERT = "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----"
@@ -781,6 +781,194 @@ class TestWatchdog(unittest.TestCase):
                 self.assertEqual(gw._watchdog_tick(), "healthy")
                 self.assertEqual((gw._wd_retries, gw._wd_probe_failures), (0, 0))
                 conn.assert_not_called()
+
+
+class LatencyTable:
+    """Injected gateway prober: ``{ip: rtt_ms | False}``; records source IPs."""
+
+    def __init__(self, table):
+        self.table = table
+        self.calls = []
+
+    def __call__(self, ip, port, proto, *, timeout, source_ip, has_tls_key):
+        self.calls.append((ip, source_ip))
+        value = self.table.get(ip)
+        if value is False:
+            return latency.ProbeResult(ip, port, proto, False, None, time.time())
+        return latency.ProbeResult(ip, port, proto, True, value, time.time())
+
+
+def fake_fetch(servers):
+    def _fetch(country=None, provider=None, limit=None, timeout=None, use_cache=True):
+        rows = [
+            s for s in servers
+            if (country is None or s.country_code == country) and (provider is None or s.provider == provider)
+        ]
+        return rows, {}
+    return _fetch
+
+
+class TestLatencyRouting(unittest.TestCase):
+    def _gateway(self, tmp, table):
+        prober = LatencyTable(table)
+        gw, runner = make_gateway(tmp, prober=prober)
+        gw.bootstrap()
+        # Skip the real SIGTERM/3s wait for the fake pid between attempts.
+        gw._stop_openvpn_process = lambda: None
+        return gw, runner, prober
+
+    def test_auto_connect_picks_lowest_latency_provider(self):
+        servers = [
+            make_server("riseup", "198.51.100.1"),
+            make_server("coopvpn", "192.0.2.1"),
+            make_server("vpngate", "203.0.113.1"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner, prober = self._gateway(tmp, {"198.51.100.1": 60, "192.0.2.1": 45, "203.0.113.1": 12})
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch(servers)), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                st = gw.connect(country="US", timeout=5.0)
+                self.assertTrue(st["running"])
+                self.assertEqual(st["provider"], "vpngate")
+                self.assertEqual((st["ping_ms"], st["measured_ping_ms"]), (12, 12))
+                self.assertTrue(st["auto_provider"])
+                self.assertEqual(st["requested_provider"], "")
+                self.assertTrue(prober.calls)
+                self.assertTrue(all(src == "172.20.0.2" for _ip, src in prober.calls))
+
+                prober.table["203.0.113.1"] = False  # VPNGate goes dark: CoopVPN is next fastest
+                gw._latency_cache.clear()
+                st = gw.connect(country="US", provider="auto", timeout=5.0)
+                self.assertEqual(st["provider"], "coopvpn")
+                self.assertEqual(st["ping_ms"], 45)
+
+    def test_auto_rotate_cycles_across_providers_and_wraps(self):
+        servers = [
+            make_server("riseup", "198.51.100.1"),
+            make_server("vpngate", "203.0.113.1"),
+            make_server("coopvpn", "192.0.2.1"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner, _prober = self._gateway(tmp, {"192.0.2.1": 20, "198.51.100.1": 30, "203.0.113.1": 40})
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch(servers)), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                seen = [gw.connect(country="US", timeout=5.0)["provider"]]
+                for _ in range(4):
+                    st = gw.rotate()
+                    self.assertTrue(st["running"])
+                    self.assertTrue(st["auto_provider"])
+                    seen.append(st["provider"])
+        self.assertEqual(seen, ["coopvpn", "riseup", "vpngate", "coopvpn", "riseup"])
+
+    def test_pinned_provider_rotate_stays_on_provider(self):
+        servers = [
+            make_server("coopvpn", "192.0.2.1"),
+            make_server("riseup", "198.51.100.1"),
+            make_server("riseup", "198.51.100.2"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner, _prober = self._gateway(tmp, {"192.0.2.1": 5, "198.51.100.1": 20, "198.51.100.2": 30})
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch(servers)), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                st = gw.connect(country="US", provider="riseup", timeout=5.0)
+                self.assertEqual((st["provider"], st["server"]), ("riseup", "198.51.100.1"))
+                self.assertFalse(st["auto_provider"])
+                self.assertEqual(st["requested_provider"], "riseup")
+                relays = [st["server"]]
+                for _ in range(2):
+                    st = gw.rotate()
+                    self.assertEqual(st["provider"], "riseup")
+                    relays.append(st["server"])
+                self.assertEqual(relays, ["198.51.100.1", "198.51.100.2", "198.51.100.1"])
+                # Switching back to Auto through rotate(provider="auto") picks the fastest overall.
+                self.assertEqual(gw.rotate(provider="auto")["provider"], "coopvpn")
+
+            # The requested mode survives a gateway restart.
+            gw._requested_provider = "riseup"
+            gw._state["requested_provider"] = "riseup"
+            gw._save_state()
+            again, _ = make_gateway(tmp)
+            st = again.status()
+            self.assertEqual(st["requested_provider"], "riseup")
+            self.assertFalse(st["auto_provider"])
+
+    def test_probe_and_servers_endpoints_rank_by_latency(self):
+        us = [
+            make_server("riseup", "198.51.100.1"),
+            make_server("coopvpn", "192.0.2.1"),
+            make_server("vpngate", "203.0.113.1"),
+            make_server("vpngate", "203.0.113.2"),
+        ]
+        de = make_server("riseup", "198.51.100.50")
+        de.country_code, de.country_name = "DE", "Germany"
+        table = {"198.51.100.1": 31, "192.0.2.1": 22, "203.0.113.1": 58, "203.0.113.2": False, "198.51.100.50": 70}
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner, prober = self._gateway(tmp, table)
+            srv = web_app.create_server(gw, host="127.0.0.1", port=0, auth_token="secret123")
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            hdrs = {"Authorization": "Bearer secret123", "Content-Type": "application/json"}
+
+            def call(path, body=None):
+                data = json.dumps(body).encode() if body is not None else None
+                req = urllib.request.Request(base + path, data=data, headers=hdrs, method="POST" if body is not None else "GET")
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read())
+
+            try:
+                with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch(us + [de])):
+                    listed = call("/api/servers?country=US&probe=1")
+                    self.assertEqual([p["id"] for p in listed["providers"]], ["coopvpn", "riseup", "vpngate"])
+                    self.assertEqual([s["ip"] for s in listed["servers"]], ["192.0.2.1", "198.51.100.1", "203.0.113.1", "203.0.113.2"])
+                    self.assertEqual(listed["servers"][0]["measured_ping_ms"], 22)
+                    self.assertEqual(listed["servers"][0]["ping_ms"], 22)
+                    self.assertFalse(listed["servers"][-1]["reachable"])
+
+                    prober.calls.clear()
+                    single = call("/api/probe", {"country": "us"})
+                    self.assertTrue(single["ok"])
+                    self.assertEqual(single["best_provider"], "coopvpn")
+                    self.assertEqual(single["best_ping_ms"], 22)
+                    self.assertEqual(len(prober.calls), 4)  # force=True by default re-measures
+
+                    multi = call("/api/probe", {"countries": ["US", "DE", "bogus!"]})
+                    self.assertTrue(multi["ok"])
+                    self.assertEqual(multi["probed_countries"], ["US", "DE"])
+                    rows = {c["code"]: c for c in multi["countries"]}
+                    self.assertEqual(rows["US"]["best_provider"], "coopvpn")
+                    self.assertEqual(rows["US"]["best_ping_ms"], 22)
+                    self.assertTrue(rows["US"]["latency_measured"])
+                    self.assertEqual(rows["US"]["providers"], ["coopvpn", "riseup", "vpngate"])
+                    self.assertEqual(rows["DE"]["best_ping_ms"], 70)
+
+                    unprobed = call("/api/servers?country=US")
+                    self.assertEqual(unprobed["servers"][0]["ip"], "192.0.2.1")  # cached RTTs still rank
+
+                    st = call("/api/status")
+                    self.assertTrue(st["auto_provider"])
+                    self.assertEqual(st["requested_provider"], "")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_rotate_endpoint_passes_provider_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner = make_gateway(tmp)
+            gw.bootstrap()
+            srv = web_app.create_server(gw, host="127.0.0.1", port=0, auth_token="t")
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            hdrs = {"Authorization": "Bearer t", "Content-Type": "application/json"}
+            snap = gw.status()
+            try:
+                with mock.patch.object(gw, "rotate", return_value=snap) as rot:
+                    for body in ({}, {"provider": "auto"}, {"provider": "riseup"}):
+                        req = urllib.request.Request(base + "/api/rotate", data=json.dumps(body).encode(), headers=hdrs, method="POST")
+                        urllib.request.urlopen(req, timeout=5).read()
+                self.assertEqual([c.kwargs["provider"] for c in rot.call_args_list], [None, "auto", "riseup"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 class FakeSingBox:

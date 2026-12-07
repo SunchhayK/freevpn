@@ -7,6 +7,7 @@ public final class VPNStore: ObservableObject {
     @Published public private(set) var providers: [ProviderInfo] = []
     @Published public private(set) var countries: [CountryInfo] = []
     @Published public private(set) var serversByCountry: [String: [ServerInfo]] = [:]
+    @Published public private(set) var providerDetailsByCountry: [String: [CountryProviderInfo]] = [:]
     @Published public private(set) var loadingServersFor: Set<String> = []
 
     @Published public var searchText: String = ""
@@ -137,6 +138,11 @@ public final class VPNStore: ObservableObject {
         return "Ready to connect"
     }
 
+    /// True when the tunnel (or the next connect) picks the fastest provider itself.
+    public var isAutoRouting: Bool {
+        status.running ? status.autoProvider : selectedProviderId == nil
+    }
+
     public var activeProviderDisplayName: String {
         if status.running {
             if !status.providerName.isEmpty {
@@ -149,11 +155,36 @@ public final class VPNStore: ObservableObject {
         if let pid = selectedProviderId, !pid.isEmpty {
             return CountryFilter.providerDisplayName(id: pid, providers: providers)
         }
-        if let found = countries.first(where: { $0.code.caseInsensitiveCompare(activeCountryCode) == .orderedSame }),
-           let firstPid = found.providers.first {
-            return CountryFilter.providerDisplayName(id: firstPid, providers: providers)
+        return "Auto (Fastest)"
+    }
+
+    /// Hero badge text: "Auto · CoopVPN" in Auto mode, the provider when pinned.
+    public var activeProviderBadgeText: String {
+        if status.running {
+            return status.autoProvider ? "Auto · \(activeProviderDisplayName)" : activeProviderDisplayName
         }
-        return "VPNGate"
+        return activeProviderDisplayName
+    }
+
+    /// Provider the tunnel is pinned to, or nil in Auto mode.
+    public var pinnedProviderId: String? {
+        guard status.running, !status.autoProvider else { return nil }
+        let pinned = status.requestedProvider.isEmpty ? status.provider : status.requestedProvider
+        return pinned.isEmpty ? nil : pinned
+    }
+
+    /// Per-provider latency for a country, fastest first (live probe, then cached list).
+    public func providerDetails(for country: CountryInfo) -> [CountryProviderInfo] {
+        let code = country.code.uppercased()
+        if let fresh = providerDetailsByCountry[code], !fresh.isEmpty {
+            return fresh
+        }
+        if !country.providerDetails.isEmpty {
+            return country.providerDetails
+        }
+        return country.providers.map {
+            CountryProviderInfo(id: $0, name: CountryFilter.providerDisplayName(id: $0, providers: providers))
+        }
     }
 
     public var menuBarLabelText: String? {
@@ -329,16 +360,17 @@ public final class VPNStore: ObservableObject {
         await loadServersIfNeeded(for: code)
     }
 
-    public func loadServersIfNeeded(for countryCode: String) async {
+    /// Load (and live-probe) one country's servers; `forceProbe` re-measures latency.
+    public func loadServersIfNeeded(for countryCode: String, forceProbe: Bool = false) async {
         let code = countryCode.uppercased()
         let filterKey = selectedProviderId ?? ""
-        if serversByCountry[code] != nil && serversCacheProviderKey[code] == filterKey {
+        if !forceProbe && serversByCountry[code] != nil && serversCacheProviderKey[code] == filterKey {
             return
         }
         loadingServersFor.insert(code)
         defer { loadingServersFor.remove(code) }
 
-        var args = ["vpn", "list", "--country", code]
+        var args = ["vpn", "list", "--country", code, "--probe"]
         if let pid = selectedProviderId, !pid.isEmpty {
             args.append(contentsOf: ["--provider", pid])
         }
@@ -349,6 +381,33 @@ public final class VPNStore: ObservableObject {
             if response.ok {
                 serversByCountry[code] = response.servers
                 serversCacheProviderKey[code] = filterKey
+                if !response.providers.isEmpty {
+                    if filterKey.isEmpty {
+                        providerDetailsByCountry[code] = response.providers
+                        // A probe across every provider refreshes the country row too.
+                        if let idx = countries.firstIndex(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame }) {
+                            countries[idx] = countries[idx].withProviderLatency(response.providers)
+                        }
+                    } else {
+                        let base: [CountryProviderInfo]
+                        if let existing = providerDetailsByCountry[code], !existing.isEmpty {
+                            base = existing
+                        } else if let country = countries.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame }) {
+                            base = providerDetails(for: country)
+                        } else {
+                            base = []
+                        }
+                        var merged = base
+                        for updated in response.providers {
+                            if let idx = merged.firstIndex(where: { $0.id.caseInsensitiveCompare(updated.id) == .orderedSame }) {
+                                merged[idx] = updated
+                            } else {
+                                merged.append(updated)
+                            }
+                        }
+                        providerDetailsByCountry[code] = merged
+                    }
+                }
             } else if let err = response.error {
                 lastError = err
             }
@@ -368,19 +427,31 @@ public final class VPNStore: ObservableObject {
         }
     }
 
+    /// Connect to a country. `providerId` pins one provider; `forceAuto` always
+    /// uses Auto (lowest-latency) routing; otherwise the provider filter applies.
     public func connect(
         countryCode: String,
         providerId: String? = nil,
-        serverId: String? = nil
+        serverId: String? = nil,
+        forceAuto: Bool = false
     ) async {
         let normalizedCode = countryCode.uppercased()
         selectCountry(normalizedCode)
         lastError = nil
 
+        let requested: String? = forceAuto ? nil : (providerId ?? selectedProviderId)
+        let pinned: String? = (requested?.isEmpty ?? true) ? nil : requested
+        let currentPinned = status.requestedProvider.isEmpty ? status.provider : status.requestedProvider
+        let modeChanged: Bool = {
+            if let pinned {
+                return status.autoProvider || pinned.caseInsensitiveCompare(currentPinned) != .orderedSame
+            }
+            return !status.autoProvider
+        }()
         let shouldSwitch = status.running && (
             status.country.uppercased() != normalizedCode
                 || serverId != nil
-                || (providerId != nil && providerId != status.provider)
+                || modeChanged
         )
 
         if status.running && !shouldSwitch {
@@ -389,7 +460,7 @@ public final class VPNStore: ObservableObject {
 
         phase = .connecting
         var args = ["vpn", "start", "--country", normalizedCode]
-        if let pid = providerId ?? selectedProviderId, !pid.isEmpty {
+        if let pid = pinned {
             args.append(contentsOf: ["--provider", pid])
         }
         if let sid = serverId, !sid.isEmpty {
@@ -447,8 +518,10 @@ public final class VPNStore: ObservableObject {
         if !status.country.isEmpty {
             args.append(contentsOf: ["--country", status.country])
         }
-        if !status.provider.isEmpty {
-            args.append(contentsOf: ["--provider", status.provider])
+        // Auto mode omits --provider so the CLI rotates across every provider
+        // (it defaults to "all" in --json mode); a pinned tunnel stays pinned.
+        if let pinned = pinnedProviderId {
+            args.append(contentsOf: ["--provider", pinned])
         }
         if !killSwitchEnabled {
             args.append("--no-killswitch")
@@ -650,7 +723,9 @@ public extension VPNStore {
             pingMs: 28,
             speedMbps: 94.2,
             bytesIn: 254_120_000,
-            bytesOut: 41_890_000
+            bytesOut: 41_890_000,
+            requestedProvider: "",
+            autoProvider: true
         )
         store.phase = .connected
         store.helperStatus = HelperStatusResponse(
@@ -679,8 +754,11 @@ public extension VPNStore {
         store.trafficMeter.seedPreviewSamples(samples, totalIn: 254_120_000, totalOut: 41_890_000)
 
         if let expandedCountry {
-            store.expandedCountryCode = expandedCountry.uppercased()
-            store.serversByCountry[expandedCountry.uppercased()] = Self.sampleServers(for: expandedCountry.uppercased())
+            let code = expandedCountry.uppercased()
+            store.expandedCountryCode = code
+            store.serversByCountry[code] = Self.sampleServers(for: code)
+            store.providerDetailsByCountry[code] = Self.sampleCountries
+                .first(where: { $0.code == code })?.providerDetails ?? []
         }
         return store
     }
@@ -700,7 +778,8 @@ public extension VPNStore {
             country: "US",
             countryName: "United States",
             firewall: false,
-            dns: ""
+            dns: "",
+            autoProvider: true
         )
         store.phase = .disconnected
         store.helperStatus = HelperStatusResponse(
@@ -731,14 +810,32 @@ public extension VPNStore {
         ]
     }
 
+    private static func sampleDetails(_ rows: [(String, String, Int, Int?)]) -> [CountryProviderInfo] {
+        rows.map { id, name, count, ping in
+            CountryProviderInfo(id: id, name: name, servers: count, bestPingMs: ping, measuredPingMs: ping, reachable: ping != nil)
+        }
+    }
+
     private static var sampleCountries: [CountryInfo] {
         [
-            CountryInfo(code: "US", name: "United States", region: "Americas", servers: 42, providers: ["vpngate", "riseup", "coopvpn"], bestPingMs: 28, bestSpeedMbps: 118.4),
-            CountryInfo(code: "CA", name: "Canada", region: "Americas", servers: 14, providers: ["vpngate", "riseup"], bestPingMs: 36, bestSpeedMbps: 92.0),
-            CountryInfo(code: "JP", name: "Japan", region: "Asia-Pacific", servers: 38, providers: ["vpngate", "vpngate-mirror"], bestPingMs: 112, bestSpeedMbps: 145.2),
-            CountryInfo(code: "SG", name: "Singapore", region: "Asia-Pacific", servers: 11, providers: ["vpngate", "coopvpn"], bestPingMs: 88, bestSpeedMbps: 86.5),
-            CountryInfo(code: "CH", name: "Switzerland", region: "Europe", servers: 9, providers: ["vpngate", "coopvpn"], bestPingMs: 74, bestSpeedMbps: 102.0),
-            CountryInfo(code: "NL", name: "Netherlands", region: "Europe", servers: 16, providers: ["vpngate", "riseup", "coopvpn"], bestPingMs: 68, bestSpeedMbps: 110.5),
+            CountryInfo(code: "US", name: "United States", region: "Americas", servers: 42, providers: ["vpngate", "riseup", "coopvpn"], bestPingMs: 28, bestSpeedMbps: 118.4,
+                        providerDetails: sampleDetails([("vpngate", "VPNGate", 31, 28), ("riseup", "RiseupVPN", 6, 34), ("coopvpn", "CoopVPN", 5, 49)]),
+                        bestProvider: "vpngate", latencyMeasured: true),
+            CountryInfo(code: "CA", name: "Canada", region: "Americas", servers: 14, providers: ["riseup", "vpngate"], bestPingMs: 36, bestSpeedMbps: 92.0,
+                        providerDetails: sampleDetails([("riseup", "RiseupVPN", 4, 36), ("vpngate", "VPNGate", 10, 51)]),
+                        bestProvider: "riseup", latencyMeasured: true),
+            CountryInfo(code: "JP", name: "Japan", region: "Asia-Pacific", servers: 38, providers: ["vpngate", "vpngate-mirror"], bestPingMs: 112, bestSpeedMbps: 145.2,
+                        providerDetails: sampleDetails([("vpngate", "VPNGate", 30, 112), ("vpngate-mirror", "VPNGate Mirror", 8, 126)]),
+                        bestProvider: "vpngate", latencyMeasured: true),
+            CountryInfo(code: "SG", name: "Singapore", region: "Asia-Pacific", servers: 11, providers: ["coopvpn", "vpngate"], bestPingMs: 88, bestSpeedMbps: 86.5,
+                        providerDetails: sampleDetails([("coopvpn", "CoopVPN", 3, 88), ("vpngate", "VPNGate", 8, 97)]),
+                        bestProvider: "coopvpn", latencyMeasured: true),
+            CountryInfo(code: "CH", name: "Switzerland", region: "Europe", servers: 9, providers: ["coopvpn", "vpngate"], bestPingMs: 74, bestSpeedMbps: 102.0,
+                        providerDetails: sampleDetails([("coopvpn", "CoopVPN", 4, 74), ("vpngate", "VPNGate", 5, 81)]),
+                        bestProvider: "coopvpn", latencyMeasured: true),
+            CountryInfo(code: "NL", name: "Netherlands", region: "Europe", servers: 16, providers: ["riseup", "coopvpn", "vpngate"], bestPingMs: 68, bestSpeedMbps: 110.5,
+                        providerDetails: sampleDetails([("riseup", "RiseupVPN", 5, 68), ("coopvpn", "CoopVPN", 3, 72), ("vpngate", "VPNGate", 8, 90)]),
+                        bestProvider: "riseup", latencyMeasured: true),
             CountryInfo(code: "DE", name: "Germany", region: "Europe", servers: 19, providers: ["vpngate", "vpngate-mirror"], bestPingMs: 71, bestSpeedMbps: 95.8),
             CountryInfo(code: "AE", name: "United Arab Emirates", region: "Middle East & Africa", servers: 4, providers: ["vpngate"], bestPingMs: 142, bestSpeedMbps: 54.0),
         ]
@@ -761,7 +858,9 @@ public extension VPNStore {
                 pingMs: 28,
                 speedMbps: 118.4,
                 sessions: 14,
-                uptime: 86400
+                uptime: 86400,
+                measuredPingMs: 28,
+                reachable: true
             ),
             ServerInfo(
                 id: "riseup-us-ny",
@@ -778,7 +877,9 @@ public extension VPNStore {
                 pingMs: 34,
                 speedMbps: 96.0,
                 sessions: 21,
-                uptime: 245_000
+                uptime: 245_000,
+                measuredPingMs: 34,
+                reachable: true
             ),
             ServerInfo(
                 id: "coopvpn-us-sf",
@@ -795,7 +896,9 @@ public extension VPNStore {
                 pingMs: 49,
                 speedMbps: 84.5,
                 sessions: 9,
-                uptime: 172_800
+                uptime: 172_800,
+                measuredPingMs: 49,
+                reachable: true
             ),
         ]
     }

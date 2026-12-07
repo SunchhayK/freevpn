@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="stylesheet" href="/style.css?v=2.6.1">
+  <link rel="stylesheet" href="/style.css?v=2.7.0">
 </head>
 <body>
   <div class="app">
@@ -46,7 +46,7 @@
             <div class="hero-title-row">
               <span class="flag" id="activeFlag">🇺🇸</span>
               <span class="country-name" id="activeCountry">United States</span>
-              <span class="provider-badge" id="activeProvider">Auto</span>
+              <button class="provider-badge" id="activeProvider" type="button">⚡ Auto (Fastest)</button>
             </div>
             <div class="hero-sub" id="activeSubtitle">Ready to connect</div>
           </div>
@@ -59,7 +59,7 @@
           <span class="ip-value" id="ipValue">Not connected</span>
           <button class="chip-btn" id="copyIpBtn" hidden>Copy</button>
           <span class="spacer"></span>
-          <button class="chip-btn" id="rotateBtn" hidden>↻ Rotate</button>
+          <button class="chip-btn" id="rotateBtn" title="Rotate to the next fastest provider" hidden>↻ Rotate</button>
         </div>
 
         <div class="device-notice" id="deviceNotice" hidden></div>
@@ -109,6 +109,7 @@
       <section class="card picker-card">
         <div class="search-wrap">
           <input id="searchInput" type="search" placeholder="Search country, code, or provider..." autocomplete="off">
+          <button class="chip-btn ping-btn" id="pingBtn" type="button" title="Measure latency to each provider">Ping</button>
         </div>
 
         <div class="provider-pills" id="providerPills"></div>
@@ -260,6 +261,6 @@
     </form>
   </div>
 
-  <script src="/app.js?v=2.6.1"></script>
+  <script src="/app.js?v=2.7.0"></script>
 </body>
 </html>

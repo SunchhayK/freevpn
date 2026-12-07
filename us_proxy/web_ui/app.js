@@ -29,6 +29,9 @@
     providers: [],
     countries: [],
     serversByCountry: {},
+    providerDetails: {},
+    probingCountry: null,
+    pinging: false,
     selectedCountry: readStore("freevpn_country", "US"),
     selectedProvider: "all",
     expandedCountry: null,
@@ -63,6 +66,31 @@
     if (!id || id === "all") return "Auto";
     const found = state.providers.find((p) => p.id === id);
     return (found && found.name) || PROVIDER_LABELS[id] || id;
+  }
+
+  // Auto routing is on unless the gateway reports a pinned provider.
+  function isAutoMode(st) {
+    return st.auto_provider !== false && !st.requested_provider;
+  }
+
+  function pingClass(ms) {
+    const val = Number(ms) || 0;
+    if (!val) return "";
+    if (val <= 60) return "ping-good";
+    if (val <= 140) return "ping-ok";
+    return "ping-bad";
+  }
+
+  function fmtPing(ms) {
+    const val = Number(ms) || 0;
+    return val > 0 ? `${Math.round(val)}ms` : "";
+  }
+
+  function countryProviderDetails(c) {
+    const fresh = state.providerDetails[c.code];
+    if (fresh && fresh.length) return fresh;
+    if (c.provider_details && c.provider_details.length) return c.provider_details;
+    return (c.providers || []).map((p) => ({ id: p, name: providerLabel(p), servers: null, best_ping_ms: null }));
   }
 
   function flagOf(code) {
@@ -214,9 +242,25 @@
 
     $("activeFlag").textContent = flagOf(code);
     $("activeCountry").textContent = countryName;
-    $("activeProvider").textContent = running
-      ? (st.provider_name || providerLabel(st.provider))
-      : providerLabel(state.selectedProvider);
+    const autoMode = running ? isAutoMode(st) : state.selectedProvider === "all";
+    const activeName = st.provider_name || providerLabel(st.provider);
+    const badge = $("activeProvider");
+    if (running) {
+      badge.textContent = autoMode ? `⚡ Auto · ${activeName}` : activeName;
+    } else {
+      badge.textContent = autoMode ? "⚡ Auto (Fastest)" : providerLabel(state.selectedProvider);
+    }
+    const canSwitchToAuto = running && !busy && !autoMode;
+    badge.className = "provider-badge" + (autoMode ? " auto" : " pinned") + (canSwitchToAuto ? " switchable" : "");
+    badge.disabled = !canSwitchToAuto;
+    badge.title = canSwitchToAuto
+      ? `Pinned to ${activeName}. Tap to switch back to Auto (fastest provider).`
+      : autoMode
+        ? "Auto routing: the lowest-latency provider is picked for each country"
+        : "";
+    $("rotateBtn").title = running && !autoMode
+      ? `Rotate to another ${activeName} server`
+      : "Rotate to the next fastest provider";
 
     if (isDisconnecting) {
       $("activeSubtitle").textContent = st.status_detail || "Stopping VPN tunnel...";
@@ -228,8 +272,9 @@
       const subParts = [st.city, st.hostname].filter(Boolean);
       $("activeSubtitle").textContent = subParts.join(" · ") || st.server || "Connected";
     } else if (countryObj) {
-      const ping = countryObj.best_ping_ms ? ` · ${countryObj.best_ping_ms} ms` : "";
-      $("activeSubtitle").textContent = `${countryObj.servers} servers available${ping}`;
+      const fastest = countryObj.best_provider ? ` · fastest ${providerLabel(countryObj.best_provider)}` : "";
+      const ping = countryObj.best_ping_ms ? ` ${countryObj.best_ping_ms} ms` : "";
+      $("activeSubtitle").textContent = `${countryObj.servers} servers available${fastest}${ping}`;
     } else {
       $("activeSubtitle").textContent = "Ready to connect";
     }
@@ -333,17 +378,21 @@
     const container = $("providerPills");
     const total = state.providers.reduce((sum, p) => sum + (p.server_count || 0), 0);
     const items = [
-      { id: "all", label: `All ${total}` },
+      { id: "all", label: total ? `⚡ Auto (All) ${total}` : "⚡ Auto (All)" },
       ...state.providers.map((p) => ({ id: p.id, label: `${p.name} ${p.server_count || 0}` })),
     ];
     container.innerHTML = "";
     items.forEach((item) => {
       const btn = document.createElement("button");
-      btn.className = "prov-pill" + (state.selectedProvider === item.id ? " active" : "");
+      btn.className = "prov-pill" + (item.id === "all" ? " auto" : "") + (state.selectedProvider === item.id ? " active" : "");
       btn.textContent = item.label;
+      btn.title = item.id === "all"
+        ? "Auto: connect to the lowest-latency provider in each country"
+        : `Only use ${item.label.replace(/ \d+$/, "")}`;
       btn.onclick = () => {
         state.selectedProvider = item.id;
         state.serversByCountry = {};
+        state.providerDetails = {};
         renderProviders();
         renderCountries();
         renderStatus();
@@ -353,10 +402,9 @@
     });
   }
 
-  function renderCountries() {
-    const list = $("countryList");
+  function visibleCountries() {
     const q = state.search.trim().toLowerCase();
-    const filtered = state.countries.filter((c) => {
+    return state.countries.filter((c) => {
       if (state.selectedProvider !== "all" && !(c.providers || []).includes(state.selectedProvider)) {
         return false;
       }
@@ -368,6 +416,81 @@
         (c.providers || []).some((p) => p.toLowerCase().includes(q) || providerLabel(p).toLowerCase().includes(q))
       );
     });
+  }
+
+  function renderProviderChooser(c, drawer) {
+    const st = state.status;
+    const connectedHere = Boolean(st.running) && st.country === c.code;
+    const autoHere = connectedHere && isAutoMode(st);
+    const details = countryProviderDetails(c);
+    const fastest = details[0];
+    const busy = Boolean(state.action);
+
+    const head = document.createElement("div");
+    head.className = "chooser-head";
+    head.innerHTML = '<span class="chooser-title">Choose provider</span>';
+    const reping = document.createElement("button");
+    reping.className = "chip-btn mini";
+    reping.type = "button";
+    reping.textContent = state.probingCountry === c.code ? "Pinging..." : "Re-ping";
+    reping.disabled = state.probingCountry === c.code;
+    reping.onclick = (e) => {
+      e.stopPropagation();
+      rePing(c.code);
+    };
+    head.appendChild(reping);
+    drawer.appendChild(head);
+
+    const grid = document.createElement("div");
+    grid.className = "provider-chooser";
+
+    const auto = document.createElement("button");
+    auto.type = "button";
+    auto.className = "route-card auto" + (autoHere ? " active" : "");
+    auto.disabled = busy;
+    const fastestLine = fastest
+      ? `Fastest: ${escapeHtml(fastest.name || providerLabel(fastest.id))}${fastest.best_ping_ms ? " · " + escapeHtml(fmtPing(fastest.best_ping_ms)) : ""}`
+      : "Lowest latency provider";
+    auto.innerHTML = `
+      <span class="route-name">⚡ Auto (Fastest)</span>
+      <span class="route-sub">${fastestLine}</span>
+    `;
+    auto.onclick = (e) => {
+      e.stopPropagation();
+      connectCountry(c.code, "auto");
+    };
+    grid.appendChild(auto);
+
+    details.forEach((d, idx) => {
+      const pinnedHere = connectedHere && !isAutoMode(st) && st.provider === d.id;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      const cls = String(d.id).replace(/[^a-z0-9-]/gi, "");
+      chip.className = `route-card ${cls}` + (pinnedHere ? " active" : "") + (d.reachable === false ? " down" : "");
+      chip.disabled = busy;
+      const ping = d.reachable === false
+        ? '<span class="ping-badge ping-bad">down</span>'
+        : d.best_ping_ms
+          ? `<span class="ping-badge ${pingClass(d.best_ping_ms)}">${escapeHtml(fmtPing(d.best_ping_ms))}</span>`
+          : '<span class="ping-badge">--</span>';
+      const count = d.servers ? ` <span class="route-count">(${escapeHtml(d.servers)})</span>` : "";
+      chip.innerHTML = `
+        <span class="route-name">${escapeHtml(d.name || providerLabel(d.id))}${count}</span>
+        <span class="route-sub">${ping}${idx === 0 && d.best_ping_ms ? ' <span class="fastest-tag">fastest</span>' : ""}</span>
+      `;
+      chip.title = `Connect to ${c.name} using ${d.name || providerLabel(d.id)} only`;
+      chip.onclick = (e) => {
+        e.stopPropagation();
+        connectCountry(c.code, d.id);
+      };
+      grid.appendChild(chip);
+    });
+    drawer.appendChild(grid);
+  }
+
+  function renderCountries() {
+    const list = $("countryList");
+    const filtered = visibleCountries();
 
     if (!filtered.length) {
       list.innerHTML = '<div class="empty-msg">No matching countries</div>';
@@ -394,15 +517,25 @@
         const row = document.createElement("div");
         const isSel = c.code === (state.status.running ? state.status.country : state.selectedCountry);
         row.className = "country-row" + (isSel ? " selected" : "");
+        // Tapping a country connects in Auto (lowest latency) mode unless a
+        // single provider filter is selected at the top.
         row.onclick = () => connectCountry(c.code);
+        row.title = state.selectedProvider === "all"
+          ? `Connect to ${c.name} using the fastest provider`
+          : `Connect to ${c.name} using ${providerLabel(state.selectedProvider)}`;
 
-        const tags = (c.providers || [])
-          .map((p) => {
-            const cls = String(p).replace(/[^a-z0-9-]/gi, "");
-            return `<span class="mini-tag ${cls}">${escapeHtml(providerLabel(p))}</span>`;
+        const details = countryProviderDetails(c);
+        const fastestId = c.best_provider || (details[0] && details[0].best_ping_ms ? details[0].id : null);
+        const tags = details
+          .map((d) => {
+            const cls = String(d.id).replace(/[^a-z0-9-]/gi, "");
+            const fast = d.id === fastestId ? " fastest" : "";
+            return `<span class="mini-tag ${cls}${fast}">${escapeHtml(d.name || providerLabel(d.id))}</span>`;
           })
           .join("");
-        const ping = c.best_ping_ms ? `${escapeHtml(c.best_ping_ms)}ms` : "";
+        const ping = c.best_ping_ms
+          ? `<span class="ping-badge ${pingClass(c.best_ping_ms)}" title="${c.latency_measured ? "Measured from the gateway" : "Reported by the provider"}">${escapeHtml(fmtPing(c.best_ping_ms))}</span>`
+          : "";
 
         row.innerHTML = `
           <span class="flag">${flagOf(c.code)}</span>
@@ -410,7 +543,7 @@
             <div class="country-title">${escapeHtml(c.name)} <span class="country-count">${escapeHtml(c.servers)}</span></div>
             <div class="country-tags">${tags}</div>
           </div>
-          <span class="ping-label">${ping}</span>
+          ${ping}
         `;
 
         const star = document.createElement("button");
@@ -427,6 +560,7 @@
         const exp = document.createElement("button");
         exp.className = "expand-btn";
         exp.textContent = state.expandedCountry === c.code ? "⌄" : "›";
+        exp.title = `Choose a provider or server in ${c.name}`;
         exp.onclick = (e) => {
           e.stopPropagation();
           if (state.expandedCountry === c.code) {
@@ -446,21 +580,33 @@
         if (state.expandedCountry === c.code) {
           const drawer = document.createElement("div");
           drawer.className = "server-drawer";
+          renderProviderChooser(c, drawer);
+
+          const label = document.createElement("div");
+          label.className = "chooser-title servers-title";
+          label.textContent = "Servers (lowest latency first)";
+          drawer.appendChild(label);
+
           const servers = state.serversByCountry[c.code];
           if (!servers) {
-            drawer.innerHTML = '<div class="server-meta">Loading servers...</div>';
+            drawer.insertAdjacentHTML("beforeend", '<div class="server-meta">Measuring latency...</div>');
           } else if (!servers.length) {
-            drawer.innerHTML = '<div class="server-meta">No servers found</div>';
+            drawer.insertAdjacentHTML("beforeend", '<div class="server-meta">No servers found</div>');
           } else {
             servers.slice(0, 12).forEach((s) => {
               const item = document.createElement("div");
-              item.className = "server-item";
+              item.className = "server-item" + (s.reachable === false ? " down" : "");
+              const rtt = s.reachable === false
+                ? '<span class="ping-badge ping-bad">down</span>'
+                : s.ping_ms
+                  ? `<span class="ping-badge ${pingClass(s.ping_ms)}">${escapeHtml(fmtPing(s.ping_ms))}</span>`
+                  : "";
               item.innerHTML = `
                 <div>
                   <div><strong>${escapeHtml(s.hostname || s.ip)}</strong></div>
-                  <div class="server-meta">${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())}:${escapeHtml(s.port)}</div>
+                  <div class="server-meta">${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())}:${escapeHtml(s.port)}${s.measured_ping_ms ? " · measured" : ""}</div>
                 </div>
-                <div class="ping-label">${s.ping_ms ? escapeHtml(s.ping_ms) + " ms" : ""}</div>
+                ${rtt}
               `;
               item.onclick = () => connectCountry(c.code, s.provider, s.id);
               drawer.appendChild(item);
@@ -472,15 +618,95 @@
     });
   }
 
+  // Fold a per-country latency payload into the country list and drawer caches.
+  function applyCountryLatency(code, res, { fullProviders = false } = {}) {
+    if (!res || !res.ok) return;
+    state.serversByCountry[code] = res.servers || [];
+    const incoming = res.providers || [];
+    const row = state.countries.find((c) => c.code === code);
+    if (fullProviders || state.selectedProvider === "all") {
+      state.providerDetails[code] = incoming;
+      if (row && incoming.length) {
+        const best = incoming[0];
+        row.provider_details = incoming;
+        row.providers = incoming.map((p) => p.id);
+        row.best_provider = best.id;
+        row.best_ping_ms = best.best_ping_ms || null;
+        row.latency_measured = Boolean(best.measured_ping_ms);
+      }
+    } else if (incoming.length) {
+      const existing = row ? countryProviderDetails(row) : (state.providerDetails[code] || []);
+      const byId = new Map(incoming.map((p) => [p.id, p]));
+      const merged = existing.map((p) => byId.get(p.id) || p);
+      incoming.forEach((p) => {
+        if (!merged.some((m) => m.id === p.id)) merged.push(p);
+      });
+      state.providerDetails[code] = merged;
+    }
+  }
+
   async function loadServers(code) {
     try {
-      const qs = new URLSearchParams({ country: code, limit: "20" });
+      const qs = new URLSearchParams({ country: code, limit: "20", probe: "1" });
       if (state.selectedProvider !== "all") qs.set("provider", state.selectedProvider);
       const res = await api("/api/servers?" + qs.toString());
-      state.serversByCountry[code] = res.servers || [];
+      applyCountryLatency(code, res);
       renderCountries();
+      renderStatus();
     } catch (err) {
-      showError(err.message);
+      if (!(err instanceof UnauthorizedError)) showError(err.message);
+    }
+  }
+
+  async function rePing(code) {
+    if (state.probingCountry) return;
+    state.probingCountry = code;
+    renderCountries();
+    try {
+      const body = { country: code, force: true };
+      if (state.selectedProvider !== "all") body.provider = state.selectedProvider;
+      applyCountryLatency(
+        code,
+        await api("/api/probe", { method: "POST", body: JSON.stringify(body) }),
+        { fullProviders: body.provider === undefined }
+      );
+    } catch (err) {
+      if (!(err instanceof UnauthorizedError)) showError(err.message);
+    } finally {
+      state.probingCountry = null;
+      renderCountries();
+      renderStatus();
+    }
+  }
+
+  // Measure a handful of countries (favorites and what is on screen first).
+  async function pingCountries({ force = false, quiet = false } = {}) {
+    if (state.pinging) return;
+    const codes = [];
+    const add = (code) => { if (code && !codes.includes(code)) codes.push(code); };
+    add(state.status.running ? state.status.country : state.selectedCountry);
+    state.favorites.forEach(add);
+    visibleCountries().forEach((c) => add(c.code));
+    state.pinging = true;
+    $("pingBtn").disabled = true;
+    $("pingBtn").textContent = "Pinging...";
+    try {
+      const res = await api("/api/probe", {
+        method: "POST",
+        body: JSON.stringify({ countries: codes.slice(0, 12), force }),
+      });
+      if (res.ok && Array.isArray(res.countries)) {
+        state.countries = res.countries;
+        state.providerDetails = {};
+        renderCountries();
+        renderStatus();
+      }
+    } catch (err) {
+      if (!quiet && !(err instanceof UnauthorizedError)) showError(err.message);
+    } finally {
+      state.pinging = false;
+      $("pingBtn").disabled = false;
+      $("pingBtn").textContent = "Ping";
     }
   }
 
@@ -535,13 +761,16 @@
     }
   }
 
+  // provider: "auto" = lowest latency, an id = pin that provider, null = follow
+  // the top filter (Auto unless a single provider is selected).
   function connectCountry(code, provider = null, serverId = null) {
     if (state.action) return;
     state.selectedCountry = code;
     writeStore("freevpn_country", code);
+    const chosen = provider || (state.selectedProvider === "all" ? "auto" : state.selectedProvider);
     return runTransition("connecting", "/api/connect", {
       country: code,
-      provider: provider || (state.selectedProvider === "all" ? null : state.selectedProvider),
+      provider: chosen,
       server_id: serverId,
       killswitch: $("killSwitchToggle").checked,
     }, true);
@@ -551,6 +780,7 @@
     return runTransition("disconnecting", "/api/disconnect", {}, false);
   }
 
+  // No provider override: Auto rotates across providers, pinned stays pinned.
   function rotate() {
     return runTransition("rotating", "/api/rotate", {}, true);
   }
@@ -587,6 +817,8 @@
       renderStatus();
       renderProviders();
       renderCountries();
+      // Fill in measured latency in the background without blocking the UI.
+      pingCountries({ quiet: true });
     } catch (err) {
       if (!(err instanceof UnauthorizedError)) showError(err.message);
     }
@@ -629,6 +861,11 @@
     else connectCountry(state.selectedCountry);
   };
   $("rotateBtn").onclick = rotate;
+  $("activeProvider").onclick = () => {
+    const st = state.status;
+    if (st.running && !isAutoMode(st) && !state.action) connectCountry(st.country, "auto");
+  };
+  $("pingBtn").onclick = () => pingCountries({ force: true });
   $("refreshBtn").onclick = loadAll;
   $("dismissErrorBtn").onclick = () => showError("");
   $("searchInput").oninput = (e) => {

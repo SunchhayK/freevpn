@@ -357,7 +357,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 country = (query.get("country") or ["US"])[0]
                 prov = (query.get("provider") or [None])[0]
                 limit = int((query.get("limit") or ["25"])[0])
-                self._send_json(gw.list_servers(country=country, provider=prov, limit=limit))
+                probe = (query.get("probe") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(
+                    gw.list_servers(country=country, provider=prov, limit=limit, probe=probe)
+                )
             elif path == "/api/tailscale/status":
                 self._send_json(gw.tailscale_status())
             elif path == "/api/tunnel/config":
@@ -432,6 +435,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             if path == "/api/connect":
                 connect = gw.connect_async if body.get("async") else gw.connect
+                # No provider (or "auto"/"all") connects in Auto lowest-latency mode.
                 res = connect(
                     country=str(body.get("country") or "US"),
                     provider=body.get("provider") or None,
@@ -447,11 +451,29 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(self._attach_client_status(gw.disconnect()))
             elif path == "/api/rotate":
                 rotate = gw.rotate_async if body.get("async") else gw.rotate
+                # Omitted provider keeps the current mode (Auto or pinned);
+                # "auto"/"all" switches to Auto; an id pins that provider.
                 res = rotate(
                     country=body.get("country") or None,
                     provider=body.get("provider") or None,
                 )
                 self._send_json(self._attach_client_status(res))
+            elif path == "/api/probe":
+                if body.get("country"):
+                    self._send_json(
+                        gw.probe_country(
+                            str(body["country"]),
+                            provider=body.get("provider") or None,
+                            force=bool(body.get("force", True)),
+                        )
+                    )
+                else:
+                    self._send_json(
+                        gw.probe_countries(
+                            countries=body.get("countries") or None,
+                            force=bool(body.get("force", False)),
+                        )
+                    )
             elif path == "/api/killswitch":
                 enabled = bool(body.get("enabled", True))
                 self._send_json(self._attach_client_status(gw.set_killswitch(enabled)))

@@ -32,6 +32,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 
 from . import firewall
 from . import geo
+from . import latency
 from . import privileged_helper
 from . import system_dns
 from . import system_proxy
@@ -595,6 +596,7 @@ class VpnBackend:
         egress_probe: Optional[Callable[[], geo.GeoInfo]] = None,
         provider: Optional[str] = None,
         use_helper: Optional[bool] = None,
+        prober: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.state_dir = (
             Path(state_dir).expanduser() if state_dir else DEFAULT_STATE_DIR
@@ -612,10 +614,15 @@ class VpnBackend:
         self._openvpn = openvpn
         self.country = geo.normalize_country(country)
         raw_provider = provider.strip().lower() if isinstance(provider, str) and provider.strip() else None
+        if raw_provider == "auto":
+            raw_provider = "all"
         if raw_provider is not None and raw_provider != "all":
             vpn_providers.get_provider(raw_provider)
         self.provider: Optional[str] = raw_provider
         self._use_helper = use_helper
+        #: Injected latency prober.  Live probing otherwise only runs for the
+        #: real runner with the real ``list_servers`` so tests stay offline.
+        self._prober = prober
         #: Install the ``pf`` default-deny anchor once the tunnel is up.  DNS
         #: still resolves inside the tunnel when this is off; only the kill
         #: switch is skipped.
@@ -1614,11 +1621,19 @@ class VpnBackend:
         poll_interval: float = POLL_INTERVAL,
         server_id: Optional[str] = None,
         switch: bool = False,
+        _rotation: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build one profile from ``count`` servers at ``index`` and start it.
 
         ``timeout`` bounds the wait for the daemon pid and then the wait for a
         target-country verdict.  The returned dict is also written to ``vpn.state``.
+
+        On the live path candidates are latency-probed and ranked lowest RTT
+        first.  In Auto mode (``provider="all"``) attempts are grouped into
+        per-provider batches; with the passwordless helper a failed batch is
+        rolled back and the next provider is tried without another prompt.
+        ``_rotation`` (internal, from :meth:`rotate`) carries the providers and
+        relays already visited so Auto rotation moves across providers.
         """
         index = max(0, int(index))
         count = max(1, int(count))
@@ -1676,6 +1691,11 @@ class VpnBackend:
                     return self._rollback(state, str(exc), demote=False)
                 return state
 
+        probes: Dict[Tuple[str, int, str], latency.ProbeResult] = {}
+        latency_path = False
+        rotation_providers: List[str] = []
+        rotation_relays: List[str] = []
+        batches: List[List[Any]] = []
         if servers is not None:
             candidates = list(servers)
             if server_id is not None:
@@ -1710,35 +1730,120 @@ class VpnBackend:
             live_path = self._runner is osascript_runner and isinstance(
                 self.list_servers, types.MethodType
             )
+            latency_path = live_path or self._prober is not None
+            auto = self.provider == "all"
             bad_ips = set(self.read_state().get("bad_servers") or [])
-            # A live tunnel asks for a wider window so the probe can drop a few
-            # dead relays without starving the requested ``count``.
-            if live_path:
-                candidates = self.list_servers(max(index + count, 12))
+            if latency_path:
+                # Auto mode asks for a wide window so every provider has
+                # candidates; a pinned provider still drops a few dead relays.
+                window = max(index + count, 32) if auto else max(index + count, 12)
+                candidates = list(self.list_servers(window))
+                rotation = _rotation or {}
+                if rotation:
+                    rotation_providers, rotation_relays = latency.rotation_exclusions(
+                        candidates,
+                        visited_providers=(rotation.get("providers") or []) if auto else [],
+                        visited_relays=rotation.get("relays") or [],
+                        bad_servers=bad_ips,
+                    )
+                probes = latency.probe_servers(
+                    candidates,
+                    max_per_provider=latency.DEFAULT_MAX_PER_PROVIDER,
+                    timeout=latency.DEFAULT_PROBE_TIMEOUT,
+                    bad_servers=bad_ips | set(rotation_relays),
+                    prober=self._prober,
+                )
+                ranked = latency.rank_servers_by_latency(
+                    candidates,
+                    probes=probes,
+                    bad_servers=bad_ips,
+                    provider_explicit=self.provider not in (None, "all"),
+                    deprioritize_relays=rotation_relays,
+                    deprioritize_providers=rotation_providers,
+                )
+                # Relays that failed the probe never lead while live ones remain.
+                alive = [
+                    s
+                    for s in ranked
+                    if latency.effective_latency(s, probes.get(latency.server_probe_key(s)))[0] != 3
+                ]
+                if alive:
+                    ranked = alive
+                if auto:
+                    if not rotation and index:
+                        ranked = ranked[index:]
+                    providers_seen = {_server_provider_id(s) for s in ranked}
+                    batches = [
+                        batch[:count]
+                        for batch in latency.build_provider_batches(
+                            ranked,
+                            max_attempts=max(4, len(providers_seen)),
+                            stride=count,
+                        )
+                    ]
+                    chosen = batches[0] if batches else []
+                else:
+                    if _rotation is not None:
+                        chosen = ranked[:count]
+                    else:
+                        chosen = ranked[index : index + count]
             else:
                 candidates = self.list_servers(index + count)
-            if bad_ips:
-                candidates = [s for s in candidates if s.ip not in bad_ips] + [
-                    s for s in candidates if s.ip in bad_ips
-                ]
-            if live_path:
-                wanted = index + count
-                reachable: List[Any] = []
-                for server in candidates:
-                    if self._endpoint_is_reachable(server):
-                        reachable.append(server)
-                        if len(reachable) >= wanted:
-                            break
-                if reachable:
-                    candidates = reachable
-            chosen = candidates[index : index + count]
+                if bad_ips:
+                    candidates = [s for s in candidates if s.ip not in bad_ips] + [
+                        s for s in candidates if s.ip in bad_ips
+                    ]
+                chosen = candidates[index : index + count]
 
         if not chosen:
             raise VpnBackendError(
                 f"No {self.country} server at index {index} "
                 f"(found 0 candidate(s))."
             )
+        if not batches:
+            batches = [chosen]
 
+        extra: Dict[str, Any] = {
+            "requested_provider": "" if self.provider in (None, "all") else self.provider,
+            "auto_provider": self.provider in (None, "all"),
+        }
+        if latency_path and self.provider is not None:
+            extra["rotation_relays"] = list(rotation_relays)
+        if self.provider == "all":
+            extra["rotation_providers"] = list(rotation_providers)
+
+        # Only the passwordless helper may walk several provider batches; an
+        # interactive admin prompt per attempt would be unbearable.
+        attempts = batches if len(batches) > 1 and self._helper_active() else batches[:1]
+        result: Dict[str, Any] = {}
+        for attempt_no, batch in enumerate(attempts):
+            last = attempt_no == len(attempts) - 1
+            try:
+                result = self._launch_and_verify(
+                    batch, binary, index, timeout, poll_interval, probes, extra
+                )
+            except VpnBackendError:
+                if last:
+                    raise
+                continue
+            relay_failed = not result.get("running") and result.get("egress") != EGRESS_US
+            if last or not relay_failed:
+                return result
+            if self.running_pid():
+                self.stop()
+        return result
+
+    def _launch_and_verify(
+        self,
+        chosen: Sequence[Any],
+        binary: str,
+        index: int,
+        timeout: float,
+        poll_interval: float,
+        probes: Dict[Tuple[str, int, str], latency.ProbeResult],
+        extra: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Build a profile from ``chosen``, start OpenVPN, and verify the exit."""
         self.ensure_state_dir()
         self.build_profile(chosen, self.profile_file, allow_cert_filter=True)
         usable = self.usable_candidates
@@ -1776,6 +1881,12 @@ class VpnBackend:
             )
 
         endpoints = [self.server_endpoint(server) for server in usable]
+        probe = probes.get(latency.server_probe_key(primary)) if probes else None
+        measured_rtt: Optional[int] = (
+            int(probe.latency_ms)
+            if probe is not None and probe.reachable is True and probe.latency_ms
+            else None
+        )
         result: Dict[str, Any] = {
             "started": False,
             "running": False,
@@ -1787,7 +1898,8 @@ class VpnBackend:
             "hostname": endpoints[0]["hostname"] if endpoints else "",
             "provider": _server_provider_id(primary),
             "provider_name": _server_provider_name(primary),
-            "ping_ms": _server_ping_ms(primary),
+            "ping_ms": measured_rtt or _server_ping_ms(primary),
+            "measured_ping_ms": measured_rtt,
             "speed_mbps": getattr(primary, "speed_mbps", None),
             "connected_at": None,
             "profile": str(self.profile_file),
@@ -1795,6 +1907,7 @@ class VpnBackend:
             "pid_file": str(self.pid_file),
             "log_file": str(self.log_file),
             "egress": EGRESS_UNKNOWN,
+            **extra,
         }
         if skipped:
             result["skipped"] = list(skipped)
@@ -2190,19 +2303,60 @@ class VpnBackend:
         country: Optional[str] = None,
         provider: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Stop the tunnel and start it again on the next server set."""
+        """Stop the tunnel and start it again on the next server set.
+
+        In Auto mode (``provider="all"``) the providers and relays already
+        visited for this country are carried into :meth:`start`, so each
+        rotation moves to the next fastest provider and wraps around once
+        every provider has had a turn.
+        """
         if provider is not None:
             raw_prov = provider.strip().lower() if provider.strip() else None
+            if raw_prov == "auto":
+                raw_prov = "all"
             if raw_prov is not None and raw_prov != "all":
                 vpn_providers.get_provider(raw_prov)
             self.provider = raw_prov
+        archived = self.read_state()
+        previous_country = geo.normalize_country(archived.get("target_country") or "US")
         if country is not None:
             self.country = geo.normalize_country(country)
         elif self.country == "US":
-            archived = self.read_state()
             archived_country = archived.get("target_country")
             if archived_country:
                 self.country = geo.normalize_country(archived_country)
+        live_path = self._runner is osascript_runner and isinstance(
+            self.list_servers, types.MethodType
+        )
+        latency_path = live_path or self._prober is not None
+        if self.provider == "all" or (self.provider is not None and latency_path):
+            auto = self.provider == "all"
+            rotation: Dict[str, Any] = {"providers": [], "relays": []}
+            same_scope = previous_country == self.country and (
+                auto or (archived.get("provider") or "") == self.provider
+            )
+            if same_scope:
+                relays = [str(r) for r in archived.get("rotation_relays") or [] if r]
+                providers = (
+                    [str(p) for p in archived.get("rotation_providers") or [] if p]
+                    if auto
+                    else []
+                )
+                current_relay = str(archived.get("server") or "")
+                current_provider = str(archived.get("provider") or "")
+                if current_relay:
+                    relays = [r for r in relays if r != current_relay] + [current_relay]
+                if auto and current_provider:
+                    providers = [p for p in providers if p != current_provider] + [current_provider]
+                rotation = {"providers": providers, "relays": relays[-64:]}
+            self.stop()
+            return self.start(
+                index=0,
+                count=count,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                _rotation=rotation,
+            )
         self.stop()
         try:
             return self.start(
@@ -2256,6 +2410,11 @@ class VpnBackend:
             "count": archived.get("count", len(endpoints)),
             "connected_at": archived.get("connected_at") if pid is not None else None,
             "ping_ms": archived.get("ping_ms"),
+            "measured_ping_ms": archived.get("measured_ping_ms"),
+            "requested_provider": str(archived.get("requested_provider") or ""),
+            "auto_provider": bool(
+                archived.get("auto_provider", not archived.get("requested_provider"))
+            ),
             "speed_mbps": archived.get("speed_mbps"),
             "bytes_in": bytes_in,
             "bytes_out": bytes_out,

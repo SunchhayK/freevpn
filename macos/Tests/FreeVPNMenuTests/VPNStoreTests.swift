@@ -10,6 +10,7 @@ actor MockCLIState {
     var countryName = ""
     var provider = ""
     var providerName = ""
+    var requestedProvider = ""
     var ip = ""
     var serverId = ""
     var rotateCount = 0
@@ -57,11 +58,35 @@ actor MockCLIState {
             let cc = value(after: "--country", in: args) ?? "US"
             let prov = value(after: "--provider", in: args) ?? "vpngate"
             let provName = prov == "riseup" ? "RiseupVPN" : "VPNGate"
+            let probed = args.contains("--probe")
+            let measured = probed ? ", \"measured_ping_ms\": 30, \"reachable\": true" : ""
+            let providersField: String
+            if probed {
+                if let explicitProv = value(after: "--provider", in: args) {
+                    let display = explicitProv == "riseup" ? "RiseupVPN" : "VPNGate"
+                    let ping = explicitProv == "riseup" ? 18 : 30
+                    providersField = """
+                      "providers": [
+                        {"id": "\(explicitProv)", "name": "\(display)", "servers": 4, "best_ping_ms": \(ping), "measured_ping_ms": \(ping), "reachable": true}
+                      ],
+                    """
+                } else {
+                    providersField = """
+                      "providers": [
+                        {"id": "riseup", "name": "RiseupVPN", "servers": 4, "best_ping_ms": 22, "measured_ping_ms": 22, "reachable": true},
+                        {"id": "vpngate", "name": "VPNGate", "servers": 12, "best_ping_ms": 30, "measured_ping_ms": 30, "reachable": true}
+                      ],
+                    """
+                }
+            } else {
+                providersField = ""
+            }
             return Data("""
             {
               "ok": true,
               "country": "\(cc)",
               "country_name": "\(cc == "JP" ? "Japan" : "United States")",
+              \(providersField)
               "servers": [
                 {
                   "id": "srv-\(cc.lowercased())-\(prov)-1",
@@ -78,7 +103,7 @@ actor MockCLIState {
                   "ping_ms": 30,
                   "speed_mbps": 90.0,
                   "sessions": 5,
-                  "uptime": 3600
+                  "uptime": 3600\(measured)
                 }
               ]
             }
@@ -93,6 +118,7 @@ actor MockCLIState {
             countryName = cc == "JP" ? "Japan" : "United States"
             provider = prov
             providerName = prov == "riseup" ? "RiseupVPN" : "VPNGate"
+            requestedProvider = value(after: "--provider", in: args) ?? ""
             serverId = value(after: "--server-id", in: args) ?? "auto"
             ip = cc == "JP" ? "203.0.113.77" : "198.51.100.42"
             return statusJSON(started: true)
@@ -177,6 +203,8 @@ actor MockCLIState {
           "bytes_out": 500,
           "servers": [],
           "helper_installed": \(helperInstalled),
+          "requested_provider": "\(requestedProvider)",
+          "auto_provider": \(requestedProvider.isEmpty),
           "error": null\(startedField)
         }
         """.utf8)
@@ -390,5 +418,97 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertFalse(store.needsHelperUpdate)
         let helperStatusCalls = await cli.state.recordedArgs.filter { $0.prefix(2) == ["vpn", "helper"] && $0.contains("status") }
         XCTAssertGreaterThanOrEqual(helperStatusCalls.count, 2)
+    }
+
+    func testRotateOmitsProviderInAutoModeAndKeepsPinnedProvider() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.connect(countryCode: "US")
+        XCTAssertTrue(store.status.autoProvider)
+        XCTAssertTrue(store.isAutoRouting)
+        XCTAssertEqual(store.activeProviderBadgeText, "Auto · VPNGate")
+        await store.rotate()
+
+        // Pinning a provider while connected in Auto mode switches the tunnel.
+        await store.connect(countryCode: "US", providerId: "riseup")
+        XCTAssertFalse(store.status.autoProvider)
+        XCTAssertEqual(store.status.requestedProvider, "riseup")
+        XCTAssertEqual(store.pinnedProviderId, "riseup")
+        XCTAssertEqual(store.activeProviderBadgeText, "RiseupVPN")
+        await store.rotate()
+
+        let recorded = await cli.state.recordedArgs
+        let starts = recorded.filter { $0.prefix(2) == ["vpn", "start"] }
+        XCTAssertFalse(starts[0].contains("--provider"))
+        XCTAssertTrue(starts[1].contains("--switch"))
+        XCTAssertEqual(starts[1].firstIndex(of: "--provider").map { starts[1][$0 + 1] }, "riseup")
+
+        let rotates = recorded.filter { $0.prefix(2) == ["vpn", "rotate"] }
+        XCTAssertEqual(rotates.count, 2)
+        XCTAssertFalse(rotates[0].contains("--provider"), "Auto rotate must span every provider")
+        XCTAssertTrue(rotates[0].contains("--country"))
+        XCTAssertEqual(rotates[1].firstIndex(of: "--provider").map { rotates[1][$0 + 1] }, "riseup")
+    }
+
+    func testForceAutoSwitchesFromPinnedProviderBackToAuto() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        await store.connect(countryCode: "US", providerId: "riseup")
+        XCTAssertFalse(store.status.autoProvider)
+
+        store.selectProvider("riseup")  // forceAuto ignores the provider filter
+        await store.connect(countryCode: "US", providerId: nil, serverId: nil, forceAuto: true)
+        XCTAssertTrue(store.status.autoProvider)
+
+        // Already in Auto for this country: a second Auto request is a no-op.
+        await store.connect(countryCode: "US", forceAuto: true)
+
+        let starts = await cli.state.recordedArgs.filter { $0.prefix(2) == ["vpn", "start"] }
+        XCTAssertEqual(starts.count, 2)
+        XCTAssertFalse(starts[1].contains("--provider"))
+        XCTAssertTrue(starts[1].contains("--switch"))
+    }
+
+    func testExpandingCountryProbesLatencyAndPopulatesProviderDetails() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        XCTAssertEqual(store.activeProviderDisplayName, "Auto (Fastest)")
+
+        await store.toggleExpandedCountry("US")
+        XCTAssertEqual(store.providerDetailsByCountry["US"]?.map(\.id), ["riseup", "vpngate"])
+        XCTAssertEqual(store.serversByCountry["US"]?.first?.measuredPingMs, 30)
+        let us = store.countries.first { $0.code == "US" }
+        XCTAssertEqual(us?.bestProvider, "riseup")
+        XCTAssertEqual(us?.bestPingMs, 22)
+        XCTAssertEqual(store.providerDetails(for: us!).first?.name, "RiseupVPN")
+
+        // Fallback to the country's provider list before any probe.
+        let jp = store.countries.first { $0.code == "JP" }!
+        XCTAssertEqual(store.providerDetails(for: jp).map(\.id), ["vpngate"])
+
+        await store.loadServersIfNeeded(for: "US", forceProbe: true)
+        let lists = await cli.state.recordedArgs.filter { $0.prefix(2) == ["vpn", "list"] }
+        XCTAssertEqual(lists.count, 2)
+        XCTAssertTrue(lists.allSatisfy { $0.contains("--probe") })
+    }
+
+    func testFilteredProviderProbePreservesOtherProvidersForAuto() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+
+        store.selectProvider("riseup")
+        await store.toggleExpandedCountry("US")
+        let merged = store.providerDetails(for: store.countries.first { $0.code == "US" }!)
+        XCTAssertEqual(Set(merged.map(\.id)), Set(["riseup", "vpngate"]))
+        XCTAssertEqual(merged.first { $0.id == "riseup" }?.measuredPingMs, 18)
+
+        // Switching back to Auto still keeps both providers in the chooser.
+        store.selectProvider(nil)
+        let afterAuto = store.providerDetails(for: store.countries.first { $0.code == "US" }!)
+        XCTAssertEqual(Set(afterAuto.map(\.id)), Set(["riseup", "vpngate"]))
     }
 }

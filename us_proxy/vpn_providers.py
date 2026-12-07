@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import geo
+from . import latency
 from . import vpngate
 
 __all__ = [
@@ -1091,8 +1092,15 @@ def list_all_countries(
     provider: Optional[str] = None,
     timeout: float = DEFAULT_TIMEOUT,
     use_cache: bool = True,
+    probes: Optional[Dict[Tuple[str, int, str], "latency.ProbeResult"]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """Aggregate available countries across one or all providers in parallel.
+
+    ``probes`` maps ``(ip, port, proto)`` to live latency measurements; when
+    omitted the shared :data:`latency.DEFAULT_CACHE` is consulted (no network
+    calls).  Each country lists its providers fastest first, with per-provider
+    ``provider_details``, the ``best_provider`` and whether ``best_ping_ms``
+    came from a live measurement (``latency_measured``).
 
     Returns ``(countries, provider_errors)``.
     """
@@ -1103,35 +1111,35 @@ def list_all_countries(
         timeout=timeout,
         use_cache=use_cache,
     )
-    agg: Dict[str, Dict[str, Any]] = {}
+    probe_map = latency.DEFAULT_CACHE.snapshot() if probes is None else probes
+    groups: Dict[str, List[VpnServer]] = {}
     for s in servers:
         code = s.country_code.strip().upper()
         if not code:
             continue
-        entry = agg.get(code)
-        if entry is None:
-            entry = {
-                "code": code,
-                "name": geo.country_name(code) if code in geo.SUPPORTED_COUNTRIES else (s.country_name or code),
-                "region": geo.country_region(code),
-                "servers": 0,
-                "providers": [],
-                "best_ping_ms": None,
-                "best_speed_mbps": None,
-            }
-            agg[code] = entry
-        entry["servers"] += 1
-        if s.provider not in entry["providers"]:
-            entry["providers"].append(s.provider)
-        if s.ping_ms > 0:
-            if entry["best_ping_ms"] is None or s.ping_ms < entry["best_ping_ms"]:
-                entry["best_ping_ms"] = int(s.ping_ms)
-        if s.speed_mbps > 0:
-            if (
-                entry["best_speed_mbps"] is None
-                or s.speed_mbps > entry["best_speed_mbps"]
-            ):
-                entry["best_speed_mbps"] = float(s.speed_mbps)
+        groups.setdefault(code, []).append(s)
 
-    rows = sorted(agg.values(), key=lambda r: (-r["servers"], r["code"]))
+    rows: List[Dict[str, Any]] = []
+    for code, group in groups.items():
+        first = group[0]
+        details = latency.summarize_country_providers(group, probes=probe_map)
+        measured = [d["measured_ping_ms"] for d in details if d.get("measured_ping_ms")]
+        best_ping: Optional[int] = details[0]["best_ping_ms"] if details else None
+        speeds = [float(s.speed_mbps) for s in group if s.speed_mbps > 0]
+        rows.append(
+            {
+                "code": code,
+                "name": geo.country_name(code) if code in geo.SUPPORTED_COUNTRIES else (first.country_name or code),
+                "region": geo.country_region(code),
+                "servers": len(group),
+                "providers": [d["id"] for d in details],
+                "best_ping_ms": best_ping,
+                "best_speed_mbps": max(speeds) if speeds else None,
+                "provider_details": details,
+                "best_provider": details[0]["id"] if details else None,
+                "latency_measured": bool(measured),
+            }
+        )
+
+    rows.sort(key=lambda r: (-r["servers"], r["code"]))
     return rows, errors

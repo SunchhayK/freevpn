@@ -39,7 +39,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import geo, qr, vpn_providers
+from . import geo, latency, qr, vpn_providers
 from .vpn_backend import (
     ALL_INLINE_BLOCKS,
     EGRESS_DOWN,
@@ -263,6 +263,7 @@ class LinuxVpnGateway:
         tunnel_ws_port: int = TUNNEL_WS_PORT,
         enable_tailscale: Optional[bool] = None,
         enable_watchdog: Optional[bool] = None,
+        prober: Optional[Callable[..., latency.ProbeResult]] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
@@ -305,6 +306,14 @@ class LinuxVpnGateway:
         self._watchdog_thread: Optional[threading.Thread] = None
         self._watchdog_stop = threading.Event()
         self._requested_provider: Optional[str] = None
+        # Live relay latency probing. Real sockets are only opened with the
+        # default runner (or an injected ``prober``) so tests stay offline.
+        self._prober = prober
+        self._latency_cache = latency.LatencyCache()
+        # Per-country rotation history: providers (Auto mode) and relays
+        # already visited by rotate(), deprioritized until they wrap around.
+        self._rotation_providers: Dict[str, List[str]] = {}
+        self._rotation_relays: Dict[str, List[str]] = {}
         self._wd_reconnecting = False
         self._wd_retries = 0
         self._wd_probe_failures = 0
@@ -352,6 +361,9 @@ class LinuxVpnGateway:
             "error": None,
             "bad_servers": [],
             "index": 0,
+            "requested_provider": "",
+            "auto_provider": True,
+            "measured_ping_ms": None,
         }
         self._load_persisted_state()
 
@@ -385,6 +397,10 @@ class LinuxVpnGateway:
                 self._state["killswitch"] = self._killswitch
                 if isinstance(raw.get("bad_servers"), list):
                     self._state["bad_servers"] = list(raw["bad_servers"])
+                requested = self._normalize_provider(raw.get("requested_provider"))
+                self._requested_provider = requested
+                self._state["requested_provider"] = requested or ""
+                self._state["auto_provider"] = requested is None
         except (OSError, ValueError):
             pass
 
@@ -1415,9 +1431,81 @@ class LinuxVpnGateway:
             )
         return {"ok": True, "providers": items}
 
+    @staticmethod
+    def _normalize_provider(provider: Optional[str]) -> Optional[str]:
+        """Map ``None``/``""``/``"all"``/``"auto"`` to ``None`` (Auto routing)."""
+        if provider is None or not isinstance(provider, str):
+            return None
+        cleaned = provider.strip().lower()
+        if cleaned in ("", "all", "auto"):
+            return None
+        return cleaned
+
+    def _probe_enabled(self) -> bool:
+        return self._prober is not None or self._runner is _default_runner
+
+    def _probe(
+        self,
+        servers: Sequence[Any],
+        *,
+        bad_servers: Any = (),
+        max_per_provider: Optional[int] = latency.DEFAULT_MAX_PER_PROVIDER,
+        force: bool = False,
+    ) -> Dict[Tuple[str, int, str], latency.ProbeResult]:
+        """Probe relays (bound to eth0 so tun0 never skews RTT); cached results otherwise."""
+        if not self._probe_enabled():
+            return {}
+        return latency.probe_servers(
+            servers,
+            max_per_provider=max_per_provider,
+            timeout=latency.DEFAULT_PROBE_TIMEOUT,
+            source_ip=self._eth_ip or None,
+            bad_servers=bad_servers,
+            cache=self._latency_cache,
+            force=force,
+            prober=self._prober,
+        )
+
+    def _country_latency(
+        self,
+        country: str,
+        provider: Optional[str],
+        *,
+        limit: int,
+        probe: bool,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        target = geo.normalize_country(country)
+        prov = self._normalize_provider(provider)
+        servers, errors = vpn_providers.fetch_all_servers(country=target, provider=prov)
+        with self._lock:
+            bad = set(self._state.get("bad_servers") or [])
+        probes = self._latency_cache.snapshot()
+        if probe:
+            probes.update(self._probe(servers, bad_servers=bad, force=force))
+        ranked = latency.rank_servers_by_latency(
+            servers,
+            probes=probes,
+            bad_servers=bad,
+            provider_explicit=prov is not None,
+        )
+        details = latency.summarize_country_providers(servers, probes=probes)
+        return {
+            "ok": True,
+            "country": target,
+            "country_name": geo.country_name(target),
+            "providers": details,
+            "best_provider": details[0]["id"] if details else None,
+            "best_ping_ms": details[0]["best_ping_ms"] if details else None,
+            "servers": [latency.enrich_server_dict(s, probes) for s in ranked[: max(1, int(limit))]],
+            "provider_errors": errors,
+        }
+
     def list_countries(self, *, provider: Optional[str] = None) -> Dict[str, Any]:
-        prov = provider if provider and provider != "all" else None
-        countries, errors = vpn_providers.list_all_countries(provider=prov)
+        prov = self._normalize_provider(provider)
+        countries, errors = vpn_providers.list_all_countries(
+            provider=prov, probes=self._latency_cache.snapshot()
+        )
         return {
             "ok": True,
             "countries": countries,
@@ -1430,20 +1518,64 @@ class LinuxVpnGateway:
         country: str = "US",
         provider: Optional[str] = None,
         limit: int = 25,
+        probe: bool = False,
     ) -> Dict[str, Any]:
-        target = geo.normalize_country(country)
-        prov = provider if provider and provider != "all" else None
-        servers, errors = vpn_providers.fetch_all_servers(
-            country=target, provider=prov, limit=max(1, int(limit))
+        """Servers for one country ranked by measured (or cached) latency.
+
+        ``probe`` measures a few relays per provider live before ranking.
+        """
+        payload = self._country_latency(country, provider, limit=limit, probe=probe)
+        payload.pop("best_provider", None)
+        payload.pop("best_ping_ms", None)
+        return payload
+
+    def probe_country(
+        self,
+        country: str,
+        *,
+        provider: Optional[str] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Measure every provider's relays in one country; fastest provider first."""
+        return self._country_latency(country, provider, limit=25, probe=True, force=force)
+
+    def probe_countries(
+        self,
+        countries: Optional[Sequence[str]] = None,
+        *,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Probe one healthy relay per (country, provider) and return fresh country rows.
+
+        Without ``countries`` the active country plus the largest ones are
+        probed.  Capped at 12 countries and 24 probes so it stays quick.
+        """
+        servers, _errors = vpn_providers.fetch_all_servers()
+        with self._lock:
+            bad = set(self._state.get("bad_servers") or [])
+            active = str(self._state.get("country") or "")
+        wanted_codes: Optional[List[str]] = None
+        if countries:
+            raw_list = [countries] if isinstance(countries, str) else list(countries)
+            wanted_codes = []
+            for raw in raw_list:
+                try:
+                    wanted_codes.append(geo.normalize_country(str(raw)))
+                except ValueError:
+                    continue
+        wanted, picks = latency.pick_country_probe_targets(
+            servers,
+            countries=wanted_codes,
+            first=[active] if active else [],
+            bad_servers=bad,
+            max_countries=12,
+            max_probes=24,
         )
-        items = [s.to_dict() for s in servers[: max(1, int(limit))]]
-        return {
-            "ok": True,
-            "country": target,
-            "country_name": geo.country_name(target),
-            "servers": items,
-            "provider_errors": errors,
-        }
+        probed = self._probe(picks, bad_servers=bad, max_per_provider=None, force=force)
+        payload = self.list_countries()
+        payload["probed"] = len(probed)
+        payload["probed_countries"] = wanted
+        return payload
 
     # -- OpenVPN lifecycle ---------------------------------------------------
 
@@ -1588,13 +1720,14 @@ class LinuxVpnGateway:
     ) -> Dict[str, Any]:
         """Mobile .ovpn for OpenVPN Connect (iOS/Android) that skips the home server.
 
-        Auto mode prefers cert-only providers (Riseup, CoopVPN) so the phone
+        Auto mode ranks relays by latency already measured from this gateway
+        and otherwise prefers cert-only providers (Riseup, CoopVPN) so the phone
         never prompts for a login. VPNGate profiles use a bare
         ``auth-user-pass`` (OpenVPN 3 rejects inline ``<auth-user-pass>``) and
         report the public ``vpn``/``vpn`` login for the user to save once.
         """
         target = geo.normalize_country(country)
-        prov = provider if provider and provider not in ("all", "auto") else None
+        prov = self._normalize_provider(provider)
         servers, _errors = vpn_providers.fetch_all_servers(country=target, provider=prov)
         if server_id:
             servers = [s for s in servers if s.id == server_id]
@@ -1602,7 +1735,15 @@ class LinuxVpnGateway:
             return {"ok": False, "error": f"No servers available for {target}."}
         with self._lock:
             bad = set(self._state.get("bad_servers") or [])
-        ordered = self._order_candidates(servers, bad, provider_explicit=prov is not None)
+        cached = self._latency_cache.snapshot()
+        measured = any(latency.server_probe_key(s) in cached for s in servers)
+        ordered = self._order_candidates(
+            servers,
+            bad,
+            provider_explicit=prov is not None,
+            probes=cached if measured else None,
+            use_reported_ping=measured,
+        )
         try:
             primary, blocks, primary_cfg, remotes = self._collect_profile_parts(
                 ordered, max_remotes=DIRECT_OVPN_MAX_REMOTES
@@ -1660,19 +1801,23 @@ class LinuxVpnGateway:
         servers: Sequence[vpn_providers.VpnServer],
         bad_servers: Any,
         provider_explicit: bool,
+        *,
+        probes: Optional[Dict[Tuple[str, int, str], latency.ProbeResult]] = None,
+        deprioritize_relays: Sequence[str] = (),
+        deprioritize_providers: Sequence[str] = (),
+        use_reported_ping: bool = True,
     ) -> List[vpn_providers.VpnServer]:
-        """Healthy relays first; in Auto mode cert-only providers before volunteers."""
-        bad = set(bad_servers or ())
-
-        def rank(srv: vpn_providers.VpnServer) -> Tuple[int, int]:
-            is_bad = 1 if _relay_key(srv) in bad else 0
-            if provider_explicit:
-                return (is_bad, 0)
-            if srv.provider in PREFERRED_AUTO_PROVIDERS:
-                return (is_bad, PREFERRED_AUTO_PROVIDERS.index(srv.provider))
-            return (is_bad, len(PREFERRED_AUTO_PROVIDERS))
-
-        return sorted(servers, key=rank)
+        """Healthy relays first, then lowest latency; Auto mode breaks ties cert-only first."""
+        return latency.rank_servers_by_latency(
+            servers,
+            probes=probes,
+            bad_servers=bad_servers or (),
+            provider_explicit=provider_explicit,
+            preferred_providers=PREFERRED_AUTO_PROVIDERS,
+            deprioritize_relays=deprioritize_relays,
+            deprioritize_providers=deprioritize_providers,
+            use_reported_ping=use_reported_ping,
+        )
 
     @staticmethod
     def _candidate_batches(
@@ -1683,36 +1828,30 @@ class LinuxVpnGateway:
         """Spread attempts across providers / fresh relays instead of retrying one batch.
 
         Each batch starts at a relay no earlier batch began with, round-robin
-        over providers (in preference order) and skipping ``stride`` relays
+        over providers (in ranked order) and skipping ``stride`` relays
         within a provider since one profile merges up to that many remotes.
         """
-        groups: Dict[str, List[vpn_providers.VpnServer]] = {}
-        for srv in ordered:
-            groups.setdefault(srv.provider, []).append(srv)
-        offsets = {prov: 0 for prov in groups}
-        batches: List[List[vpn_providers.VpnServer]] = []
-        while len(batches) < max_attempts:
-            progressed = False
-            for prov, group in groups.items():
-                if len(batches) >= max_attempts:
-                    break
-                if offsets[prov] >= len(group):
-                    continue
-                batches.append(group[offsets[prov]:])
-                offsets[prov] += stride
-                progressed = True
-            if not progressed:
-                break
-        return batches
+        return latency.build_provider_batches(ordered, max_attempts=max_attempts, stride=stride)
 
     def _prioritize_reachable_tcp(
-        self, servers: Sequence[vpn_providers.VpnServer]
+        self,
+        servers: Sequence[vpn_providers.VpnServer],
+        known: Optional[Dict[Tuple[str, int, str], latency.ProbeResult]] = None,
     ) -> List[vpn_providers.VpnServer]:
-        """Demote TCP relays that refuse a 1.5s connect so OpenVPN never waits on them."""
+        """Demote TCP relays that refuse a 1.5s connect so OpenVPN never waits on them.
+
+        Relays already covered by a latency probe (``known``) are not re-probed.
+        """
         ordered = list(servers)
         if self._runner is not _default_runner:
             return ordered
-        tcp = [s for s in ordered if (s.proto or "").lower().startswith("tcp")][:TCP_PROBE_MAX]
+        measured = known or {}
+        tcp = [
+            s
+            for s in ordered
+            if (s.proto or "").lower().startswith("tcp")
+            and latency.server_probe_key(s) not in measured
+        ][:TCP_PROBE_MAX]
         if not tcp:
             return ordered
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(tcp)) as pool:
@@ -1771,14 +1910,29 @@ class LinuxVpnGateway:
         killswitch: Optional[bool] = None,
         index: int = 0,
         timeout: float = CONNECT_TIMEOUT,
+        _from_rotate: bool = False,
     ) -> Dict[str, Any]:
+        """Connect to ``country``; Auto mode (no ``provider``) picks the fastest provider.
+
+        Before dialing, a few relays per provider are latency-probed in
+        parallel and candidates are ranked lowest RTT first. Attempts then
+        round-robin across every provider in the country before giving up.
+        ``_from_rotate`` (set by :meth:`rotate`) deprioritizes relays and, in
+        Auto mode, providers already visited by earlier rotations.
+        """
         target = geo.normalize_country(country)
+        prov = self._normalize_provider(provider)
         with self._op_lock:
             with self._lock:
                 if killswitch is not None:
                     self._killswitch = bool(killswitch)
                 was_running = self._is_openvpn_running()
-                self._requested_provider = provider if provider and provider != "all" else None
+                self._requested_provider = prov
+                self._state["requested_provider"] = prov or ""
+                self._state["auto_provider"] = prov is None
+                if not _from_rotate:
+                    self._rotation_providers.pop(target, None)
+                    self._rotation_relays.pop(target, None)
                 self._state["running"] = False
                 self._state["connecting"] = True
                 self._state["disconnecting"] = False
@@ -1795,7 +1949,6 @@ class LinuxVpnGateway:
                 self._apply_firewall(vpn_running=False)
                 bad = set(self._state.get("bad_servers") or [])
 
-            prov = provider if provider and provider != "all" else None
             servers, _errors = vpn_providers.fetch_all_servers(
                 country=target, provider=prov
             )
@@ -1819,12 +1972,46 @@ class LinuxVpnGateway:
                         self._save_state()
                     return self.status(check_egress=False)
                 candidate_batches = [matched]
+                probes: Dict[Tuple[str, int, str], latency.ProbeResult] = self._latency_cache.snapshot()
             else:
-                ordered = self._order_candidates(servers, bad, provider_explicit=prov is not None)
-                start_idx = max(0, int(index)) % len(ordered)
-                rotated = ordered[start_idx:] + ordered[:start_idx]
-                rotated = self._prioritize_reachable_tcp(rotated)
-                candidate_batches = self._candidate_batches(rotated)
+                dep_providers: List[str] = []
+                dep_relays: List[str] = []
+                if _from_rotate:
+                    with self._lock:
+                        dep_providers, dep_relays = latency.rotation_exclusions(
+                            servers,
+                            visited_providers=(
+                                self._rotation_providers.get(target, []) if prov is None else []
+                            ),
+                            visited_relays=self._rotation_relays.get(target, []),
+                            bad_servers=bad,
+                        )
+                        if prov is None:
+                            self._rotation_providers[target] = list(dep_providers)
+                        self._rotation_relays[target] = list(dep_relays)
+                probes = self._latency_cache.snapshot()
+                if self._probe_enabled():
+                    with self._lock:
+                        self._state["status_detail"] = (
+                            f"Testing latency for {geo.country_name(target)} providers..."
+                        )
+                    # Visited relays are sampled last so the next hop gets measured.
+                    probes.update(self._probe(servers, bad_servers=set(bad) | set(dep_relays)))
+                ordered = self._order_candidates(
+                    servers,
+                    bad,
+                    provider_explicit=prov is not None,
+                    probes=probes,
+                    deprioritize_relays=dep_relays,
+                    deprioritize_providers=dep_providers,
+                )
+                if not _from_rotate and int(index) > 0:
+                    start_idx = int(index) % len(ordered)
+                    ordered = ordered[start_idx:] + ordered[:start_idx]
+                ordered = self._prioritize_reachable_tcp(ordered, known=probes)
+                # Every provider in the country gets a turn before giving up.
+                max_attempts = max(4, len({s.provider for s in ordered}))
+                candidate_batches = self._candidate_batches(ordered, max_attempts=max_attempts)
 
             per_attempt_timeout = (
                 max(5.0, float(timeout))
@@ -1840,11 +2027,22 @@ class LinuxVpnGateway:
                     last_error = str(exc)
                     continue
 
+                probe = probes.get(latency.server_probe_key(primary))
+                measured_rtt: Optional[int] = (
+                    int(probe.latency_ms)
+                    if probe is not None and probe.reachable is True and probe.latency_ms
+                    else None
+                )
                 with self._lock:
-                    self._state["status_detail"] = (
-                        f"Connecting to {primary.provider_name} "
-                        f"({attempt_idx}/{len(candidate_batches)})..."
-                    )
+                    if measured_rtt is not None:
+                        self._state["status_detail"] = (
+                            f"Connecting to {primary.provider_name} ({measured_rtt} ms)..."
+                        )
+                    else:
+                        self._state["status_detail"] = (
+                            f"Connecting to {primary.provider_name} "
+                            f"({attempt_idx}/{len(candidate_batches)})..."
+                        )
 
                 try:
                     self.log_file.write_text("", encoding="utf-8")
@@ -1921,7 +2119,12 @@ class LinuxVpnGateway:
                                 "ip": egress_info.ip,
                                 "city": egress_info.city,
                                 "egress": EGRESS_US,
-                                "ping_ms": getattr(primary, "ping_ms", None) or getattr(primary, "ping", None),
+                                "ping_ms": measured_rtt
+                                or getattr(primary, "ping_ms", None)
+                                or getattr(primary, "ping", None),
+                                "measured_ping_ms": measured_rtt,
+                                "requested_provider": prov or "",
+                                "auto_provider": prov is None,
                                 "speed_mbps": primary.speed_mbps,
                                 "tunnel_if": TUN_INTERFACE,
                                 "connected_at": time.time(),
@@ -2032,11 +2235,34 @@ class LinuxVpnGateway:
         country: Optional[str] = None,
         provider: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Move to the next relay; Auto mode moves to the next fastest provider.
+
+        ``provider=None`` keeps the user's mode (Auto or the pinned provider),
+        never the provider Auto happened to land on, so Auto keeps rotating
+        across every provider in the country and wraps around cleanly.
+        """
         with self._lock:
-            target = country or self._state.get("country") or "US"
-            prov = provider if provider is not None else (self._state.get("provider") or None)
+            target = (
+                geo.normalize_country(country)
+                if country
+                else (self._state.get("country") or "US")
+            )
+            prov = (
+                self._normalize_provider(provider)
+                if provider is not None
+                else self._requested_provider
+            )
             next_index = int(self._state.get("index", 0)) + 1
-        return self.connect(country=target, provider=prov, index=next_index)
+            current_relay = str(self._state.get("server") or "")
+            current_provider = str(self._state.get("provider") or "")
+            if (self._state.get("country") or "US") == target:
+                if current_relay:
+                    relays = [r for r in self._rotation_relays.get(target, []) if r != current_relay]
+                    self._rotation_relays[target] = (relays + [current_relay])[-64:]
+                if prov is None and current_provider:
+                    provs = [p for p in self._rotation_providers.get(target, []) if p != current_provider]
+                    self._rotation_providers[target] = provs + [current_provider]
+        return self.connect(country=target, provider=prov, index=next_index, _from_rotate=True)
 
     # -- async connect/rotate ------------------------------------------------
 
@@ -2286,6 +2512,9 @@ class LinuxVpnGateway:
                 "city": self._state.get("city", "") if alive else "",
                 "egress": self._state.get("egress", EGRESS_DOWN) if alive else EGRESS_DOWN,
                 "ping_ms": self._state.get("ping_ms"),
+                "measured_ping_ms": self._state.get("measured_ping_ms"),
+                "requested_provider": self._requested_provider or "",
+                "auto_provider": self._requested_provider is None,
                 "speed_mbps": self._state.get("speed_mbps"),
                 "tunnel_if": TUN_INTERFACE if alive else "",
                 "bytes_in": bytes_in,

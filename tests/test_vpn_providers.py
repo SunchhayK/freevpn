@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from us_proxy import COUNTRY_REGIONS, SUPPORTED_COUNTRIES, country_region
-from us_proxy import cli, geo, vpn_backend, vpn_providers, vpngate
+from us_proxy import cli, geo, latency, vpn_backend, vpn_providers, vpngate
 
 
 SAMPLE_CA = "-----BEGIN CERTIFICATE-----\nCA-DATA\n-----END CERTIFICATE-----"
@@ -1034,3 +1034,278 @@ class TestVpnJsonCli(unittest.TestCase):
         sp_data = json.loads(out.getvalue())
         self.assertEqual(sp_data["download_mbps"], 42.5)
         self.assertEqual(sp_data["latency_ms"], 18.2)
+
+
+US_GEO = geo.GeoInfo(ip="47.185.19.135", country="United States", country_code="US", city="Dallas")
+DE_GEO = geo.GeoInfo(ip="203.0.113.5", country="Germany", country_code="DE", city="Berlin")
+
+
+def _latency_server(provider, ip, country="US", user=""):
+    return vpn_providers.VpnServer(
+        id=f"{provider}:{ip}:1194:udp",
+        provider=provider,
+        provider_name={"riseup": "RiseupVPN", "coopvpn": "CoopVPN"}.get(provider, "VPNGate"),
+        hostname=ip,
+        ip=ip,
+        port=1194,
+        proto="udp",
+        country_code=country,
+        country_name=geo.country_name(country),
+        username=user,
+        password=user,
+        config_ovpn=_sample_ovpn(ip=ip),
+    )
+
+
+def _table_prober(table):
+    calls = []
+
+    def prober(ip, port, proto, *, timeout=1.5, source_ip=None, has_tls_key=False):
+        calls.append(ip)
+        value = table.get(ip)
+        if value is False:
+            return latency.ProbeResult(ip, port, proto, False, None, time.time())
+        return latency.ProbeResult(ip, port, proto, True, value, time.time())
+
+    prober.calls = calls
+    return prober
+
+
+class TestLatencyCli(unittest.TestCase):
+    def setUp(self):
+        latency.DEFAULT_CACHE.clear()
+        self.servers = [
+            _latency_server("vpngate", "1.2.3.4", user="vpn"),
+            _latency_server("riseup", "51.15.1.1"),
+            _latency_server("coopvpn", "185.1.1.1"),
+            _latency_server("riseup", "51.15.9.9", country="NL"),
+        ]
+        self.servers[0].ping_ms = 90
+        self.table = {"1.2.3.4": 41, "51.15.1.1": 28, "185.1.1.1": False, "51.15.9.9": 17}
+
+    def tearDown(self):
+        latency.DEFAULT_CACHE.clear()
+
+    def test_vpn_list_probe_json_ranks_by_measured_latency(self):
+        us = [s for s in self.servers if s.country_code == "US"]
+        prober = _table_prober(self.table)
+        with mock.patch.object(cli, "fetch_all_servers", return_value=(us, {})) as fas, \
+                mock.patch.object(latency, "probe_server_latency", prober):
+            with redirect_stdout(io.StringIO()) as out:
+                code = cli.main(["vpn", "list", "--country", "US", "--probe", "--limit", "2", "--json"])
+        self.assertEqual(code, 0)
+        fas.assert_called_once_with(country="US", provider=None)
+        data = json.loads(out.getvalue())
+        self.assertEqual([p["id"] for p in data["providers"]], ["riseup", "vpngate", "coopvpn"])
+        self.assertEqual(data["providers"][0]["measured_ping_ms"], 28)
+        self.assertFalse(data["providers"][2]["reachable"])
+        self.assertEqual(data["best_provider"], "riseup")
+        self.assertEqual([s["ip"] for s in data["servers"]], ["51.15.1.1", "1.2.3.4"])
+        self.assertEqual((data["servers"][1]["ping_ms"], data["servers"][1]["measured_ping_ms"]), (41, 41))
+        self.assertEqual(sorted(prober.calls), ["1.2.3.4", "185.1.1.1", "51.15.1.1"])
+
+        # Text mode prints the provider summary and a latency table.
+        with mock.patch.object(cli, "fetch_all_servers", return_value=(us, {})), \
+                mock.patch.object(latency, "probe_server_latency", prober):
+            with redirect_stdout(io.StringIO()) as out:
+                code = cli.main(["vpn", "list", "--probe", "--provider", "auto"])
+        self.assertEqual(code, 0)
+        self.assertIn("RiseupVPN 28 ms", out.getvalue())
+
+    def test_vpn_countries_json_provider_details_with_and_without_probe(self):
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(self.servers, {})):
+            with redirect_stdout(io.StringIO()) as out:
+                code = cli.main(["vpn", "countries", "--json"])
+        self.assertEqual(code, 0)
+        rows = {r["code"]: r for r in json.loads(out.getvalue())["countries"]}
+        us = rows["US"]
+        self.assertEqual(us["best_provider"], "vpngate")  # only reported ping known
+        self.assertEqual(us["best_ping_ms"], 90)
+        self.assertFalse(us["latency_measured"])
+        self.assertEqual([d["id"] for d in us["provider_details"]], ["vpngate", "riseup", "coopvpn"])
+
+        prober = _table_prober(self.table)
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(self.servers, {})), \
+                mock.patch.object(cli, "fetch_all_servers", return_value=(self.servers, {})), \
+                mock.patch.object(latency, "probe_server_latency", prober):
+            with redirect_stdout(io.StringIO()) as out:
+                code = cli.main(["vpn", "countries", "--probe", "--provider", "auto", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(out.getvalue())
+        rows = {r["code"]: r for r in data["countries"]}
+        self.assertEqual(data["providers_queried"], list(vpn_providers.PROVIDERS.keys()))
+        self.assertEqual(rows["US"]["best_provider"], "riseup")
+        self.assertEqual(rows["US"]["best_ping_ms"], 28)
+        self.assertTrue(rows["US"]["latency_measured"])
+        self.assertEqual(rows["US"]["providers"], ["riseup", "vpngate", "coopvpn"])
+        self.assertEqual(rows["NL"]["best_ping_ms"], 17)
+        self.assertEqual(len(prober.calls), 4)
+
+    def test_start_accepts_auto_alias_and_status_reports_mode(self):
+        backend = mock.Mock()
+        backend.start.return_value = {
+            "started": True, "running": True, "pid": 1, "egress": vpn_backend.EGRESS_US,
+            "provider": "riseup", "provider_name": "RiseupVPN", "servers": [],
+            "requested_provider": "", "auto_provider": True, "measured_ping_ms": 28, "ping_ms": 28,
+        }
+        with mock.patch.object(cli.sys, "platform", "darwin"), \
+                mock.patch.object(cli, "VpnBackend", return_value=backend) as cls, \
+                mock.patch.object(cli, "read_state", return_value={}), \
+                mock.patch.object(cli, "disable_system_proxy", return_value={"service": "Wi-Fi"}):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                code = cli.main(["vpn", "start", "--provider", "auto", "--json"])
+        self.assertEqual(code, 0)
+        cls.assert_called_once_with(killswitch=True, provider="all")
+        data = json.loads(out.getvalue())
+        self.assertTrue(data["auto_provider"])
+        self.assertEqual(data["requested_provider"], "")
+        self.assertEqual(data["measured_ping_ms"], 28)
+
+        pinned = cli._vpn_status_payload({"running": True, "requested_provider": "coopvpn"})
+        self.assertFalse(pinned["auto_provider"])
+        self.assertEqual(pinned["requested_provider"], "coopvpn")
+
+
+class TestAutoLatencyBackend(unittest.TestCase):
+    def _backend(self, tmp, table, geo_lookup=None, provider="auto"):
+        holder = {}
+        runner = FakeRunner(on_run=lambda batch: holder["backend"].pid_file.write_text("4242\n"))
+        backend = vpn_backend.VpnBackend(
+            state_dir=tmp,
+            runner=runner,
+            geo_lookup=geo_lookup or (lambda **kw: US_GEO),
+            openvpn="/opt/homebrew/sbin/openvpn",
+            provider=provider,
+            prober=_table_prober(table),
+        )
+        holder["backend"] = backend
+        stops = []
+
+        def fake_stop(*args, **kwargs):
+            stops.append(1)
+            try:
+                backend.pid_file.unlink()
+            except OSError:
+                pass
+            return True
+
+        backend.stop = fake_stop
+        return backend, runner, stops
+
+    def _servers(self):
+        return [
+            _latency_server("riseup", "51.15.1.1"),
+            _latency_server("vpngate", "1.2.3.4", user="vpn"),
+            _latency_server("coopvpn", "185.1.1.1"),
+        ]
+
+    def test_auto_rotation_moves_across_providers_and_wraps(self):
+        table = {"185.1.1.1": 20, "51.15.1.1": 30, "1.2.3.4": 40}
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, _runner, _stops = self._backend(tmp, table)
+            self.assertEqual(backend.provider, "all")
+            with mock.patch.object(vpn_backend.VpnBackend, "list_servers", return_value=self._servers()), \
+                    mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                first = backend.start(timeout=0.05, poll_interval=0.0)
+                self.assertTrue(first["running"])
+                self.assertEqual((first["provider"], first["ping_ms"], first["measured_ping_ms"]), ("coopvpn", 20, 20))
+                self.assertTrue(first["auto_provider"])
+                self.assertEqual(first["requested_provider"], "")
+                seen = [first["provider"]]
+                for _ in range(3):
+                    res = backend.rotate(index_next=8, count=8, timeout=0.05, poll_interval=0.0)
+                    self.assertTrue(res["running"])
+                    seen.append(res["provider"])
+                status = backend.status(check_egress=False)
+        self.assertEqual(seen, ["coopvpn", "riseup", "vpngate", "coopvpn"])
+        self.assertTrue(status["auto_provider"])
+        self.assertEqual(status["measured_ping_ms"], 20)
+
+    def test_helper_fails_over_to_next_provider_batch(self):
+        table = {"185.1.1.1": 20, "51.15.1.1": 30, "1.2.3.4": 40}
+        holder = {}
+
+        def geo_lookup(**kwargs):
+            profile = holder["backend"].profile_file.read_text(encoding="utf-8")
+            return US_GEO if "51.15.1.1" in profile else DE_GEO
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, runner, _stops = self._backend(tmp, table, geo_lookup=geo_lookup)
+            holder["backend"] = backend
+            backend._helper_active = lambda: True
+            launches = []
+
+            def run_start(state_dir, user, requires_auth=True):
+                launches.append(backend.profile_file.read_text(encoding="utf-8"))
+                backend.pid_file.write_text("4242\n")
+
+            with mock.patch.object(vpn_backend.VpnBackend, "list_servers", return_value=self._servers()), \
+                    mock.patch.object(vpn_backend, "_pid_alive", return_value=True), \
+                    mock.patch.object(vpn_backend.privileged_helper, "run_start", side_effect=run_start):
+                res = backend.start(timeout=0.05, poll_interval=0.0)
+            self.assertTrue(res["running"])
+            self.assertEqual(res["provider"], "riseup")
+            self.assertEqual(res["egress"], vpn_backend.EGRESS_US)
+            self.assertIn("185.1.1.1", res["bad_servers"])
+            self.assertEqual(len(launches), 2)
+            self.assertIn("185.1.1.1", launches[0])
+            self.assertEqual(runner.calls, [])
+
+        # Without the helper only the fastest batch is tried: one admin prompt.
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, runner, _stops = self._backend(tmp, table, geo_lookup=lambda **kw: DE_GEO)
+            backend._helper_active = lambda: False
+            with mock.patch.object(vpn_backend.VpnBackend, "list_servers", return_value=self._servers()), \
+                    mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                res = backend.start(timeout=0.05, poll_interval=0.0)
+            self.assertFalse(res["running"])
+            self.assertEqual(res["provider"], "coopvpn")
+            self.assertEqual(len(runner.calls), 1)
+
+    def test_pinned_provider_rotation_cycles_relays_and_wraps(self):
+        relays = [
+            _latency_server("riseup", "51.15.1.1"),
+            _latency_server("riseup", "51.15.1.2"),
+            _latency_server("riseup", "51.15.1.3"),
+        ]
+        table = {"51.15.1.1": 15, "51.15.1.2": 25, "51.15.1.3": 35}
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, _runner, _stops = self._backend(tmp, table, provider="riseup")
+            with mock.patch.object(vpn_backend.VpnBackend, "list_servers", return_value=relays), \
+                    mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                first = backend.start(count=8, timeout=0.05, poll_interval=0.0)
+                self.assertTrue(first["running"])
+                self.assertFalse(first["auto_provider"])
+                self.assertEqual(first["requested_provider"], "riseup")
+                seen = [first["server"]]
+                for _ in range(3):
+                    res = backend.rotate(index_next=8, count=8, timeout=0.05, poll_interval=0.0)
+                    self.assertTrue(res["running"])
+                    seen.append(res["server"])
+        self.assertEqual(seen, ["51.15.1.1", "51.15.1.2", "51.15.1.3", "51.15.1.1"])
+
+    def test_helper_stops_immediately_on_local_leak_protection_error(self):
+        table = {"185.1.1.1": 20, "51.15.1.1": 30, "1.2.3.4": 40}
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, _runner, _stops = self._backend(tmp, table)
+            backend._helper_active = lambda: True
+            launches = []
+
+            def run_start(state_dir, user, requires_auth=True):
+                launches.append(1)
+                backend.pid_file.write_text("4242\n")
+
+            with mock.patch.object(vpn_backend.VpnBackend, "list_servers", return_value=self._servers()), \
+                    mock.patch.object(vpn_backend, "_pid_alive", return_value=True), \
+                    mock.patch.object(vpn_backend.privileged_helper, "run_start", side_effect=run_start), \
+                    mock.patch.object(
+                        backend,
+                        "_apply_leak_protection",
+                        side_effect=vpn_backend.VpnBackendError("pfctl failed"),
+                    ):
+                res = backend.start(timeout=0.05, poll_interval=0.0)
+            self.assertFalse(res["running"])
+            self.assertEqual(res["egress"], vpn_backend.EGRESS_US)
+            self.assertIn("pfctl failed", res["error"])
+            self.assertEqual(len(launches), 1)
+            self.assertEqual(res.get("bad_servers", []), [])

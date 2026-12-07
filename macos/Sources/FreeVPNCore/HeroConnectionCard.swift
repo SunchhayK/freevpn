@@ -17,7 +17,10 @@ public struct HeroConnectionCard: View {
     }
 
     private var providerBadgeColor: Color {
-        let pid = store.status.running ? store.status.provider : (store.selectedProviderId ?? "vpngate")
+        if store.isAutoRouting {
+            return palette.emerald
+        }
+        let pid = store.status.running ? store.status.provider : (store.selectedProviderId ?? "")
         return palette.providerTint(pid)
     }
 
@@ -71,13 +74,48 @@ public struct HeroConnectionCard: View {
 
                         Spacer(minLength: 4)
 
-                        Text(store.activeProviderDisplayName)
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(providerBadgeColor)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(providerBadgeColor.opacity(0.14))
-                            .clipShape(Capsule())
+                        HStack(spacing: 3) {
+                            if store.isAutoRouting {
+                                Image(systemName: "bolt.fill")
+                                    .font(.system(size: 8.5, weight: .bold))
+                            }
+                            Text(store.activeProviderBadgeText)
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundColor(providerBadgeColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(providerBadgeColor.opacity(0.14))
+                        .clipShape(Capsule())
+                        .help(
+                            store.isAutoRouting
+                                ? "Auto routing picks the lowest-latency provider"
+                                : "Pinned provider"
+                        )
+
+                        if store.status.running && !store.status.autoProvider {
+                            Button {
+                                Task {
+                                    await store.connect(
+                                        countryCode: store.activeCountryCode,
+                                        providerId: nil,
+                                        serverId: nil,
+                                        forceAuto: true
+                                    )
+                                }
+                            } label: {
+                                Text("Auto")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(palette.textSecondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .overlay(Capsule().stroke(palette.hairline, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(store.phase.isTransitioning)
+                            .help("Switch back to the fastest provider automatically")
+                        }
                     }
 
                     Text(store.activeLocationSubtitle)
@@ -151,7 +189,7 @@ public struct HeroConnectionCard: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(store.phase.isTransitioning)
-                    .help("Rotate to a new server")
+                    .help(store.status.autoProvider ? "Rotate to next fastest provider" : "Rotate to a new server")
                 }
             }
 

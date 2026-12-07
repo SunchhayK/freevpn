@@ -114,6 +114,53 @@ public struct CountriesResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// One provider's server count and latency inside a country, fastest first.
+public struct CountryProviderInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let name: String
+    public let servers: Int
+    public let bestPingMs: Int?
+    public let measuredPingMs: Int?
+    public let reachable: Bool?
+    public let bestSpeedMbps: Double?
+
+    public init(
+        id: String,
+        name: String,
+        servers: Int = 0,
+        bestPingMs: Int? = nil,
+        measuredPingMs: Int? = nil,
+        reachable: Bool? = nil,
+        bestSpeedMbps: Double? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.servers = servers
+        self.bestPingMs = bestPingMs
+        self.measuredPingMs = measuredPingMs
+        self.reachable = reachable
+        self.bestSpeedMbps = bestSpeedMbps
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, servers, reachable
+        case bestPingMs = "best_ping_ms"
+        case measuredPingMs = "measured_ping_ms"
+        case bestSpeedMbps = "best_speed_mbps"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
+        servers = try container.decodeIfPresent(Int.self, forKey: .servers) ?? 0
+        bestPingMs = try container.decodeIfPresent(Int.self, forKey: .bestPingMs)
+        measuredPingMs = try container.decodeIfPresent(Int.self, forKey: .measuredPingMs)
+        reachable = try container.decodeIfPresent(Bool.self, forKey: .reachable)
+        bestSpeedMbps = try container.decodeIfPresent(Double.self, forKey: .bestSpeedMbps)
+    }
+}
+
 public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
     public var id: String { code.uppercased() }
     public let code: String
@@ -123,6 +170,9 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
     public let providers: [String]
     public let bestPingMs: Int?
     public let bestSpeedMbps: Double?
+    public let providerDetails: [CountryProviderInfo]
+    public let bestProvider: String?
+    public let latencyMeasured: Bool
 
     public init(
         code: String,
@@ -131,7 +181,10 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
         servers: Int,
         providers: [String] = [],
         bestPingMs: Int? = nil,
-        bestSpeedMbps: Double? = nil
+        bestSpeedMbps: Double? = nil,
+        providerDetails: [CountryProviderInfo] = [],
+        bestProvider: String? = nil,
+        latencyMeasured: Bool = false
     ) {
         self.code = code
         self.name = name
@@ -140,12 +193,18 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
         self.providers = providers
         self.bestPingMs = bestPingMs
         self.bestSpeedMbps = bestSpeedMbps
+        self.providerDetails = providerDetails
+        self.bestProvider = bestProvider
+        self.latencyMeasured = latencyMeasured
     }
 
     private enum CodingKeys: String, CodingKey {
         case code, name, region, servers, providers
         case bestPingMs = "best_ping_ms"
         case bestSpeedMbps = "best_speed_mbps"
+        case providerDetails = "provider_details"
+        case bestProvider = "best_provider"
+        case latencyMeasured = "latency_measured"
     }
 
     public init(from decoder: Decoder) throws {
@@ -157,6 +216,26 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
         providers = try container.decodeIfPresent([String].self, forKey: .providers) ?? []
         bestPingMs = try container.decodeIfPresent(Int.self, forKey: .bestPingMs)
         bestSpeedMbps = try container.decodeIfPresent(Double.self, forKey: .bestSpeedMbps)
+        providerDetails = try container.decodeIfPresent([CountryProviderInfo].self, forKey: .providerDetails) ?? []
+        bestProvider = try container.decodeIfPresent(String.self, forKey: .bestProvider)
+        latencyMeasured = try container.decodeIfPresent(Bool.self, forKey: .latencyMeasured) ?? false
+    }
+
+    /// A copy carrying freshly probed per-provider latency (fastest first).
+    public func withProviderLatency(_ details: [CountryProviderInfo]) -> CountryInfo {
+        guard let best = details.first else { return self }
+        return CountryInfo(
+            code: code,
+            name: name,
+            region: region,
+            servers: servers,
+            providers: details.map(\.id),
+            bestPingMs: best.bestPingMs ?? bestPingMs,
+            bestSpeedMbps: bestSpeedMbps,
+            providerDetails: details,
+            bestProvider: best.id,
+            latencyMeasured: best.measuredPingMs != nil
+        )
     }
 }
 
@@ -167,6 +246,7 @@ public struct ServersResponse: Codable, Sendable, Equatable {
     public let country: String
     public let countryName: String
     public let servers: [ServerInfo]
+    public let providers: [CountryProviderInfo]
     public let error: String?
 
     public init(
@@ -174,17 +254,19 @@ public struct ServersResponse: Codable, Sendable, Equatable {
         country: String,
         countryName: String,
         servers: [ServerInfo],
+        providers: [CountryProviderInfo] = [],
         error: String? = nil
     ) {
         self.ok = ok
         self.country = country
         self.countryName = countryName
         self.servers = servers
+        self.providers = providers
         self.error = error
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ok, country, servers, error
+        case ok, country, servers, providers, error
         case countryName = "country_name"
     }
 
@@ -194,6 +276,7 @@ public struct ServersResponse: Codable, Sendable, Equatable {
         country = try container.decodeIfPresent(String.self, forKey: .country) ?? ""
         countryName = try container.decodeIfPresent(String.self, forKey: .countryName) ?? ""
         servers = try container.decodeIfPresent([ServerInfo].self, forKey: .servers) ?? []
+        providers = try container.decodeIfPresent([CountryProviderInfo].self, forKey: .providers) ?? []
         error = try container.decodeIfPresent(String.self, forKey: .error)
     }
 }
@@ -214,6 +297,8 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
     public let speedMbps: Double?
     public let sessions: Int
     public let uptime: Int
+    public let measuredPingMs: Int?
+    public let reachable: Bool?
 
     public init(
         id: String,
@@ -230,7 +315,9 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
         pingMs: Int? = nil,
         speedMbps: Double? = nil,
         sessions: Int = 0,
-        uptime: Int = 0
+        uptime: Int = 0,
+        measuredPingMs: Int? = nil,
+        reachable: Bool? = nil
     ) {
         self.id = id
         self.provider = provider
@@ -247,15 +334,18 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
         self.speedMbps = speedMbps
         self.sessions = sessions
         self.uptime = uptime
+        self.measuredPingMs = measuredPingMs
+        self.reachable = reachable
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, provider, hostname, ip, port, proto, city, score, sessions, uptime
+        case id, provider, hostname, ip, port, proto, city, score, sessions, uptime, reachable
         case providerName = "provider_name"
         case countryCode = "country_code"
         case countryName = "country_name"
         case pingMs = "ping_ms"
         case speedMbps = "speed_mbps"
+        case measuredPingMs = "measured_ping_ms"
     }
 
     public init(from decoder: Decoder) throws {
@@ -275,6 +365,8 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
         speedMbps = try container.decodeIfPresent(Double.self, forKey: .speedMbps)
         sessions = try container.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
         uptime = try container.decodeIfPresent(Int.self, forKey: .uptime) ?? 0
+        measuredPingMs = try container.decodeIfPresent(Int.self, forKey: .measuredPingMs)
+        reachable = try container.decodeIfPresent(Bool.self, forKey: .reachable)
     }
 }
 
@@ -328,6 +420,10 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
     public let started: Bool?
     public let alreadyRunning: Bool?
     public let helperInstalled: Bool?
+    /// Provider the user pinned; empty in Auto (lowest-latency) mode.
+    public let requestedProvider: String
+    /// True when the tunnel picks the fastest provider automatically.
+    public let autoProvider: Bool
     public let error: String?
 
     public init(
@@ -356,6 +452,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         started: Bool? = nil,
         alreadyRunning: Bool? = nil,
         helperInstalled: Bool? = nil,
+        requestedProvider: String = "",
+        autoProvider: Bool? = nil,
         error: String? = nil
     ) {
         self.ok = ok
@@ -383,6 +481,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         self.started = started
         self.alreadyRunning = alreadyRunning
         self.helperInstalled = helperInstalled
+        self.requestedProvider = requestedProvider
+        self.autoProvider = autoProvider ?? requestedProvider.isEmpty
         self.error = error
     }
 
@@ -399,6 +499,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         case bytesOut = "bytes_out"
         case alreadyRunning = "already_running"
         case helperInstalled = "helper_installed"
+        case requestedProvider = "requested_provider"
+        case autoProvider = "auto_provider"
     }
 
     public init(from decoder: Decoder) throws {
@@ -428,6 +530,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         started = try container.decodeIfPresent(Bool.self, forKey: .started)
         alreadyRunning = try container.decodeIfPresent(Bool.self, forKey: .alreadyRunning)
         helperInstalled = try container.decodeIfPresent(Bool.self, forKey: .helperInstalled)
+        requestedProvider = try container.decodeIfPresent(String.self, forKey: .requestedProvider) ?? ""
+        autoProvider = try container.decodeIfPresent(Bool.self, forKey: .autoProvider) ?? requestedProvider.isEmpty
         error = try container.decodeIfPresent(String.self, forKey: .error)
     }
 
@@ -466,6 +570,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
             started: started,
             alreadyRunning: alreadyRunning,
             helperInstalled: helperInstalled ?? previous.helperInstalled,
+            requestedProvider: requestedProvider,
+            autoProvider: autoProvider,
             error: error
         )
     }
