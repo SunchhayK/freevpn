@@ -14,6 +14,7 @@ under ``~/.us-proxy/cache/`` and fault isolation returning ``(results, provider_
 from __future__ import annotations
 
 import concurrent.futures
+import http.client
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import geo
 from . import latency
+from . import provider_cache
 from . import vpngate
 
 __all__ = [
@@ -83,7 +85,7 @@ def _default_fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
         raise VpnProviderError(f"Could not fetch {url}: {exc}") from exc
 
 
@@ -157,20 +159,31 @@ def _read_disk_cache(path: Path, ttl: float) -> Tuple[Optional[str], Optional[st
 
 
 def _write_disk_cache(path: Path, text: str, mode: Optional[int] = None) -> None:
-    """Best-effort atomic-ish cache write; never raises."""
+    """Best-effort atomic cache write (temp file + rename); never raises.
+
+    Writing in place let a concurrent reader (another connect, the gateway
+    web app) see a truncated credentials file and treat it as corrupt.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(
+            str(tmp),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            mode if mode is not None else 0o644,
+        )
+        try:
+            os.write(fd, text.encode("utf-8"))
+        finally:
+            os.close(fd)
         if mode is not None:
-            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-            try:
-                os.write(fd, text.encode("utf-8"))
-            finally:
-                os.close(fd)
-            os.chmod(str(path), mode)
-        else:
-            path.write_text(text, encoding="utf-8")
+            os.chmod(str(tmp), mode)
+        os.replace(str(tmp), str(path))
     except OSError:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _build_leap_ovpn(
@@ -308,6 +321,29 @@ class VpnProvider:
     ) -> None:
         self.cache_dir = Path(cache_dir).expanduser() if cache_dir else DEFAULT_CACHE_DIR
         self._fetcher = fetcher or _default_fetch
+        #: Per-provider breaker: 3 failed fetch rounds open it for 60 s.
+        self.circuit = provider_cache.CircuitBreaker(threshold=3, cooldown=60.0)
+        #: How the last list fetch was served (cache/network/stale/offline...).
+        self.last_fetch: Optional[provider_cache.CachedFetch] = None
+
+    def health(self) -> Dict[str, Any]:
+        """Circuit-breaker state and how the last list fetch was served."""
+        breaker = getattr(self, "circuit", None)
+        last = getattr(self, "last_fetch", None)
+        return {
+            "id": self.id,
+            "circuit": breaker.snapshot() if breaker is not None else None,
+            "last_fetch": (
+                {
+                    "source": last.source,
+                    "age_s": round(last.age_s, 1),
+                    "url": last.url or None,
+                    "error": last.error,
+                }
+                if last is not None
+                else None
+            ),
+        }
 
     def fetch_servers(
         self,
@@ -331,39 +367,37 @@ class VpnProvider:
         use_cache: bool,
         validate: Optional[Callable[[str], None]] = None,
         mode: Optional[int] = None,
+        mirrors: Sequence[str] = (),
     ) -> str:
-        cache_file = self.cache_dir / cache_name
-        fresh, stale = (
-            _read_disk_cache(cache_file, ttl) if use_cache else (None, None)
-        )
-        if fresh is not None:
-            if validate is None:
-                return fresh
-            try:
-                validate(fresh)
-                return fresh
-            except Exception:
-                pass
+        """Serve ``url`` through :func:`provider_cache.fetch_cached`.
 
+        Fresh copies come from disk, stale ones are served while a background
+        refresh runs, and when the provider is down the last good snapshot is
+        returned.  ``mirrors`` are tried after ``url`` on every attempt.  The
+        built-in fetcher sends ETag / Last-Modified conditional requests; an
+        injected ``fetcher`` is called plainly as ``fetcher(url, timeout)``.
+        """
+        urls = [url] + [m for m in mirrors if m and m != url]
+        builtin = self._fetcher is _default_fetch
         try:
-            text = self._fetcher(url, timeout)
-            if validate is not None:
-                validate(text)
+            result = provider_cache.fetch_cached(
+                cache_dir=self.cache_dir,
+                name=cache_name,
+                urls=urls,
+                ttl=ttl,
+                timeout=timeout,
+                use_cache=use_cache,
+                fetcher=None if builtin else self._fetcher,
+                validate=validate,
+                mode=mode,
+                breaker=getattr(self, "circuit", None),
+            )
+        except VpnProviderError:
+            raise
         except Exception as exc:
-            if use_cache and stale is not None:
-                try:
-                    if validate is not None:
-                        validate(stale)
-                    return stale
-                except Exception:
-                    pass
-            if isinstance(exc, VpnProviderError):
-                raise
             raise VpnProviderError(str(exc)) from exc
-
-        if use_cache:
-            _write_disk_cache(cache_file, text, mode=mode)
-        return text
+        self.last_fetch = result
+        return result.text
 
 
 class VpnGateProvider(VpnProvider):
@@ -392,13 +426,15 @@ class VpnGateProvider(VpnProvider):
                     "VPNGate returned an unexpected payload (no HostName header)"
                 )
 
+        csv_urls = vpngate.csv_urls()
         text = self._fetch_text_cached(
-            vpngate.VPNGATE_CSV_URL,
+            csv_urls[0],
             "vpngate.csv",
             VPNGATE_CACHE_TTL,
             timeout,
             use_cache,
             validate=_validate_csv,
+            mirrors=csv_urls[1:],
         )
         raw_servers = vpngate.sort_servers(
             vpngate.parse_csv(text, country=wanted), by="score"
