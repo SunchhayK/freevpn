@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import http.client
 import json
+import os
 import shutil
 import urllib.error
 import urllib.request
@@ -24,6 +26,9 @@ __all__ = [
     "VPNGATE_CSV_URL",
     "VPNGATE_MIRROR_POOL_URL",
     "VPNGATE_MIRROR_CONFIG_URL",
+    "VPNGATE_CSV_HTTPS_URL",
+    "VPNGATE_CSV_MIRRORS",
+    "csv_urls",
     "DEFAULT_CACHE_PATH",
     "VpnGateServer",
     "VpnGateError",
@@ -51,6 +56,13 @@ VPNGATE_MIRROR_POOL_URL = "https://raw.githubusercontent.com/GeorgeXie2333/vpnga
 VPNGATE_MIRROR_CONFIG_URL = (
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/{path}"
 )
+#: The same CSV over HTTPS on the same host (www.vpngate.net serves its site
+#: over TLS).  Tried after the plain-HTTP primary, which some networks
+#: intercept or block.
+VPNGATE_CSV_HTTPS_URL = "https://www.vpngate.net/api/iphone/"
+VPNGATE_CSV_MIRRORS = (VPNGATE_CSV_HTTPS_URL,)
+#: Comma-separated extra CSV URLs (e.g. a self-hosted copy), tried first.
+ENV_CSV_URLS = "US_PROXY_VPNGATE_CSV_URLS"
 DEFAULT_CACHE_PATH = Path.home() / ".us-proxy" / "vpngate.csv"
 USER_AGENT = "us-proxy/1.0 (VPNGate CSV client)"
 
@@ -354,7 +366,7 @@ def fetch_csv(
     fetch = fetcher or _default_fetch
     try:
         text = fetch(url, timeout)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
         raise VpnGateError(
             f"Could not fetch the VPNGate list from {url}: {exc}"
         ) from exc
@@ -363,6 +375,53 @@ def fetch_csv(
             "VPNGate returned an unexpected payload (no HostName header)"
         )
     return text
+
+
+def csv_urls(primary: str = VPNGATE_CSV_URL) -> List[str]:
+    """CSV URLs in the order to try: ``$US_PROXY_VPNGATE_CSV_URLS``, primary, mirrors."""
+    extra = [
+        part.strip()
+        for part in os.environ.get(ENV_CSV_URLS, "").split(",")
+        if part.strip().lower().startswith(("http://", "https://"))
+    ]
+    ordered: List[str] = []
+    for url in extra + [primary, *VPNGATE_CSV_MIRRORS]:
+        if url and url not in ordered:
+            ordered.append(url)
+    return ordered
+
+
+def _fetch_csv_any(
+    timeout: float, url: str, fetcher: Optional[Fetcher]
+) -> str:
+    """``fetch_csv`` over the mirror list when the default endpoint is used."""
+    if fetcher is not None or url != VPNGATE_CSV_URL:
+        return fetch_csv(timeout=timeout, url=url, fetcher=fetcher)
+    failure: Optional[VpnGateError] = None
+    for candidate in csv_urls(url):
+        try:
+            return fetch_csv(timeout=timeout, url=candidate, fetcher=None)
+        except VpnGateError as exc:
+            failure = failure or exc
+    raise failure or VpnGateError("No VPNGate CSV URL configured")
+
+
+def _write_cache_atomic(cache_file: Path, text: str) -> None:
+    """Replace ``cache_file`` via temp file + rename; never raises.
+
+    A plain ``write_text`` left a truncated CSV behind when two processes
+    refreshed at once or the disk filled mid-write.
+    """
+    tmp = cache_file.with_name(f".{cache_file.name}.{os.getpid()}.tmp")
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(str(tmp), str(cache_file))
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _cache_path(path: Optional[str | Path]) -> Path:
@@ -383,17 +442,13 @@ def fetch_servers(
     text: Optional[str] = None
     failure: Optional[VpnGateError] = None
     try:
-        text = fetch_csv(timeout=timeout, url=url, fetcher=fetcher)
+        text = _fetch_csv_any(timeout, url, fetcher)
     except VpnGateError as exc:
         failure = exc
 
     if text is not None:
         if use_cache:
-            try:
-                cache_file.parent.mkdir(parents=True, exist_ok=True)
-                cache_file.write_text(text, encoding="utf-8")
-            except OSError:
-                pass
+            _write_cache_atomic(cache_file, text)
     else:
         if use_cache and cache_file.exists():
             try:
