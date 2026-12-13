@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.1] - 2026-12-13
+
+### Fixed
+
+- **Verified phone-side green VPN indicator (`us_proxy/web_ui/static/verify.js`, `app.js`):** the Phone PWA no longer turns green based on stale gateway tunnel timers or LAN blind spots. Instead, the browser verifies this device's live public egress IP via CORS-enabled IPv4 echo services (`ipv4.icanhazip.com`, `api4.ipify.org`, `ifconfig.me/ip`) and only turns green ("Protected · Verified IP") when this device's IP matches the gateway VPN IP (or `/api/status` arrived directly from it). Mismatches immediately show amber ("Not on VPN") with both IPs, check failures show red ("Check failed") with Re-check and Rotate buttons, and Phone Setup only celebrates once this device is verified.
+- Fixed light-theme readability of the inline device notice banner.
+
 ## [3.1.0] - 2026-12-13
 
 ### Added
