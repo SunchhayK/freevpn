@@ -17,6 +17,7 @@ const SHELL = [
   "/icon.svg",
   "/static/theme.js",
   "/static/i18n.js",
+  "/static/verify.js",
   "/static/sheets.js",
 ];
 

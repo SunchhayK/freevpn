@@ -113,6 +113,7 @@ html, body {
 .brand-icon.connected { color: var(--emerald); }
 .brand-icon.busy,
 .brand-icon.warn { color: var(--amber); }
+.brand-icon.error { color: var(--danger); }
 
 .brand-name {
   font-size: 16px;
@@ -152,6 +153,11 @@ html, body {
 }
 .status-pill.busy .dot,
 .status-pill.warn .dot { background: var(--amber); }
+.status-pill.error {
+  background: var(--tint-danger);
+  color: var(--danger);
+}
+.status-pill.error .dot { background: var(--danger); }
 
 .top-actions {
   display: flex;
@@ -226,6 +232,13 @@ html, body {
   color: var(--amber);
 }
 
+.power-btn.error {
+  border-color: var(--danger);
+  background: var(--tint-danger);
+  color: var(--danger);
+}
+
+/* Not-on-VPN (warn) and check-failed (error) notice under the IP row. */
 .device-notice {
   margin-top: 10px;
   padding: 9px 11px;
@@ -235,7 +248,71 @@ html, body {
   color: #fde68a;
   font-size: 12px;
   line-height: 1.4;
+}
+.device-notice.error {
+  border-color: rgba(248, 113, 113, 0.4);
+  background: var(--tint-danger);
+  color: var(--danger-text);
+}
+.device-notice-text {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
   cursor: pointer;
+}
+.device-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.device-notice-actions .chip-btn { min-height: 32px; }
+
+/* Proof line: this device's own egress check. */
+.verify-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-sec);
+}
+.verify-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.verify-row .chip-btn { flex-shrink: 0; min-height: 30px; }
+.verify-badge {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--on-accent);
+  background: var(--text-muted);
+}
+.verify-row.verified { color: var(--emerald); }
+.verify-row.verified .verify-badge { background: var(--emerald); }
+.verify-row.bypassed { color: var(--amber); }
+.verify-row.bypassed .verify-badge { background: var(--amber); }
+.verify-row.failed { color: var(--danger); }
+.verify-row.failed .verify-badge { background: var(--danger); }
+.verify-row.verifying .verify-badge {
+  background: none;
+  border: 2px solid rgba(251, 191, 36, 0.3);
+  border-top-color: var(--amber);
+  animation: spin 0.75s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .verify-row.verifying .verify-badge { animation: none; }
 }
 
 .spinner {
@@ -325,6 +402,9 @@ html, body {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   color: var(--text);
 }
+.ip-value.verified { color: var(--emerald); }
+.ip-value.warn { color: var(--amber); }
+.ip-value.error { color: var(--danger); }
 .spacer { flex: 1; }
 
 .chip-btn {
@@ -1908,6 +1988,11 @@ kbd {
 .power-label.connected { color: var(--emerald); }
 .power-label.busy,
 .power-label.warn { color: var(--amber); }
+.power-label.error { color: var(--danger); }
+.setup-pill.attention {
+  border-color: var(--amber);
+  box-shadow: 0 0 0 2px var(--tint-amber);
+}
 
 .quick-pills {
   display: flex;
@@ -2186,6 +2271,17 @@ kbd {
 /* Light theme touch-ups                                              */
 /* ------------------------------------------------------------------ */
 
+:root[data-theme="light"] .device-notice {
+  border-color: rgba(180, 83, 9, 0.35);
+  background: var(--tint-amber);
+  color: #7c2d12;
+}
+:root[data-theme="light"] .device-notice.error {
+  border-color: rgba(185, 28, 28, 0.35);
+  background: var(--tint-danger);
+  color: var(--danger-text);
+}
+:root[data-theme="light"] .power-btn.error { border-color: rgba(185, 28, 28, 0.7); }
 :root[data-theme="light"] .qr-box { box-shadow: inset 0 0 0 1px var(--hairline); }
 :root[data-theme="light"] .country-row { background: var(--card-elev); }
 :root[data-theme="light"] .details-card { box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04); }
