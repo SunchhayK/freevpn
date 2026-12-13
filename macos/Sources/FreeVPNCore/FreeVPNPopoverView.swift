@@ -21,6 +21,7 @@ public struct FreeVPNPopoverView: View {
             HeaderView(store: store, palette: palette)
 
             VStack(spacing: 8) {
+                StatusBannerView(store: store, palette: palette)
                 HeroConnectionCard(store: store, palette: palette)
                 TelemetryCard(store: store, meter: store.trafficMeter, palette: palette)
                 RegionPickerView(store: store, palette: palette)
