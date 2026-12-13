@@ -5,6 +5,13 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.1] - 2026-12-13
+
+### Added
+
+- **Production version visibility:** the Phone PWA now displays a live clickable `v3.0.1` badge in the main bottom bar (loaded on startup from `/api/version` or `/healthz`, alongside the Settings footer), and the macOS menu bar app now displays `FreeVPN v3.0.1` (plus `Helper v4` when installed) in the popover footer and in Settings → General → About.
+- `macos/build-app.sh` now injects `CFBundleShortVersionString` dynamically from `us_proxy/__init__.py` and `CFBundleVersion` from the git commit count instead of a hardcoded version.
+
 ## [3.0.0] - 2026-12-13
 
 ### Added
