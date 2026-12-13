@@ -34,7 +34,7 @@ def _load_helper_module(script_text: str):
 
 class TestRenderedHelperScript(unittest.TestCase):
     def test_python39_ast_and_real_system_python_version_and_rejections(self):
-        self.assertEqual(privileged_helper.HELPER_VERSION, "3")
+        self.assertEqual(privileged_helper.HELPER_VERSION, "4")
         script = privileged_helper.render_helper_script()
         self.assertTrue(script.startswith("#!/usr/bin/python3 -I\n"))
         ast.parse(script)
@@ -240,7 +240,11 @@ class TestRenderedHelperScript(unittest.TestCase):
     def test_pick_openvpn_accepts_homebrew_symlink_and_rejects_outside_prefixes(self):
         ns = _load_helper_module(privileged_helper.render_helper_script())
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            # _pick_openvpn() compares the fully resolved binary path against the
+            # allowed prefixes. On macOS the temp dir lives under /var, which is a
+            # symlink to /private/var, so build the fixture tree (and therefore the
+            # prefixes) from the resolved temp path.
+            root = Path(tmp).resolve()
             cellar_bin = root / "opt" / "homebrew" / "Cellar" / "openvpn" / "2.7.9" / "sbin" / "openvpn"
             cellar_bin.parent.mkdir(parents=True)
             cellar_bin.write_text("#!/bin/sh\n", encoding="utf-8")

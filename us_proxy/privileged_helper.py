@@ -47,7 +47,7 @@ __all__ = [
 ]
 
 HELPER_PATH = "/usr/local/libexec/us-proxy-helper"
-HELPER_VERSION = "3"
+HELPER_VERSION = "4"
 SUDOERS_PATH = "/etc/sudoers.d/us-proxy"
 RUNTIME_DIR = "/var/run/us-proxy"
 LAUNCHD_LABEL = "com.usproxy.vpn"
@@ -208,9 +208,54 @@ DANGEROUS_OVPN_DIRECTIVES = frozenset(
         "ifconfig-pool-persist",
         "client-config-dir",
         "tmp-dir",
+        # Load code: OpenSSL engines/providers and PKCS#11 modules are shared
+        # libraries named by path.
+        "engine",
+        "providers",
+        "pkcs11-providers",
+        "pkcs11-id",
+        "pkcs11-id-management",
+        # Run commands or read/write files as root.
+        "iproute",
+        "tls-crypt-v2-verify",
+        "client-crresponse",
+        "tls-export-cert",
+        "replay-persist",
+        "genkey",
+        "extra-certs",
+        "capath",
+        "auth-gen-token-secret",
+        "management-client-user",
+        "management-client-group",
+        "management-hold",
+        "management-query-passwords",
+        "management-external-key",
+        "management-external-cert",
+        "management-up-down",
+        "management-client-auth",
+        "management-client-pf",
+        "management-forget-disconnect",
+        "management-signal",
+        "management-log-cache",
+        "setcon",
+        "inetd",
+        # Would let an unknown option smuggle its line past this filter.
+        "ignore-unknown-option",
     }}
 )
+#: ``http-proxy``/``socks-proxy`` take an optional third argument naming a
+#: credentials file that OpenVPN reads as root and sends to the proxy.
+PROXY_DIRECTIVES = frozenset({{"http-proxy", "socks-proxy"}})
+#: OpenVPN reads its config with fgets() into a 256-byte buffer, so a longer
+#: line is split and its tail is parsed as a new directive. Such lines are
+#: refused rather than trusted to be harmless.
+MAX_OVPN_LINE = 240
+_DIRECTIVE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+_TAG_FORBIDDEN = (chr(34), chr(39), chr(92))  # double quote, single quote, backslash
 
+# Every path the helper (as root) reads, writes or hands to OpenVPN inside the
+# user's state dir is refused when it is a symlink the user could point
+# anywhere.
 _STATE_CHILDREN = (
     "profile.ovpn",
     "creds",
@@ -326,25 +371,53 @@ def sanitize_ovpn_config(config: str) -> str:
                 skip_inline = None
             continue
         if in_inline is not None:
-            cleaned.append(raw)
             if stripped.lower() == f"</{{in_inline}}>":
+                cleaned.append(f"</{{in_inline}}>")
                 in_inline = None
+                continue
+            # Key material never contains tag characters, and OpenVPN may end
+            # a block on a line this filter would not; such lines and overlong
+            # ones (split by OpenVPN's line buffer) are dropped.
+            if "<" in stripped or ">" in stripped or len(raw) > MAX_OVPN_LINE:
+                continue
+            cleaned.append(stripped)
             continue
 
-        if stripped.startswith("<") and stripped.endswith(">") and not stripped.startswith("</"):
+        if len(raw) > MAX_OVPN_LINE:
+            continue
+
+        if stripped.startswith("<"):
+            if (
+                not stripped.endswith(">")
+                or stripped.startswith("</")
+                or any(ch in stripped for ch in _TAG_FORBIDDEN)
+            ):
+                continue
             tag = stripped[1:-1].strip().lower()
             if tag not in ALLOWED_INLINE_BLOCKS:
                 skip_inline = tag
                 continue
             in_inline = tag
-            cleaned.append(raw)
+            cleaned.append(f"<{{tag}}>")
             continue
 
         if not stripped or stripped.startswith("#") or stripped.startswith(";"):
             continue
 
-        directive = stripped.split()[0].lower()
+        tokens = stripped.split()
+        # OpenVPN strips a leading "--" from config directives, so "--up x"
+        # is "up x": only plain option names are passed through.
+        if not _DIRECTIVE_RE.fullmatch(tokens[0]):
+            continue
+        directive = tokens[0].lower()
         if directive in DANGEROUS_OVPN_DIRECTIVES:
+            continue
+        if directive in PROXY_DIRECTIVES:
+            # host and port only: a third argument names a credentials file
+            # that root would read and send to the proxy.
+            if len(tokens) < 3:
+                continue
+            cleaned.append(" ".join(tokens[:3]))
             continue
         if directive == "dns-updown" and " ".join(stripped.lower().split()) != "dns-updown disable":
             continue
