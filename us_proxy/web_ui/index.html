@@ -2,149 +2,198 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="FreeVPN">
+  <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#0b1017">
   <title>FreeVPN</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <link rel="stylesheet" href="/style.css?v=2.7.0">
+  <script src="/static/theme.js?v=3.0.0"></script>
+  <link rel="stylesheet" href="/style.css?v=3.0.0">
 </head>
 <body>
+  <div class="sr-only" id="liveRegion" role="status" aria-live="polite" aria-atomic="true"></div>
+
   <div class="app">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-icon" id="brandIcon">
+        <span class="brand-icon" id="brandIcon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
           </svg>
         </span>
-        <span class="brand-name">FreeVPN</span>
-        <span class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">Unprotected</span></span>
+        <h1 class="brand-name">FreeVPN</h1>
+        <span class="status-pill" id="statusPill"><span class="dot" aria-hidden="true"></span><span id="statusText" data-i18n="status.unprotected">Unprotected</span></span>
       </div>
       <div class="top-actions">
-        <button class="icon-btn accent" id="setupBtn" title="Connect your phone">Phone</button>
-        <button class="icon-btn" id="refreshBtn" title="Refresh" aria-label="Refresh">↻</button>
+        <button class="icon-btn accent" id="setupBtn" type="button" title="Connect your phone" data-i18n="top.phone" data-i18n-title="top.phoneTitle">Phone</button>
+        <button class="icon-btn round" id="settingsBtn" type="button" title="Settings" aria-label="Settings" data-i18n-title="top.settings" data-i18n-aria-label="top.settings">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+        <button class="icon-btn round" id="refreshBtn" type="button" title="Refresh" aria-label="Refresh" data-i18n-title="top.refresh" data-i18n-aria-label="top.refresh"><span aria-hidden="true">↻</span></button>
       </div>
     </header>
 
-    <main class="content">
-      <section class="card hero-card">
+    <div class="offline-banner" id="offlineBanner" role="status" hidden>
+      <span class="dot" aria-hidden="true"></span>
+      <span id="offlineText" data-i18n="net.offline">You are offline. Showing the last saved view.</span>
+    </div>
+
+    <main class="content" id="main">
+      <section class="card hero-card" aria-label="VPN status">
         <div class="hero-row">
-          <button class="power-btn" id="powerBtn" aria-label="Toggle VPN">
-            <svg class="power-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+          <button class="power-btn" id="powerBtn" type="button" aria-label="Connect or disconnect VPN" aria-pressed="false">
+            <svg class="power-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
               <line x1="12" y1="2" x2="12" y2="12"/>
             </svg>
-            <span class="spinner" id="powerSpinner" hidden></span>
+            <span class="spinner" id="powerSpinner" hidden aria-hidden="true"></span>
           </button>
 
           <div class="hero-info">
             <div class="hero-title-row">
-              <span class="flag" id="activeFlag">🇺🇸</span>
+              <span class="flag" id="activeFlag" aria-hidden="true">🇺🇸</span>
               <span class="country-name" id="activeCountry">United States</span>
               <button class="provider-badge" id="activeProvider" type="button">⚡ Auto (Fastest)</button>
             </div>
-            <div class="hero-sub" id="activeSubtitle">Ready to connect</div>
+            <div class="hero-sub" id="activeSubtitle" data-i18n="hero.ready">Ready to connect</div>
           </div>
         </div>
 
         <div class="divider"></div>
 
         <div class="ip-row">
-          <span class="ip-label" id="ipLabel">Status</span>
-          <span class="ip-value" id="ipValue">Not connected</span>
-          <button class="chip-btn" id="copyIpBtn" hidden>Copy</button>
+          <span class="ip-label" id="ipLabel" data-i18n="hero.status">Status</span>
+          <span class="ip-value" id="ipValue" data-i18n="hero.notConnected">Not connected</span>
+          <button class="chip-btn" id="copyIpBtn" type="button" hidden data-i18n="btn.copy">Copy</button>
           <span class="spacer"></span>
-          <button class="chip-btn" id="rotateBtn" title="Rotate to the next fastest provider" hidden>↻ Rotate</button>
+          <button class="chip-btn" id="rotateBtn" type="button" title="Rotate to the next fastest provider" hidden data-i18n="btn.rotate">↻ Rotate</button>
         </div>
 
-        <div class="device-notice" id="deviceNotice" hidden></div>
+        <button class="device-notice" id="deviceNotice" type="button" hidden></button>
 
-        <div class="error-banner" id="errorBanner" hidden>
+        <div class="error-banner" id="errorBanner" role="alert" hidden>
           <span id="errorText"></span>
-          <button class="close-x" id="dismissErrorBtn" aria-label="Dismiss">✕</button>
+          <button class="close-x" id="dismissErrorBtn" type="button" aria-label="Dismiss" data-i18n-aria-label="btn.dismiss">✕</button>
         </div>
       </section>
 
-      <section class="card quickstart-card" id="quickStart" hidden>
+      <section class="card fav-strip-card" id="favStrip" aria-labelledby="favStripTitle" hidden>
+        <h2 class="section-title" id="favStripTitle" data-i18n="list.favorites">Favorites</h2>
+        <div class="fav-strip" id="favStripList" role="list"></div>
+      </section>
+
+      <section class="card quickstart-card" id="quickStart" aria-labelledby="quickStartTitle" hidden>
         <div class="quickstart-head">
           <div>
-            <div class="quickstart-title">Connect your phone (no Tailscale)</div>
-            <div class="quickstart-sub">iPhone &amp; Android · works on 4G/5G and any Wi-Fi</div>
+            <h2 class="quickstart-title" id="quickStartTitle" data-i18n="qs.title">Connect your phone (no Tailscale)</h2>
+            <div class="quickstart-sub" data-i18n="qs.sub">iPhone &amp; Android · works on 4G/5G and any Wi-Fi</div>
           </div>
-          <button class="close-x" id="dismissQuickStartBtn" aria-label="Hide">✕</button>
+          <button class="close-x" id="dismissQuickStartBtn" type="button" aria-label="Dismiss" data-i18n-aria-label="btn.dismiss">✕</button>
         </div>
         <ol class="quickstart-steps">
-          <li>Install a free app: Hiddify, Streisand, sing-box or v2rayNG.</li>
-          <li>Tap <strong>Open in app</strong> to import FreeVPN, then turn it ON once.</li>
-          <li>Switch countries right here anytime.</li>
+          <li data-i18n="qs.step1">Install a free app: Hiddify, Streisand, sing-box or v2rayNG.</li>
+          <li data-i18n="qs.step2">Tap Open in app to import FreeVPN, then turn it ON once.</li>
+          <li data-i18n="qs.step3">Switch countries right here anytime.</li>
         </ol>
-        <button class="primary-btn" id="quickStartBtn" type="button">Set up in 2 taps</button>
+        <button class="primary-btn" id="quickStartBtn" type="button" data-i18n="qs.cta">Set up in 2 taps</button>
       </section>
 
-      <section class="card telemetry-card">
+      <section class="card telemetry-card" aria-label="Traffic">
         <div class="telemetry-top">
           <div class="speeds">
-            <span class="speed down">↓ <strong id="downRate">0 B/s</strong></span>
-            <span class="speed up">↑ <strong id="upRate">0 B/s</strong></span>
+            <span class="speed down"><span aria-hidden="true">↓</span> <strong id="downRate">0 B/s</strong></span>
+            <span class="speed up"><span aria-hidden="true">↑</span> <strong id="upRate">0 B/s</strong></span>
           </div>
-          <button class="chip-btn" id="speedTestBtn">Speed Test</button>
+          <button class="chip-btn" id="speedTestBtn" type="button" data-i18n="tele.speedTest">Speed Test</button>
         </div>
 
-        <canvas id="sparkline" width="320" height="54"></canvas>
+        <canvas id="sparkline" width="320" height="54" aria-hidden="true"></canvas>
 
         <div class="telemetry-grid">
           <span class="pill" id="totalsPill">↓ 0 B / ↑ 0 B</span>
-          <span class="pill" id="pingPill">Ping --</span>
-          <span class="pill" id="ksPill">Kill Switch ON</span>
-          <button class="pill pill-btn" id="wgPill" type="button">Set Up Phone</button>
+          <span class="pill" id="pingPill" data-i18n="tele.pingNone">Ping --</span>
+          <span class="pill" id="ksPill" data-i18n="tele.ksOn">Kill Switch ON</span>
+          <button class="pill pill-btn" id="wgPill" type="button" data-i18n="tele.setupPhone">Set Up Phone</button>
         </div>
-        <div class="speedtest-line" id="speedTestLine" hidden></div>
+        <div class="speedtest-line" id="speedTestLine" aria-live="polite" hidden></div>
       </section>
 
-      <section class="card picker-card">
+      <nav class="card tools-card" id="toolsCard" aria-label="Tools">
+        <button class="tool-tile" id="devicesTile" type="button" hidden>
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+          </span>
+          <span class="tool-text"><span class="tool-name" data-i18n="tools.devices">Devices</span><span class="tool-sub" id="devicesTileSub"></span></span>
+        </button>
+        <button class="tool-tile" id="historyTile" type="button" hidden>
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="20" x2="6" y2="12"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="18" y1="20" x2="18" y2="9"/></svg>
+          </span>
+          <span class="tool-text"><span class="tool-name" data-i18n="tools.history">History</span><span class="tool-sub" id="historyTileSub"></span></span>
+        </button>
+        <button class="tool-tile" id="diagTile" type="button" hidden>
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          </span>
+          <span class="tool-text"><span class="tool-name" data-i18n="tools.diagnostics">Diagnostics</span><span class="tool-sub" data-i18n="tools.diagSub">Leak test &amp; checks</span></span>
+        </button>
+        <button class="tool-tile" id="settingsTile" type="button">
+          <span class="tool-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          </span>
+          <span class="tool-text"><span class="tool-name" data-i18n="tools.settings">Settings</span><span class="tool-sub" data-i18n="tools.settingsSub">Theme, language, schedule</span></span>
+        </button>
+      </nav>
+
+      <section class="card picker-card" aria-label="Countries">
         <div class="search-wrap">
-          <input id="searchInput" type="search" placeholder="Search country, code, or provider..." autocomplete="off">
-          <button class="chip-btn ping-btn" id="pingBtn" type="button" title="Measure latency to each provider">Ping</button>
+          <label class="sr-only" for="searchInput" data-i18n="search.label">Search countries</label>
+          <input id="searchInput" type="search" placeholder="Search country, code, or provider..." autocomplete="off" data-i18n-placeholder="search.placeholder" aria-keyshortcuts="/">
+          <button class="chip-btn ping-btn" id="pingBtn" type="button" title="Measure latency to each provider" data-i18n="search.ping">Ping</button>
         </div>
 
-        <div class="provider-pills" id="providerPills"></div>
+        <div class="provider-pills" id="providerPills" role="group" aria-label="Provider filter"></div>
 
         <div class="country-list" id="countryList">
-          <div class="empty-msg">Loading regions...</div>
+          <div class="empty-msg" data-i18n="list.loading">Loading regions...</div>
         </div>
       </section>
     </main>
 
     <footer class="bottombar">
       <label class="toggle-wrap">
-        <input type="checkbox" id="killSwitchToggle" checked>
-        <span class="toggle-track"><span class="toggle-thumb"></span></span>
-        <span class="toggle-label">Kill Switch</span>
+        <input type="checkbox" id="killSwitchToggle" role="switch" checked>
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+        <span class="toggle-label" data-i18n="foot.killSwitch">Kill Switch</span>
       </label>
-      <button class="setup-link" id="footerSetupBtn">Phone Setup</button>
+      <button class="setup-link" id="footerSetupBtn" type="button" data-i18n="foot.phoneSetup">Phone Setup</button>
     </footer>
   </div>
 
   <div class="modal-backdrop" id="setupModal" hidden>
-    <div class="modal-sheet">
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="setupTitle">
       <div class="modal-header">
-        <h2>Phone Setup</h2>
-        <button class="close-x" id="closeSetupBtn" aria-label="Close">✕</button>
+        <h2 id="setupTitle" data-i18n="foot.phoneSetup">Phone Setup</h2>
+        <button class="close-x" id="closeSetupBtn" type="button" aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
       </div>
       <div class="modal-body">
-        <div class="setup-tabs three">
-          <button class="tab-btn active" data-tab="tunnel" type="button">Quick Tunnel<span class="tab-tag">Best</span></button>
-          <button class="tab-btn" data-tab="ovpn" type="button">Direct OpenVPN</button>
-          <button class="tab-btn" data-tab="wireguard" type="button">WireGuard</button>
+        <div class="setup-tabs three" role="tablist">
+          <button class="tab-btn active" data-tab="tunnel" type="button" role="tab" aria-selected="true">Quick Tunnel<span class="tab-tag">Best</span></button>
+          <button class="tab-btn" data-tab="ovpn" type="button" role="tab" aria-selected="false">Direct OpenVPN</button>
+          <button class="tab-btn" data-tab="wireguard" type="button" role="tab" aria-selected="false">WireGuard</button>
         </div>
 
-        <div id="panelTunnel" class="setup-panel">
-          <div class="wg-live-banner" id="tunnelLiveBanner">Ready — works anywhere, no Tailscale</div>
+        <div id="panelTunnel" class="setup-panel" role="tabpanel">
+          <div class="wg-live-banner" id="tunnelLiveBanner" aria-live="polite">Ready — works anywhere, no Tailscale</div>
 
           <div class="addr-row">
             <span class="addr-label">Server</span>
@@ -156,6 +205,7 @@
             your public URL (e.g. Cloudflare Tunnel) or set <code>FREEVPN_PUBLIC_URL</code> to use it on 4G/5G.
           </div>
           <div class="custom-endpoint" id="originEditor" hidden>
+            <label class="sr-only" for="originInput">Public URL</label>
             <input id="originInput" type="url" placeholder="https://vpn.example.com" autocomplete="off">
             <button class="chip-btn" id="applyOriginBtn" type="button">Update</button>
           </div>
@@ -178,32 +228,32 @@
           </div>
           <div class="modal-actions">
             <button class="secondary-btn" id="copyVlessBtn" type="button">Copy Link</button>
-            <button class="secondary-btn" id="toggleTunnelQrBtn" type="button">Show QR Code</button>
+            <button class="secondary-btn" id="toggleTunnelQrBtn" type="button" aria-expanded="false" aria-controls="tunnelQrBox">Show QR Code</button>
           </div>
-          <div class="qr-box" id="tunnelQrBox" hidden></div>
+          <div class="qr-box" id="tunnelQrBox" role="img" aria-label="Quick Tunnel QR code" hidden></div>
 
           <div class="step-title"><span class="step-num">3</span>Turn it ON once, then switch countries right here in FreeVPN anytime.</div>
         </div>
 
-        <div id="panelOvpn" class="setup-panel" hidden>
+        <div id="panelOvpn" class="setup-panel" role="tabpanel" hidden>
           <p class="hint">Connect straight to a free relay with <strong>OpenVPN Connect</strong>. No home server in the path.</p>
           <div class="addr-row">
-            <span class="addr-label">Country</span>
+            <label class="addr-label" for="ovpnCountrySelect">Country</label>
             <select id="ovpnCountrySelect" class="select-input"></select>
           </div>
-          <div class="wg-live-banner" id="ovpnLoginBanner">Preparing profile...</div>
+          <div class="wg-live-banner" id="ovpnLoginBanner" aria-live="polite">Preparing profile...</div>
           <div class="modal-actions">
             <a class="primary-btn" id="downloadOvpnBtn" href="#">Download .ovpn</a>
           </div>
-          <div class="qr-box" id="ovpnQrBox"><div class="empty-msg">Generating QR code...</div></div>
+          <div class="qr-box" id="ovpnQrBox" role="img" aria-label="OpenVPN profile QR code"><div class="empty-msg">Generating QR code...</div></div>
           <ol class="steps">
             <li>Install the free <strong>OpenVPN Connect</strong> app (App Store / Google Play).</li>
             <li>Tap <strong>Download .ovpn</strong> on the phone (or scan the QR), open it in OpenVPN Connect, then tap <strong>Connect</strong>.</li>
           </ol>
         </div>
 
-        <div id="panelWireguard" class="setup-panel" hidden>
-          <div class="wg-live-banner" id="wgLiveBanner">Waiting for WireGuard handshake...</div>
+        <div id="panelWireguard" class="setup-panel" role="tabpanel" hidden>
+          <div class="wg-live-banner" id="wgLiveBanner" aria-live="polite">Waiting for WireGuard handshake...</div>
 
           <ol class="steps">
             <li>Install the free <strong>WireGuard</strong> app.</li>
@@ -213,17 +263,18 @@
           <div class="preset-row" id="endpointPresets"></div>
 
           <div class="custom-endpoint">
+            <label class="sr-only" for="customEndpointInput">WireGuard endpoint</label>
             <input id="customEndpointInput" type="text" placeholder="host:51820 (e.g. 192.168.18.57:51820)">
-            <button class="chip-btn" id="applyEndpointBtn">Update QR</button>
+            <button class="chip-btn" id="applyEndpointBtn" type="button">Update QR</button>
           </div>
 
-          <div class="qr-box" id="qrBox">
+          <div class="qr-box" id="qrBox" role="img" aria-label="WireGuard QR code">
             <div class="empty-msg">Generating QR code...</div>
           </div>
 
           <div class="modal-actions">
             <a class="primary-btn" id="downloadConfBtn" href="/api/wireguard/config?download=1">Download .conf</a>
-            <button class="secondary-btn" id="copyConfBtn">Copy Config</button>
+            <button class="secondary-btn" id="copyConfBtn" type="button">Copy Config</button>
           </div>
         </div>
 
@@ -251,16 +302,177 @@
     </div>
   </div>
 
+  <!-- Devices -->
+  <div class="modal-backdrop" id="devicesSheet" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="devicesTitle">
+      <div class="modal-header">
+        <h2 id="devicesTitle" data-i18n="dev.title">Devices</h2>
+        <button class="close-x" type="button" data-close aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
+      </div>
+      <div class="modal-body">
+        <form class="inline-form" id="addDeviceForm">
+          <label class="sr-only" for="newDeviceName" data-i18n="dev.nameLabel">Device name</label>
+          <input id="newDeviceName" type="text" maxlength="32" autocomplete="off" required
+                 placeholder="Device name, e.g. Mom's iPhone" data-i18n-placeholder="dev.namePlaceholder">
+          <button class="primary-btn" type="submit" id="addDeviceBtn" data-i18n="dev.add">Add device</button>
+        </form>
+        <div class="new-device" id="newDeviceResult" hidden>
+          <div class="wg-live-banner connected" id="newDeviceBanner" role="status"></div>
+          <div class="qr-box" id="newDeviceQr" role="img" aria-label="WireGuard QR code"></div>
+          <div class="modal-actions">
+            <a class="primary-btn" id="newDeviceDownload" href="#" download="freevpn.conf" data-i18n="btn.download">Download .conf</a>
+            <button class="secondary-btn" id="newDeviceCopy" type="button" data-i18n="btn.copyConfig">Copy Config</button>
+          </div>
+        </div>
+        <div class="error-inline" id="devicesError" role="alert" hidden></div>
+        <ul class="item-list" id="deviceList" aria-busy="false"></ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- History & usage -->
+  <div class="modal-backdrop" id="historySheet" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+      <div class="modal-header">
+        <h2 id="historyTitle" data-i18n="hist.title">History &amp; Usage</h2>
+        <button class="close-x" type="button" data-close aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
+      </div>
+      <div class="modal-body">
+        <section id="usageSection" hidden>
+          <div class="stat-grid">
+            <div class="stat"><span class="stat-label" data-i18n="hist.today">Today</span><span class="stat-value" id="usageToday">--</span></div>
+            <div class="stat"><span class="stat-label" data-i18n="hist.month">This month</span><span class="stat-value" id="usageMonth">--</span></div>
+          </div>
+          <h3 class="section-title" data-i18n="hist.last30">Last 30 days</h3>
+          <div class="usage-chart" id="usageChart"></div>
+        </section>
+        <section id="historySection" hidden>
+          <div class="section-head">
+            <h3 class="section-title" data-i18n="hist.sessions">Sessions</h3>
+            <button class="chip-btn danger" id="clearHistoryBtn" type="button" data-i18n="hist.clear">Clear history</button>
+          </div>
+          <div class="confirm-row" id="clearHistoryConfirm" hidden>
+            <span data-i18n="hist.clearConfirm">Delete all session history?</span>
+            <button class="chip-btn danger" id="clearHistoryYes" type="button" data-i18n="btn.remove">Remove</button>
+            <button class="chip-btn" id="clearHistoryNo" type="button" data-i18n="btn.cancel">Cancel</button>
+          </div>
+          <div class="hint" id="historyTotals"></div>
+          <ul class="item-list" id="historyList"></ul>
+        </section>
+        <div class="error-inline" id="historyError" role="alert" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Diagnostics -->
+  <div class="modal-backdrop" id="diagSheet" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="diagTitle">
+      <div class="modal-header">
+        <h2 id="diagTitle" data-i18n="diag.title">Diagnostics</h2>
+        <button class="close-x" type="button" data-close aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-actions">
+          <button class="primary-btn" id="leakTestBtn" type="button" data-i18n="diag.leak">Run leak test</button>
+          <button class="secondary-btn" id="diagRefreshBtn" type="button" data-i18n="diag.recheck">Re-run checks</button>
+        </div>
+        <div class="leak-result" id="leakResult" aria-live="polite" hidden></div>
+        <ul class="item-list" id="diagList" aria-busy="false"></ul>
+        <div class="error-inline" id="diagError" role="alert" hidden></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings -->
+  <div class="modal-backdrop" id="settingsSheet" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-header">
+        <h2 id="settingsTitle" data-i18n="set.title">Settings</h2>
+        <button class="close-x" type="button" data-close aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
+      </div>
+      <div class="modal-body">
+        <h3 class="section-title" data-i18n="set.appearance">Appearance</h3>
+        <fieldset class="field-row">
+          <legend class="field-label" data-i18n="set.theme">Theme</legend>
+          <div class="segmented" id="themeChoice">
+            <label><input type="radio" name="theme" value="system"><span data-i18n="set.system">System</span></label>
+            <label><input type="radio" name="theme" value="light"><span data-i18n="set.light">Light</span></label>
+            <label><input type="radio" name="theme" value="dark"><span data-i18n="set.dark">Dark</span></label>
+          </div>
+        </fieldset>
+        <div class="field-row">
+          <label class="field-label" for="langSelect" data-i18n="set.language">Language</label>
+          <select id="langSelect" class="select-input"></select>
+        </div>
+
+        <form id="scheduleForm" hidden>
+          <h3 class="section-title" data-i18n="set.schedule">Schedule</h3>
+          <div class="field-row">
+            <label class="field-label" for="autoRotateSelect" data-i18n="set.autoRotate">Auto-rotate</label>
+            <select id="autoRotateSelect" class="select-input"></select>
+          </div>
+          <div class="field-row">
+            <label class="check-row"><input type="checkbox" id="autoConnectToggle"><span data-i18n="set.autoConnect">Auto-connect on start</span></label>
+          </div>
+          <div class="field-grid" id="autoConnectFields">
+            <label class="field-label" for="autoConnectCountry" data-i18n="set.country">Country</label>
+            <select id="autoConnectCountry" class="select-input"></select>
+            <label class="field-label" for="autoConnectProvider" data-i18n="set.provider">Provider</label>
+            <select id="autoConnectProvider" class="select-input"></select>
+          </div>
+          <div class="field-row">
+            <label class="check-row"><input type="checkbox" id="quietToggle"><span data-i18n="set.quietHours">Quiet hours (pause rotation)</span></label>
+          </div>
+          <div class="field-grid" id="quietFields">
+            <label class="field-label" for="quietStart" data-i18n="set.start">Start</label>
+            <input id="quietStart" type="time" class="select-input" value="23:00">
+            <label class="field-label" for="quietEnd" data-i18n="set.end">End</label>
+            <input id="quietEnd" type="time" class="select-input" value="07:00">
+          </div>
+          <div class="modal-actions">
+            <button class="primary-btn" type="submit" id="saveScheduleBtn" data-i18n="btn.save">Save</button>
+          </div>
+          <div class="hint" id="scheduleStatus" role="status"></div>
+        </form>
+
+        <div class="modal-actions">
+          <button class="secondary-btn" id="openHelpBtn" type="button" data-i18n="set.shortcuts">Keyboard shortcuts</button>
+        </div>
+        <p class="settings-footer" id="appVersion" hidden></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard shortcuts -->
+  <div class="modal-backdrop center" id="helpSheet" hidden>
+    <div class="token-card" role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+      <div class="modal-header">
+        <h2 id="helpTitle" data-i18n="help.title">Keyboard shortcuts</h2>
+        <button class="close-x" type="button" data-close aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
+      </div>
+      <dl class="shortcut-list">
+        <div><dt><kbd>c</kbd></dt><dd data-i18n="help.connect">Connect or disconnect</dd></div>
+        <div><dt><kbd>r</kbd></dt><dd data-i18n="help.rotate">Rotate server</dd></div>
+        <div><dt><kbd>/</kbd></dt><dd data-i18n="help.search">Search countries</dd></div>
+        <div><dt><kbd>?</kbd></dt><dd data-i18n="help.help">Show this help</dd></div>
+        <div><dt><kbd>Esc</kbd></dt><dd data-i18n="help.close">Close a sheet</dd></div>
+      </dl>
+    </div>
+  </div>
+
   <div class="modal-backdrop center" id="tokenModal" hidden>
-    <form class="token-card" id="tokenForm">
-      <h2>Unlock FreeVPN</h2>
+    <form class="token-card" id="tokenForm" role="dialog" aria-modal="true" aria-labelledby="tokenTitle">
+      <h2 id="tokenTitle" data-i18n="token.title">Unlock FreeVPN</h2>
       <p class="hint">This gateway needs its access token (<code>FREEVPN_TOKEN</code>). It is saved on this device only.</p>
-      <input id="tokenInput" type="password" placeholder="Gateway token" autocomplete="current-password" required>
-      <div class="token-error" id="tokenError" hidden>That token was rejected.</div>
-      <button class="primary-btn" type="submit">Unlock</button>
+      <label class="sr-only" for="tokenInput" data-i18n="token.placeholder">Gateway token</label>
+      <input id="tokenInput" type="password" placeholder="Gateway token" autocomplete="current-password" required data-i18n-placeholder="token.placeholder">
+      <div class="token-error" id="tokenError" role="alert" hidden data-i18n="token.rejected">That token was rejected.</div>
+      <button class="primary-btn" type="submit" data-i18n="token.unlock">Unlock</button>
     </form>
   </div>
 
-  <script src="/app.js?v=2.7.0"></script>
+  <script src="/static/i18n.js?v=3.0.0"></script>
+  <script src="/app.js?v=3.0.0"></script>
+  <script src="/static/sheets.js?v=3.0.0"></script>
 </body>
 </html>
