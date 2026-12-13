@@ -1,11 +1,18 @@
 {
+  "id": "/",
   "name": "FreeVPN",
   "short_name": "FreeVPN",
   "description": "Self-hosted multi-country VPN gateway for iPhone & Android (Quick Tunnel, OpenVPN, WireGuard)",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
+  "orientation": "portrait",
   "background_color": "#0b1017",
   "theme_color": "#0b1017",
+  "categories": [
+    "utilities",
+    "productivity"
+  ],
   "icons": [
     {
       "src": "/icon.svg",

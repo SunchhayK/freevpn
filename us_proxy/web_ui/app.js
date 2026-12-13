@@ -9,6 +9,10 @@
   const POLL_BUSY_MS = 1000;
   const TRANSITION_TIMEOUT_MS = 120000;
 
+  // static/i18n.js loads first; fall back to raw keys if it failed to load.
+  const I18N = window.FreeVPNI18n || { t: (k) => k, apply() {}, lang: () => "en", languages: [] };
+  const t = (key, vars) => I18N.t(key, vars);
+
   function readStore(key, fallback) {
     try {
       const v = localStorage.getItem(key);
@@ -22,6 +26,14 @@
       if (value === null || value === undefined || value === "") localStorage.removeItem(key);
       else localStorage.setItem(key, value);
     } catch (_) {}
+  }
+  function readJson(key, fallback) {
+    try {
+      const v = JSON.parse(readStore(key, ""));
+      return Array.isArray(fallback) ? (Array.isArray(v) ? v : fallback) : (v || fallback);
+    } catch (_) {
+      return fallback;
+    }
   }
 
   const state = {
@@ -37,7 +49,12 @@
     expandedCountry: null,
     search: "",
     action: null,
-    favorites: new Set(JSON.parse(readStore("freevpn_favs", "[]"))),
+    favorites: new Set(readJson("freevpn_favs", [])),
+    // [{country, provider, label}] from /api/favorites, or built from the
+    // local set when the gateway has no favorites endpoint.
+    favoriteItems: [],
+    favoritesRemote: false,
+    lastAnnounced: "",
     token: readStore("freevpn_token", ""),
     quickStartDismissed: readStore("freevpn_qs_dismissed", "") === "1",
     tunnelOrigin: readStore("freevpn_tunnel_origin", ""),
@@ -140,11 +157,93 @@
     return data;
   }
 
+  // For endpoints newer gateways add: resolves to null on 404 (feature absent)
+  // so callers can hide that feature; otherwise behaves like api().
+  async function apiOptional(path, options = {}) {
+    const headers = { "Content-Type": "application/json" };
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+    const res = await fetch(path, { cache: "no-store", ...options, headers });
+    if (res.status === 404 || res.status === 405 || res.status === 501) return null;
+    if (res.status === 401) {
+      showTokenModal(Boolean(state.token));
+      throw new UnauthorizedError("Gateway token required");
+    }
+    let data;
+    try {
+      data = await res.json();
+    } catch (_) {
+      throw new Error("Request failed: " + res.status);
+    }
+    if (!res.ok && !data.error) throw new Error("Request failed: " + res.status);
+    return data;
+  }
+
+  // Screen-reader announcement through the polite live region.
+  function announce(msg) {
+    const region = $("liveRegion");
+    if (!region || !msg) return;
+    region.textContent = "";
+    setTimeout(() => { region.textContent = msg; }, 30);
+  }
+
+  // Bottom sheets and dialogs: .modal-backdrop elements toggled by `hidden`.
+  // A stack keeps Esc and focus return correct when one sheet opens another.
+  const sheetStack = [];
+
+  function openSheet(id, { focus = null, locked = false } = {}) {
+    const el = $(id);
+    if (!el) return;
+    const idx = sheetStack.findIndex((s) => s.id === id);
+    if (idx >= 0) sheetStack.splice(idx, 1);
+    sheetStack.push({ id, locked, returnTo: document.activeElement });
+    el.hidden = false;
+    document.body.classList.add("sheet-open");
+    const target = (focus && $(focus)) ||
+      el.querySelector("[data-autofocus]") ||
+      el.querySelector(".close-x, button, input, select, a[href]");
+    if (target) setTimeout(() => target.focus({ preventScroll: true }), 30);
+    document.dispatchEvent(new CustomEvent("freevpn:sheetopen", { detail: { id } }));
+  }
+
+  function closeSheet(id) {
+    const entry = id ? sheetStack.find((s) => s.id === id) : sheetStack[sheetStack.length - 1];
+    const el = $(id || (entry && entry.id));
+    if (el) el.hidden = true;
+    if (entry) {
+      sheetStack.splice(sheetStack.indexOf(entry), 1);
+      if (entry.returnTo && document.contains(entry.returnTo)) {
+        try { entry.returnTo.focus({ preventScroll: true }); } catch (_) {}
+      }
+    }
+    if (!document.querySelector(".modal-backdrop:not([hidden])")) {
+      document.body.classList.remove("sheet-open");
+    }
+    if (el) document.dispatchEvent(new CustomEvent("freevpn:sheetclose", { detail: { id: el.id } }));
+  }
+
+  // Esc target: the newest open sheet that the user may dismiss.
+  function topSheet() {
+    for (let i = sheetStack.length - 1; i >= 0; i--) {
+      const el = $(sheetStack[i].id);
+      if (el && !el.hidden) return sheetStack[i];
+    }
+    const open = Array.from(document.querySelectorAll(".modal-backdrop:not([hidden])"));
+    const last = open[open.length - 1];
+    return last ? { id: last.id, locked: last.id === "tokenModal" } : null;
+  }
+
+  document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+    backdrop.addEventListener("click", (e) => {
+      const entry = sheetStack.find((s) => s.id === backdrop.id);
+      if (entry && entry.locked) return;
+      if (e.target === backdrop || e.target.closest("[data-close]")) closeSheet(backdrop.id);
+    });
+  });
+
   function showTokenModal(rejected) {
     $("tokenError").hidden = !rejected;
     if (!$("tokenModal").hidden) return;
-    $("tokenModal").hidden = false;
-    setTimeout(() => $("tokenInput").focus(), 50);
+    openSheet("tokenModal", { focus: "tokenInput", locked: true });
   }
 
   function showError(msg) {
@@ -164,8 +263,10 @@
     const w = canvas.width;
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
+    const css = getComputedStyle(document.documentElement);
+    const cssVar = (name, fallback) => (css.getPropertyValue(name) || "").trim() || fallback;
 
-    ctx.strokeStyle = "rgba(148,163,184,0.12)";
+    ctx.strokeStyle = cssVar("--hairline", "rgba(148,163,184,0.12)");
     ctx.lineWidth = 1;
     for (let y = 14; y < h; y += 18) {
       ctx.beginPath();
@@ -197,8 +298,8 @@
       }
     }
 
-    plot("down", "#34d399", "rgba(52, 211, 153, 0.14)");
-    plot("up", "#22d3ee", null);
+    plot("down", cssVar("--emerald", "#34d399"), cssVar("--spark-fill", "rgba(52, 211, 153, 0.14)"));
+    plot("up", cssVar("--cyan", "#22d3ee"), null);
   }
 
   function renderStatus() {
@@ -225,18 +326,30 @@
     const visualState = busy ? "busy" : deviceBypassed ? "warn" : running ? "connected" : "";
     $("brandIcon").className = "brand-icon " + visualState;
     $("statusPill").className = "status-pill " + visualState;
-    $("statusText").textContent = isDisconnecting
-      ? "Disconnecting..."
+    const statusLabel = isDisconnecting
+      ? t("status.disconnecting")
       : isConnecting
-        ? "Connecting..."
+        ? t("status.connecting")
         : deviceBypassed
-          ? "Not on VPN"
+          ? t("status.notOnVpn")
           : running
-            ? "Protected"
-            : "Unprotected";
+            ? t("status.protected")
+            : t("status.unprotected");
+    $("statusText").textContent = statusLabel;
+    // Announce state changes once (not on every 2.5 s poll).
+    const spoken = running && !busy && !deviceBypassed
+      ? t("hero.connectedTo", { country: countryName })
+      : statusLabel;
+    if (spoken !== state.lastAnnounced) {
+      if (state.lastAnnounced) announce(spoken);
+      state.lastAnnounced = spoken;
+    }
 
     $("powerBtn").className = "power-btn " + visualState;
     $("powerBtn").disabled = busy;
+    $("powerBtn").setAttribute("aria-pressed", running ? "true" : "false");
+    $("powerBtn").setAttribute("aria-label", running ? t("hero.disconnect") : t("hero.connect"));
+    $("powerBtn").title = (running ? t("hero.disconnect") : t("hero.connect")) + " (c)";
     $("powerBtn").querySelector(".power-icon").hidden = busy;
     $("powerSpinner").hidden = !busy;
 
@@ -246,9 +359,9 @@
     const activeName = st.provider_name || providerLabel(st.provider);
     const badge = $("activeProvider");
     if (running) {
-      badge.textContent = autoMode ? `⚡ Auto · ${activeName}` : activeName;
+      badge.textContent = autoMode ? t("hero.autoWith", { provider: activeName }) : activeName;
     } else {
-      badge.textContent = autoMode ? "⚡ Auto (Fastest)" : providerLabel(state.selectedProvider);
+      badge.textContent = autoMode ? t("hero.autoFastest") : providerLabel(state.selectedProvider);
     }
     const canSwitchToAuto = running && !busy && !autoMode;
     badge.className = "provider-badge" + (autoMode ? " auto" : " pinned") + (canSwitchToAuto ? " switchable" : "");
@@ -263,36 +376,38 @@
       : "Rotate to the next fastest provider";
 
     if (isDisconnecting) {
-      $("activeSubtitle").textContent = st.status_detail || "Stopping VPN tunnel...";
+      $("activeSubtitle").textContent = st.status_detail || t("hero.stopping");
     } else if (isConnecting && st.status_detail) {
       $("activeSubtitle").textContent = st.status_detail;
     } else if (isConnecting) {
-      $("activeSubtitle").textContent = `Connecting to ${countryName}...`;
+      $("activeSubtitle").textContent = t("hero.connectingTo", { country: countryName });
     } else if (running) {
       const subParts = [st.city, st.hostname].filter(Boolean);
-      $("activeSubtitle").textContent = subParts.join(" · ") || st.server || "Connected";
+      $("activeSubtitle").textContent = subParts.join(" · ") || st.server || t("hero.connected");
     } else if (countryObj) {
-      const fastest = countryObj.best_provider ? ` · fastest ${providerLabel(countryObj.best_provider)}` : "";
+      const fastest = countryObj.best_provider
+        ? " · " + t("hero.fastest", { provider: providerLabel(countryObj.best_provider) })
+        : "";
       const ping = countryObj.best_ping_ms ? ` ${countryObj.best_ping_ms} ms` : "";
-      $("activeSubtitle").textContent = `${countryObj.servers} servers available${fastest}${ping}`;
+      $("activeSubtitle").textContent = t("hero.serversAvailable", { n: countryObj.servers }) + fastest + ping;
     } else {
-      $("activeSubtitle").textContent = "Ready to connect";
+      $("activeSubtitle").textContent = t("hero.ready");
     }
 
     const ipEl = $("ipValue");
     const noticeEl = $("deviceNotice");
     if (isDisconnecting) {
-      $("ipLabel").textContent = "Status";
-      ipEl.textContent = "Disconnecting...";
+      $("ipLabel").textContent = t("hero.status");
+      ipEl.textContent = t("status.disconnecting");
       ipEl.className = "ip-value";
       noticeEl.hidden = true;
     } else if (isConnecting) {
-      $("ipLabel").textContent = "Status";
-      ipEl.textContent = "Connecting...";
+      $("ipLabel").textContent = t("hero.status");
+      ipEl.textContent = t("status.connecting");
       ipEl.className = "ip-value";
       noticeEl.hidden = true;
     } else if (deviceBypassed) {
-      $("ipLabel").textContent = "Your IP";
+      $("ipLabel").textContent = t("hero.yourIp");
       ipEl.textContent = st.client_ip || "Not routed through VPN";
       ipEl.className = "ip-value mono";
       noticeEl.textContent =
@@ -300,13 +415,13 @@
         "not using it. Tap here for the 2-tap Phone Setup.";
       noticeEl.hidden = false;
     } else if (running && st.ip) {
-      $("ipLabel").textContent = "Public IP";
+      $("ipLabel").textContent = t("hero.publicIp");
       ipEl.textContent = st.ip;
       ipEl.className = "ip-value mono";
       noticeEl.hidden = true;
     } else {
-      $("ipLabel").textContent = "Status";
-      ipEl.textContent = running ? "Verifying..." : "Not connected";
+      $("ipLabel").textContent = t("hero.status");
+      ipEl.textContent = running ? t("hero.verifying") : t("hero.notConnected");
       ipEl.className = "ip-value";
       noticeEl.hidden = true;
     }
@@ -331,32 +446,32 @@
       state.lastBytesOut = bout;
       state.lastSampleAt = now;
       $("totalsPill").textContent = `↓ ${fmtBytes(bin)} / ↑ ${fmtBytes(bout)}`;
-      $("pingPill").textContent = st.ping_ms ? `Ping ${st.ping_ms} ms` : "Ping --";
+      $("pingPill").textContent = st.ping_ms ? t("tele.ping", { ms: st.ping_ms }) : t("tele.pingNone");
     } else {
       state.lastSampleAt = null;
       state.samples = [];
       $("downRate").textContent = "0 B/s";
       $("upRate").textContent = "0 B/s";
       $("totalsPill").textContent = "↓ 0 B / ↑ 0 B";
-      $("pingPill").textContent = "Ping --";
+      $("pingPill").textContent = t("tele.pingNone");
       drawSparkline();
     }
 
     const ks = st.killswitch !== false;
     $("killSwitchToggle").checked = ks;
-    $("ksPill").textContent = ks ? "Kill Switch ON" : "Kill Switch OFF";
+    $("ksPill").textContent = ks ? t("tele.ksOn") : t("tele.ksOff");
     $("ksPill").className = "pill" + (ks ? " ok" : "");
 
     const tunnelOn = Boolean(st.tunnel_connected);
     const wgConnected = Boolean(st.wg_peer_connected);
     const tsRunning = Boolean(st.ts_running);
     const pillText = tunnelOn
-      ? "Quick Tunnel: ON"
+      ? t("tele.tunnelOn")
       : wgConnected
-        ? "WireGuard: ON"
+        ? t("tele.wgOn")
         : tsRunning
-          ? "Tailscale: ON"
-          : "Set Up Phone";
+          ? t("tele.tsOn")
+          : t("tele.setupPhone");
     $("wgPill").textContent = pillText;
     $("wgPill").className = "pill pill-btn" + (tunnelOn || wgConnected || tsRunning ? " ok" : "");
 
@@ -372,19 +487,22 @@
     } else if (running) {
       showError("");
     }
+    renderFavStrip();
   }
 
   function renderProviders() {
     const container = $("providerPills");
     const total = state.providers.reduce((sum, p) => sum + (p.server_count || 0), 0);
     const items = [
-      { id: "all", label: total ? `⚡ Auto (All) ${total}` : "⚡ Auto (All)" },
+      { id: "all", label: total ? `${t("prov.autoAll")} ${total}` : t("prov.autoAll") },
       ...state.providers.map((p) => ({ id: p.id, label: `${p.name} ${p.server_count || 0}` })),
     ];
     container.innerHTML = "";
     items.forEach((item) => {
       const btn = document.createElement("button");
+      btn.type = "button";
       btn.className = "prov-pill" + (item.id === "all" ? " auto" : "") + (state.selectedProvider === item.id ? " active" : "");
+      btn.setAttribute("aria-pressed", state.selectedProvider === item.id ? "true" : "false");
       btn.textContent = item.label;
       btn.title = item.id === "all"
         ? "Auto: connect to the lowest-latency provider in each country"
@@ -396,6 +514,8 @@
         renderProviders();
         renderCountries();
         renderStatus();
+        const active = container.querySelector(".prov-pill.active");
+        if (active) active.focus();
         if (state.expandedCountry) loadServers(state.expandedCountry);
       };
       container.appendChild(btn);
@@ -493,23 +613,34 @@
     const filtered = visibleCountries();
 
     if (!filtered.length) {
-      list.innerHTML = '<div class="empty-msg">No matching countries</div>';
+      list.innerHTML = `<div class="empty-msg">${escapeHtml(t("list.empty"))}</div>`;
       return;
     }
 
-    const groups = {};
+    // Keep keyboard focus on the same control across re-renders.
+    const focused = document.activeElement;
+    const focusKey = focused && list.contains(focused) ? focused.dataset.focusKey : null;
+
+    // Rows may appear twice (Favorites and their region); key on the group too.
+    const groups = [];
     const favs = filtered.filter((c) => state.favorites.has(c.code));
-    if (favs.length) groups["Favorites"] = favs;
+    if (favs.length) groups.push({ key: "fav", label: t("list.favorites"), items: favs });
+    const byRegion = {};
     filtered.forEach((c) => {
       const reg = c.region || "Other";
-      if (!groups[reg]) groups[reg] = [];
-      groups[reg].push(c);
+      if (!byRegion[reg]) {
+        byRegion[reg] = { key: reg, label: reg, items: [] };
+        groups.push(byRegion[reg]);
+      }
+      byRegion[reg].items.push(c);
     });
 
     list.innerHTML = "";
-    Object.entries(groups).forEach(([region, items]) => {
+    groups.forEach(({ key: groupKey, label: region, items }) => {
       const hdr = document.createElement("div");
       hdr.className = "region-header";
+      hdr.setAttribute("role", "heading");
+      hdr.setAttribute("aria-level", "3");
       hdr.textContent = region;
       list.appendChild(hdr);
 
@@ -520,9 +651,20 @@
         // Tapping a country connects in Auto (lowest latency) mode unless a
         // single provider filter is selected at the top.
         row.onclick = () => connectCountry(c.code);
+        row.tabIndex = 0;
+        row.setAttribute("role", "button");
+        row.dataset.focusKey = `${groupKey}:${c.code}:row`;
+        row.onkeydown = (e) => {
+          if (e.target !== row || (e.key !== "Enter" && e.key !== " ")) return;
+          e.preventDefault();
+          connectCountry(c.code);
+        };
         row.title = state.selectedProvider === "all"
           ? `Connect to ${c.name} using the fastest provider`
           : `Connect to ${c.name} using ${providerLabel(state.selectedProvider)}`;
+        const pingText = c.best_ping_ms ? `, ${fmtPing(c.best_ping_ms)}` : "";
+        row.setAttribute("aria-label", t("list.connectTo", { country: c.name }) + pingText);
+        if (isSel) row.setAttribute("aria-current", "true");
 
         const details = countryProviderDetails(c);
         const fastestId = c.best_provider || (details[0] && details[0].best_ping_ms ? details[0].id : null);
@@ -546,21 +688,29 @@
           ${ping}
         `;
 
+        const isFav = state.favorites.has(c.code);
         const star = document.createElement("button");
-        star.className = "star-btn" + (state.favorites.has(c.code) ? " fav" : "");
-        star.textContent = state.favorites.has(c.code) ? "★" : "☆";
+        star.type = "button";
+        star.className = "star-btn" + (isFav ? " fav" : "");
+        star.textContent = isFav ? "★" : "☆";
+        star.dataset.focusKey = `${groupKey}:${c.code}:star`;
+        star.setAttribute("aria-pressed", isFav ? "true" : "false");
+        star.setAttribute("aria-label", t(isFav ? "fav.remove" : "fav.add", { country: c.name }));
+        star.title = star.getAttribute("aria-label");
         star.onclick = (e) => {
           e.stopPropagation();
-          if (state.favorites.has(c.code)) state.favorites.delete(c.code);
-          else state.favorites.add(c.code);
-          writeStore("freevpn_favs", JSON.stringify([...state.favorites]));
-          renderCountries();
+          toggleFavorite(c.code);
         };
 
+        const expanded = state.expandedCountry === c.code;
         const exp = document.createElement("button");
+        exp.type = "button";
         exp.className = "expand-btn";
-        exp.textContent = state.expandedCountry === c.code ? "⌄" : "›";
-        exp.title = `Choose a provider or server in ${c.name}`;
+        exp.textContent = expanded ? "⌄" : "›";
+        exp.title = t("list.expand", { country: c.name });
+        exp.dataset.focusKey = `${groupKey}:${c.code}:exp`;
+        exp.setAttribute("aria-label", exp.title);
+        exp.setAttribute("aria-expanded", expanded ? "true" : "false");
         exp.onclick = (e) => {
           e.stopPropagation();
           if (state.expandedCountry === c.code) {
@@ -609,6 +759,13 @@
                 ${rtt}
               `;
               item.onclick = () => connectCountry(c.code, s.provider, s.id);
+              item.tabIndex = 0;
+              item.setAttribute("role", "button");
+              item.onkeydown = (e) => {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                e.preventDefault();
+                connectCountry(c.code, s.provider, s.id);
+              };
               drawer.appendChild(item);
             });
           }
@@ -616,6 +773,14 @@
         }
       });
     });
+
+    if (focusKey) {
+      // The same country may have left the Favorites group; fall back to its region row.
+      const suffix = ":" + focusKey.split(":").slice(-2).join(":");
+      const again = list.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`) ||
+        [...list.querySelectorAll("[data-focus-key]")].find((el) => el.dataset.focusKey.endsWith(suffix));
+      if (again) again.focus({ preventScroll: true });
+    }
   }
 
   // Fold a per-country latency payload into the country list and drawer caches.
@@ -689,7 +854,7 @@
     visibleCountries().forEach((c) => add(c.code));
     state.pinging = true;
     $("pingBtn").disabled = true;
-    $("pingBtn").textContent = "Pinging...";
+    $("pingBtn").textContent = t("search.pinging");
     try {
       const res = await api("/api/probe", {
         method: "POST",
@@ -706,8 +871,127 @@
     } finally {
       state.pinging = false;
       $("pingBtn").disabled = false;
-      $("pingBtn").textContent = "Ping";
+      $("pingBtn").textContent = t("search.ping");
     }
+  }
+
+  // -- favorites ------------------------------------------------------------
+  // Newer gateways store favorites server-side (/api/favorites) so every phone
+  // shares them. Older ones 404 and we keep the per-device localStorage list.
+
+  function localFavoriteItems() {
+    return [...state.favorites].map((code) => ({ country: code, provider: null, label: "" }));
+  }
+
+  function applyFavoriteItems(items) {
+    state.favoriteItems = (items || [])
+      .filter((f) => f && f.country)
+      .map((f) => ({
+        country: String(f.country).toUpperCase(),
+        provider: f.provider || null,
+        label: f.label || "",
+      }));
+    state.favorites = new Set(state.favoriteItems.map((f) => f.country));
+  }
+
+  async function loadFavorites() {
+    let res = null;
+    try {
+      res = await apiOptional("/api/favorites");
+    } catch (err) {
+      if (err instanceof UnauthorizedError) return;
+    }
+    if (!res || !res.ok || !Array.isArray(res.favorites)) {
+      state.favoritesRemote = false;
+      state.favoriteItems = localFavoriteItems();
+      renderFavStrip(true);
+      return;
+    }
+    state.favoritesRemote = true;
+    const local = [...state.favorites];
+    applyFavoriteItems(res.favorites);
+    // One-time upload of favorites starred before the gateway supported them.
+    if (readStore("freevpn_favs_synced", "") !== "1") {
+      for (const code of local) {
+        if (state.favorites.has(code)) continue;
+        try {
+          const up = await api("/api/favorites", {
+            method: "POST",
+            body: JSON.stringify({ action: "add", country: code }),
+          });
+          if (up && up.ok && Array.isArray(up.favorites)) applyFavoriteItems(up.favorites);
+        } catch (_) {
+          break;
+        }
+      }
+      writeStore("freevpn_favs_synced", "1");
+    }
+    writeStore("freevpn_favs", JSON.stringify([...state.favorites]));
+    renderFavStrip(true);
+    renderCountries();
+  }
+
+  async function toggleFavorite(code, provider = null) {
+    const adding = !state.favorites.has(code);
+    if (!state.favoritesRemote) {
+      if (adding) state.favorites.add(code);
+      else state.favorites.delete(code);
+      writeStore("freevpn_favs", JSON.stringify([...state.favorites]));
+      state.favoriteItems = localFavoriteItems();
+      renderCountries();
+      renderFavStrip(true);
+      return;
+    }
+    const targets = adding
+      ? [{ country: code, provider }]
+      : state.favoriteItems.filter((f) => f.country === code);
+    try {
+      for (const fav of targets) {
+        const body = { action: adding ? "add" : "remove", country: fav.country };
+        if (fav.provider) body.provider = fav.provider;
+        const res = await api("/api/favorites", { method: "POST", body: JSON.stringify(body) });
+        if (res && res.ok && Array.isArray(res.favorites)) applyFavoriteItems(res.favorites);
+        else if (res && res.error) throw new Error(res.error);
+      }
+      writeStore("freevpn_favs", JSON.stringify([...state.favorites]));
+    } catch (err) {
+      if (!(err instanceof UnauthorizedError)) showError(err.message);
+    }
+    renderCountries();
+    renderFavStrip(true);
+  }
+
+  function renderFavStrip(force = false) {
+    const wrap = $("favStrip");
+    const list = $("favStripList");
+    if (!wrap || !list) return;
+    const items = state.favoriteItems;
+    const st = state.status;
+    const activeCode = st.running ? st.country : null;
+    const key = JSON.stringify([items, activeCode, Boolean(state.action), I18N.lang(), state.countries.length]);
+    if (!force && key === state.favStripKey) return;
+    state.favStripKey = key;
+    wrap.hidden = !items.length;
+    list.innerHTML = "";
+    items.forEach((f) => {
+      const c = state.countries.find((x) => x.code === f.country);
+      const name = f.label || (c && c.name) || f.country;
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.setAttribute("role", "listitem");
+      const active = activeCode === f.country &&
+        (!f.provider || (!isAutoMode(st) && st.provider === f.provider));
+      chip.className = "fav-chip" + (active ? " active" : "");
+      chip.disabled = Boolean(state.action);
+      const prov = f.provider ? `<span class="fav-prov">${escapeHtml(providerLabel(f.provider))}</span>` : "";
+      chip.innerHTML = `<span class="flag" aria-hidden="true">${flagOf(f.country)}</span>` +
+        `<span class="fav-name">${escapeHtml(name)}</span>${prov}`;
+      const label = f.provider ? `${name}, ${providerLabel(f.provider)}` : name;
+      chip.setAttribute("aria-label", t("fav.connect", { label }));
+      if (active) chip.setAttribute("aria-current", "true");
+      chip.onclick = () => connectCountry(f.country, f.provider || null);
+      list.appendChild(chip);
+    });
   }
 
   function sleep(ms) {
@@ -752,7 +1036,7 @@
       const settled = await waitForTransition();
       const st = state.status;
       if (st.error) showError(st.error);
-      else if (!settled) showError("The gateway is taking longer than usual. Check again in a moment.");
+      else if (!settled) showError(t("err.slow"));
       else if (Boolean(st.running) === expectRunning) showError("");
     } finally {
       state.action = null;
@@ -1039,6 +1323,7 @@
   function switchSetupTab(tab) {
     document.querySelectorAll(".setup-tabs .tab-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tab === tab);
+      btn.setAttribute("aria-selected", btn.dataset.tab === tab ? "true" : "false");
     });
     Object.entries(SETUP_PANELS).forEach(([key, id]) => { $(id).hidden = key !== tab; });
     if (tab === "tunnel") loadTunnelConfig();
@@ -1049,7 +1334,7 @@
   }
 
   function openSetup(tab = "tunnel") {
-    $("setupModal").hidden = false;
+    openSheet("setupModal", { focus: "closeSetupBtn" });
     switchSetupTab(tab);
   }
 
@@ -1113,10 +1398,7 @@
     }
   };
 
-  $("closeSetupBtn").onclick = () => { $("setupModal").hidden = true; };
-  $("setupModal").onclick = (e) => {
-    if (e.target === $("setupModal")) $("setupModal").hidden = true;
-  };
+  $("closeSetupBtn").onclick = () => closeSheet("setupModal");
   $("applyEndpointBtn").onclick = () => loadWireGuardConfig($("customEndpointInput").value.trim());
   $("copyConfBtn").onclick = () => copyText($("copyConfBtn"), state.wgConfigText, "Copy Config");
 
@@ -1126,9 +1408,44 @@
     if (!value) return;
     state.token = value;
     writeStore("freevpn_token", value);
-    $("tokenModal").hidden = true;
+    closeSheet("tokenModal");
     $("tokenInput").value = "";
     loadAll();
+  };
+
+  // Hooks for static/sheets.js (devices, history, diagnostics, settings).
+  window.FreeVPNApp = {
+    state,
+    t,
+    $,
+    api,
+    apiOptional,
+    UnauthorizedError,
+    withToken,
+    escapeHtml,
+    fmtBytes,
+    flagOf,
+    providerLabel,
+    announce,
+    showError,
+    copyText,
+    openSheet,
+    closeSheet,
+    topSheet,
+    openSetup,
+    loadAll,
+    rotate,
+    toggleConnection: () => {
+      if (state.action) return;
+      if (state.status.running) disconnect();
+      else connectCountry(state.selectedCountry);
+    },
+    rerender: () => {
+      renderStatus();
+      renderProviders();
+      renderCountries();
+      renderFavStrip(true);
+    },
   };
 
   document.addEventListener("visibilitychange", () => {
