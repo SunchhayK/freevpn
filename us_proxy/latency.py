@@ -36,6 +36,7 @@ __all__ = [
     "DEFAULT_CACHE_TTL",
     "DEFAULT_MAX_PER_PROVIDER",
     "DEFAULT_MAX_WORKERS",
+    "REPUTATION_TIE_MS",
     "PREFERRED_AUTO_PROVIDERS",
     "ProbeResult",
     "LatencyCache",
@@ -57,6 +58,9 @@ DEFAULT_PROBE_TIMEOUT = 1.5
 DEFAULT_CACHE_TTL = 90.0
 DEFAULT_MAX_PER_PROVIDER = 4
 DEFAULT_MAX_WORKERS = 16
+#: Width of the latency buckets inside which connect history breaks ties
+#: when ``rank_servers_by_latency(reputation=...)`` is enabled.
+REPUTATION_TIE_MS = 20
 PREFERRED_AUTO_PROVIDERS = ("riseup", "coopvpn")
 
 #: OpenVPN control-channel hard-reset header byte, client -> server, V2.
@@ -462,6 +466,7 @@ def rank_servers_by_latency(
     deprioritize_relays: Iterable[str] = (),
     deprioritize_providers: Iterable[str] = (),
     use_reported_ping: bool = True,
+    reputation: Any = None,
 ) -> List[Any]:
     """Order candidates: healthy, not-yet-rotated, then lowest latency first.
 
@@ -469,28 +474,65 @@ def rank_servers_by_latency(
     rotated provider (Auto only), latency tier, latency ms, provider preference
     (Auto only).  ``use_reported_ping=False`` ignores provider-reported pings
     so unmeasured relays fall back to provider preference alone.
+
+    ``reputation`` opts in to connect-history tiebreaking: ``True`` uses the
+    default :mod:`us_proxy.scoring` store, a ``ReputationStore`` uses that
+    store, ``False`` disables it, and ``None`` (default) enables it only when
+    ``US_PROXY_REPUTATION=1``.  Latencies are then compared in
+    :data:`REPUTATION_TIE_MS` buckets and a relay's success-rate lift over its
+    provider prior breaks ties inside a bucket (and among unmeasured relays,
+    ahead of provider preference).  Relays without history have a lift of 0,
+    so with no history the order is exactly the same as without it.
     """
     bad = set(bad_servers or ())
     dep_relays = set(deprioritize_relays or ())
     dep_provs = {str(p).lower() for p in (deprioritize_providers or ())}
     preferred = tuple(preferred_providers or ())
+    items = list(servers)
 
-    def key(srv: Any) -> Tuple[int, int, int, int, int, int]:
+    lifts: Dict[int, float] = {}
+    store = _resolve_reputation(reputation)
+    if store is not None:
+        try:
+            lifts = {id(srv): float(store.lift(srv)) for srv in items}
+        except Exception:
+            lifts = {}
+        if not any(lifts.values()):
+            lifts = {}
+
+    def key(srv: Any) -> Tuple[int, ...]:
         relay = _relay_key(srv)
         prov = _provider_of(srv)
         tier, ms = effective_latency(srv, _probe_for(srv, probes))
         if tier == 1 and not use_reported_ping:
             tier, ms = 2, _UNKNOWN_MS
-        return (
+        head = (
             1 if relay in bad else 0,
             1 if relay in dep_relays else 0,
             1 if (not provider_explicit and prov in dep_provs) else 0,
             tier,
-            ms,
-            0 if provider_explicit else _provider_pref(prov, preferred),
         )
+        pref = 0 if provider_explicit else _provider_pref(prov, preferred)
+        if lifts:
+            # Bucketing is monotonic in ms, so equal lifts reproduce the plain order.
+            lift_rank = -int(round(lifts.get(id(srv), 0.0) * 10000))
+            return head + (ms // REPUTATION_TIE_MS, lift_rank, ms, pref)
+        return head + (ms, pref)
 
-    return sorted(list(servers), key=key)
+    return sorted(items, key=key)
+
+
+def _resolve_reputation(reputation: Any) -> Any:
+    """Map the ``reputation`` argument to a store with ``lift()`` or ``None``."""
+    if reputation is False:
+        return None
+    if reputation is None or reputation is True:
+        from . import scoring
+
+        if reputation is None and not scoring.enabled_by_env():
+            return None
+        return scoring.default_store()
+    return reputation if hasattr(reputation, "lift") else None
 
 
 def build_provider_batches(
