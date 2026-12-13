@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from . import linux_gateway, qr, web_routes
+from . import __version__, linux_gateway, metrics, qr, web_routes
 
 __all__ = ["DEFAULT_WEB_PORT", "create_server", "run_gateway_server"]
 
@@ -32,9 +32,14 @@ _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".js": "application/javascript; charset=utf-8",
-    ".json": "application/manifest+json; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".webmanifest": "application/manifest+json; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
 }
+_MANIFEST_TYPE = "application/manifest+json; charset=utf-8"
+SERVICE_NAME = "freevpn-gateway"
 
 
 class GatewayHTTPServer(ThreadingHTTPServer):
@@ -255,7 +260,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_FOUND)
             return
         data = target.read_bytes()
-        ctype = _CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
+        if target.name == "manifest.json":
+            ctype = _MANIFEST_TYPE
+        else:
+            ctype = _CONTENT_TYPES.get(target.suffix.lower(), "application/octet-stream")
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
@@ -276,6 +284,39 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         self._send_bytes(
             target.read_bytes(), _CONTENT_TYPES[target.suffix.lower()]
         )
+
+    def _send_service_worker(self) -> None:
+        # Served from the root so the worker's scope can cover the whole app.
+        target = WEB_UI_DIR / "static" / "sw.js"
+        if not target.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self._send_bytes(
+            target.read_bytes(),
+            _CONTENT_TYPES[".js"],
+            extra_headers={"Service-Worker-Allowed": "/"},
+        )
+
+    def _send_metrics(self) -> None:
+        """Prometheus text exposition; never fails the scrape over a bad snapshot."""
+        try:
+            metrics.SCRAPES.inc()
+        except Exception:
+            pass
+        parts = []
+        try:
+            parts.append(metrics.gateway_metrics(self.server.gateway).expose())
+        except Exception:
+            parts.append(
+                "# HELP usproxy_gateway_up 1 while the gateway answers status().\n"
+                "# TYPE usproxy_gateway_up gauge\n"
+                "usproxy_gateway_up 0\n"
+            )
+        try:
+            parts.append(metrics.REGISTRY.expose())
+        except Exception:
+            pass
+        self._send_bytes("".join(parts).encode("utf-8"), metrics.CONTENT_TYPE)
 
     def _dispatch_extension(self, method: str, path: str, arg: Dict[str, Any]) -> bool:
         """Run a ``web_routes`` handler for ``path``; return False if none matches."""
@@ -335,6 +376,20 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             # Extra UI assets live in web_ui/static/ (no subdirectories).
             self._send_static(path[len("/static/"):])
+            return
+        if path == "/sw.js":
+            self._send_service_worker()
+            return
+        if path == "/healthz":
+            # Liveness only, no gateway state: open so Docker HEALTHCHECK and
+            # scripts/smoke.sh work when FREEVPN_TOKEN is set.
+            self._send_json({"ok": True, "service": SERVICE_NAME, "version": __version__})
+            return
+        if path == "/metrics":
+            if not self._authorized():
+                self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return
+            self._send_metrics()
             return
         if path == "/ws":
             # VLESS authenticates each session with its 128-bit UUID.
