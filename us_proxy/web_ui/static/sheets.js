@@ -749,8 +749,19 @@
 
   async function loadVersion() {
     const out = $("appVersion");
+    const badge = $("footerVersion");
+    const applyVersion = (version) => {
+      out.dataset.version = version;
+      out.textContent = t("set.version", { v: version });
+      out.hidden = false;
+      if (badge) {
+        badge.dataset.version = version;
+        badge.textContent = "v" + version;
+        badge.hidden = false;
+      }
+    };
     if (out.dataset.version) {
-      out.textContent = t("set.version", { v: out.dataset.version });
+      applyVersion(out.dataset.version);
       return;
     }
     let version = "";
@@ -765,9 +776,7 @@
       } catch (_) {}
     }
     if (!version) return;
-    out.dataset.version = version;
-    out.textContent = t("set.version", { v: version });
-    out.hidden = false;
+    applyVersion(version);
   }
 
   function openSettings() {
@@ -812,6 +821,7 @@
   $("diagTile").onclick = openDiagnostics;
   $("settingsTile").onclick = openSettings;
   $("settingsBtn").onclick = openSettings;
+  $("footerVersion").onclick = openSettings;
   $("diagTile").hidden = false;
 
   document.addEventListener("freevpn:sheetclose", (e) => {
@@ -904,4 +914,5 @@
 
   I18N.apply(document);
   primeTiles();
+  loadVersion();
 })();

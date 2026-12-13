@@ -167,9 +167,24 @@ public struct FooterView: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            HStack(spacing: 6) {
+                Text("FreeVPN \(AppVersion.display)")
+                    .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                    .foregroundColor(palette.textMuted)
+
+                Spacer()
+
+                if let helperVersion = store.helperStatus?.version, !helperVersion.isEmpty {
+                    Text("Helper v\(helperVersion)")
+                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+                        .foregroundColor(palette.textMuted)
+                }
+            }
+            .padding(.top, 1)
         }
         .padding(.horizontal, 14)
-        .padding(.bottom, 10)
+        .padding(.bottom, 8)
         .padding(.top, 2)
     }
 }

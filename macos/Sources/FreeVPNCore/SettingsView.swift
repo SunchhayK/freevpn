@@ -173,6 +173,16 @@ struct GeneralSettingsPane: View {
                 }
                 Toggle("Append live download/upload speed", isOn: $store.barSpeedEnabled)
             }
+
+            Section("About") {
+                LabeledContent("Version", value: AppVersion.display)
+                if let helper = store.helperStatus {
+                    LabeledContent(
+                        "Privileged helper",
+                        value: helper.installed ? "v\(helper.version.isEmpty ? "?" : helper.version)" : "Not installed"
+                    )
+                }
+            }
         }
         .formStyle(.grouped)
         .onAppear {
