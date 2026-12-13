@@ -92,6 +92,16 @@
     wgEndpoint: "",
     tunnel: null,
     pollTimer: null,
+    // This device's own egress check (see static/verify.js). status is
+    // idle | checking | ok | error; gatewayIp is the VPN IP it was measured
+    // against, so a result from before a rotate never counts as proof.
+    verify: { status: "idle", ip: "", gatewayIp: "", checkedAt: 0 },
+    verifySeq: 0,
+    verifyInflight: null,
+    verifyRetryTimer: null,
+    verifyTickTimer: null,
+    verifyPrevRunning: false,
+    protection: { kind: "off", visual: "", verified: false, bypassed: false, source: "" },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -328,6 +338,145 @@
     plot("up", cssVar("--cyan", "#22d3ee"), null);
   }
 
+  // -- this device's egress IP ---------------------------------------------
+  // The PWA host bypasses the phone tunnel, so /api/status cannot tell whether
+  // this device exits through the VPN. Public echo sites do go through the
+  // tunnel, so ask one and compare with the gateway's VPN IP.
+
+  const V = window.FreeVPNVerify || null;
+  const VERIFY_TIMEOUT_MS = 4000;
+  const VERIFY_REFRESH_MS = 22000; // background re-check while running and visible
+  const VERIFY_ERROR_RETRY_MS = 8000;
+  const VERIFY_SETUP_MS = 3500; // Phone Setup open and this device not verified yet
+  const VERIFY_RETURN_MIN_MS = 3000; // focus / visibility / online
+  const VERIFY_SETTLE_RETRY_MS = 2500;
+
+  async function fetchEgressIp() {
+    for (const ep of V.ENDPOINTS) {
+      const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+      const timer = setTimeout(() => { if (ctrl) ctrl.abort(); }, VERIFY_TIMEOUT_MS);
+      try {
+        const res = await fetch(ep.url, {
+          cache: "no-store",
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          signal: ctrl ? ctrl.signal : undefined,
+        });
+        if (res.ok) {
+          const ip = V.parseEchoBody(ep.kind, await res.text());
+          if (ip) return ip;
+        }
+      } catch (_) {
+        // Timed out, blocked, or offline: try the next endpoint.
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return "";
+  }
+
+  function clearVerify() {
+    state.verifySeq += 1;
+    state.verifyInflight = null;
+    clearTimeout(state.verifyRetryTimer);
+    clearTimeout(state.verifyTickTimer);
+    state.verifyRetryTimer = null;
+    state.verify = { status: "idle", ip: "", gatewayIp: "", checkedAt: 0 };
+  }
+
+  // force: start a new check even if one is in flight (the older answer is
+  // dropped by the sequence id). settle: retries allowed while the tunnel is
+  // still switching after connect/rotate; a mismatch or failure is only shown
+  // once they run out.
+  function verifyDeviceIp({ force = false, settle = 0, reset = false } = {}) {
+    if (!V || !state.status.running) return Promise.resolve(state.verify);
+    if (state.verifyInflight && !force) return state.verifyInflight;
+    clearTimeout(state.verifyRetryTimer);
+    state.verifyRetryTimer = null;
+    const seq = ++state.verifySeq;
+    const startGatewayIp = V.normalizeIp(state.status.ip);
+    if (reset || state.verify.status === "idle") {
+      state.verify = { status: "checking", ip: "", gatewayIp: "", checkedAt: 0 };
+    }
+    const run = (async () => {
+      const ip = await fetchEgressIp();
+      if (seq !== state.verifySeq) return state.verify; // stale or cleared
+      state.verifyInflight = null;
+      const currentIp = V.normalizeIp(state.status.ip);
+      const matched = Boolean(ip && currentIp && ip === currentIp);
+      if (!matched && settle > 0 && state.status.running) {
+        state.verifyRetryTimer = setTimeout(() => {
+          state.verifyRetryTimer = null;
+          verifyDeviceIp({ force: true, settle: settle - 1 });
+        }, VERIFY_SETTLE_RETRY_MS);
+        renderStatus();
+        return state.verify;
+      }
+      state.verify = ip
+        ? { status: "ok", ip, gatewayIp: matched ? currentIp : startGatewayIp, checkedAt: Date.now() }
+        : { status: "error", ip: "", gatewayIp: startGatewayIp, checkedAt: Date.now() };
+      renderStatus();
+      return state.verify;
+    })();
+    state.verifyInflight = run;
+    renderStatus();
+    return run;
+  }
+
+  // Called after every render: starts the checks the status calls for and
+  // arms a timer for the next periodic one.
+  function maybeAutoVerify() {
+    const st = state.status;
+    const running = Boolean(st.running);
+    const busy = Boolean(state.action || st.connecting || st.disconnecting);
+    const wasRunning = state.verifyPrevRunning;
+    state.verifyPrevRunning = running;
+    clearTimeout(state.verifyTickTimer);
+    if (!running) {
+      // Never keep a verified result around once the VPN is off.
+      if (state.verify.status !== "idle" || state.verifyInflight || state.verifyRetryTimer) clearVerify();
+      return;
+    }
+    if (!V || busy || document.hidden) return;
+    if (state.verifyInflight || state.verifyRetryTimer) return;
+    // The status request itself came from the VPN IP: already proven, so
+    // only manual re-checks hit the echo services.
+    if (st.client_protected === true) return;
+    const v = state.verify;
+    const gatewayIp = V.normalizeIp(st.ip);
+    if (!wasRunning || v.status === "idle" || v.status === "checking") {
+      verifyDeviceIp({ settle: 1 });
+      return;
+    }
+    if (gatewayIp && v.gatewayIp !== gatewayIp && v.ip !== gatewayIp) {
+      verifyDeviceIp({ settle: 1 }); // new VPN IP (country switch, rotate)
+      return;
+    }
+    const setupOpen = !$("setupModal").hidden;
+    let interval = v.status === "error" ? VERIFY_ERROR_RETRY_MS : VERIFY_REFRESH_MS;
+    if (setupOpen && !state.protection.verified) interval = VERIFY_SETUP_MS;
+    const age = Date.now() - (v.checkedAt || 0);
+    if (age >= interval) {
+      verifyDeviceIp();
+      return;
+    }
+    state.verifyTickTimer = setTimeout(maybeAutoVerify, Math.max(500, interval - age));
+  }
+
+  // Back in the app: the VPN app may have been switched off meanwhile.
+  function verifyOnReturn() {
+    if (document.hidden || !state.status.running || state.action) return;
+    if (Date.now() - (state.verify.checkedAt || 0) < VERIFY_RETURN_MIN_MS) return;
+    verifyDeviceIp({ force: true });
+  }
+
+  function currentCountry() {
+    const st = state.status;
+    const code = (st.running && st.country) ? st.country : state.selectedCountry;
+    const countryObj = state.countries.find((c) => c.code === code);
+    return { code, name: (st.running && st.country_name) || (countryObj && countryObj.name) || code };
+  }
+
   function renderStatus() {
     const st = state.status;
     const running = Boolean(st.running);
@@ -336,10 +485,17 @@
       !isDisconnecting &&
       (state.action === "connecting" || state.action === "rotating" || Boolean(st.connecting));
     const busy = isConnecting || isDisconnecting;
-    // Quick Tunnel / WireGuard users reach this page outside the tunnel, so only
-    // warn when no phone tunnel is active and the request IP is not the VPN IP.
-    const deviceBypassed =
-      running && !busy && !st.phone_tunnel_active && st.client_protected === false;
+    // Green only on proof that this device exits via the VPN IP: the status
+    // request came from it, or the browser's own egress check matched it.
+    const protection = V
+      ? V.classify({ running, busy, clientProtected: st.client_protected, gatewayIp: st.ip, verify: state.verify })
+      : { kind: busy ? "busy" : running ? "verifying" : "off", visual: busy || running ? "busy" : "",
+          verified: false, bypassed: false, source: "" };
+    state.protection = protection;
+    const deviceVerified = protection.verified;
+    const deviceBypassed = protection.bypassed;
+    const checkFailed = protection.kind === "failed";
+    const verifying = protection.kind === "verifying";
 
     if (running && st.country && state.selectedCountry !== st.country) {
       state.selectedCountry = st.country;
@@ -349,7 +505,7 @@
     const countryObj = state.countries.find((c) => c.code === code);
     const countryName = (running && st.country_name) || (countryObj && countryObj.name) || code;
 
-    const visualState = busy ? "busy" : deviceBypassed ? "warn" : running ? "connected" : "";
+    const visualState = protection.visual;
     $("brandIcon").className = "brand-icon " + visualState;
     $("statusPill").className = "status-pill " + visualState;
     const statusLabel = isDisconnecting
@@ -358,14 +514,16 @@
         ? t("status.connecting")
         : deviceBypassed
           ? t("status.notOnVpn")
-          : running
-            ? t("status.protected")
-            : t("status.unprotected");
+          : checkFailed
+            ? t("status.checkFailed")
+            : verifying
+              ? t("status.verifying")
+              : deviceVerified
+                ? t("status.protected")
+                : t("status.unprotected");
     $("statusText").textContent = statusLabel;
     // Announce state changes once (not on every 2.5 s poll).
-    const spoken = running && !busy && !deviceBypassed
-      ? t("hero.connectedTo", { country: countryName })
-      : statusLabel;
+    const spoken = deviceVerified ? t("hero.connectedTo", { country: countryName }) : statusLabel;
     if (spoken !== state.lastAnnounced) {
       if (state.lastAnnounced) announce(spoken);
       state.lastAnnounced = spoken;
@@ -384,9 +542,13 @@
         ? t("power.connecting")
         : deviceBypassed
           ? t("status.notOnVpn")
-          : running
-            ? t("power.protected", { country: code })
-            : t("power.tap");
+          : checkFailed
+            ? t("power.notVerified")
+            : verifying
+              ? t("power.verifying")
+              : deviceVerified
+                ? t("power.protected", { country: code })
+                : t("power.tap");
     $("powerLabel").className = "power-label " + visualState;
 
     $("activeFlag").textContent = flagOf(code);
@@ -431,37 +593,83 @@
     }
 
     const ipEl = $("ipValue");
-    const noticeEl = $("deviceNotice");
+    const onPhone = state.platform !== "desktop";
     if (isDisconnecting) {
       $("ipLabel").textContent = t("hero.status");
       ipEl.textContent = t("status.disconnecting");
       ipEl.className = "ip-value";
-      noticeEl.hidden = true;
     } else if (isConnecting) {
       $("ipLabel").textContent = t("hero.status");
       ipEl.textContent = t("status.connecting");
       ipEl.className = "ip-value";
-      noticeEl.hidden = true;
+    } else if (deviceVerified) {
+      $("ipLabel").textContent = t("hero.verifiedIp");
+      ipEl.textContent = st.ip || st.client_ip || state.verify.ip;
+      ipEl.className = "ip-value mono verified";
     } else if (deviceBypassed) {
-      $("ipLabel").textContent = t("hero.yourIp");
-      ipEl.textContent = st.client_ip || "Not routed through VPN";
-      ipEl.className = "ip-value mono";
-      noticeEl.textContent =
-        `Phone not connected: the gateway is in ${countryName} (${st.ip}), but this device is ` +
-        "not using it. Tap here for the 2-tap Phone Setup.";
-      noticeEl.hidden = false;
-    } else if (running && st.ip) {
-      $("ipLabel").textContent = t("hero.publicIp");
-      ipEl.textContent = st.ip;
-      ipEl.className = "ip-value mono";
-      noticeEl.hidden = true;
+      $("ipLabel").textContent = onPhone ? t("hero.thisPhone") : t("hero.thisDevice");
+      ipEl.textContent = state.verify.ip;
+      ipEl.className = "ip-value mono warn";
+    } else if (checkFailed) {
+      $("ipLabel").textContent = t("hero.status");
+      ipEl.textContent = t("status.checkFailed");
+      ipEl.className = "ip-value error";
     } else {
       $("ipLabel").textContent = t("hero.status");
       ipEl.textContent = running ? t("hero.verifying") : t("hero.notConnected");
       ipEl.className = "ip-value";
+    }
+    $("copyIpBtn").hidden = !(deviceVerified && st.ip);
+
+    // Proof line under the IP: what was checked, and when.
+    const verifyRow = $("verifyRow");
+    verifyRow.hidden = !running || busy;
+    if (!verifyRow.hidden) {
+      const ago = V ? V.agoParts(state.verify.checkedAt, Date.now()) : { key: "verify.justNow", vars: {} };
+      const agoText = t(ago.key, ago.vars);
+      let text = t("verify.checking");
+      if (deviceVerified) {
+        text = protection.source === "server" && state.verify.status !== "ok"
+          ? t("verify.server", { country: countryName })
+          : t("verify.ok", { country: countryName, ago: agoText });
+      } else if (deviceBypassed) {
+        text = t("verify.mismatch", { ago: agoText });
+      } else if (checkFailed) {
+        text = t("verify.failed", { ago: agoText });
+      }
+      $("verifyText").textContent = text;
+      verifyRow.className = "verify-row " + protection.kind;
+      $("verifyBadge").textContent = deviceVerified ? "✓" : deviceBypassed || checkFailed ? "!" : "";
+      verifyRow.title = state.verify.checkedAt
+        ? t("verify.checkedAt", { time: new Date(state.verify.checkedAt).toLocaleTimeString() })
+        : "";
+      const checking = Boolean(state.verifyInflight || state.verifyRetryTimer);
+      $("verifyBtn").disabled = checking || !V;
+      $("verifyBtn").textContent = checking ? t("hero.checking") : t("hero.recheck");
+    }
+
+    const noticeEl = $("deviceNotice");
+    if (deviceBypassed) {
+      $("deviceNoticeText").textContent = t(onPhone ? "notice.bypassedPhone" : "notice.bypassedDevice", {
+        device: state.verify.ip,
+        country: countryName,
+        vpn: st.ip,
+      });
+      noticeEl.className = "device-notice warn";
+      $("noticeSetupBtn").hidden = false;
+      $("noticeRotateBtn").hidden = true;
+      noticeEl.hidden = false;
+    } else if (checkFailed) {
+      $("deviceNoticeText").textContent = t("notice.failed");
+      noticeEl.className = "device-notice error";
+      $("noticeSetupBtn").hidden = true;
+      $("noticeRotateBtn").hidden = false;
+      noticeEl.hidden = false;
+    } else {
       noticeEl.hidden = true;
     }
-    $("copyIpBtn").hidden = !(running && !busy && !deviceBypassed && st.ip);
+    $("noticeRecheckBtn").disabled = Boolean(state.verifyInflight || state.verifyRetryTimer);
+    $("verifyBtn").hidden = !noticeEl.hidden; // the notice carries its own Re-check
     $("rotateBtn").hidden = !running || busy;
 
     const now = Date.now() / 1000;
@@ -517,10 +725,24 @@
       writeStore("freevpn_phone_linked", "1");
     }
     // One setup affordance: highlighted until a phone links, then a quiet badge.
+    // "Linked" only once this device is proven to exit via the VPN; a gateway
+    // tunnel that some other device opened does not count.
     const setupBtn = $("setupBtn");
-    setupBtn.textContent = linked ? t("top.phoneLinked") : t("top.setupPhone");
-    setupBtn.className = "icon-btn setup-pill " + (linked ? "linked" : "accent");
-    $("phoneCallout").hidden = linked || state.phoneEverLinked || deviceBypassed || state.platform === "desktop";
+    if (deviceVerified) {
+      setupBtn.textContent = t("top.phoneLinked");
+      setupBtn.className = "icon-btn setup-pill linked";
+    } else if (deviceBypassed || checkFailed) {
+      setupBtn.textContent = t("top.setupPhone");
+      setupBtn.className = "icon-btn setup-pill accent attention";
+    } else if (linked || state.phoneEverLinked) {
+      setupBtn.textContent = t("top.phone");
+      setupBtn.className = "icon-btn setup-pill";
+    } else {
+      setupBtn.textContent = t("top.setupPhone");
+      setupBtn.className = "icon-btn setup-pill accent";
+    }
+    $("phoneCallout").hidden = linked || deviceVerified || state.phoneEverLinked || deviceBypassed ||
+      checkFailed || state.platform === "desktop";
 
     const rateText = running && state.samples.length
       ? `↓ ${$("downRate").textContent}` + (st.ping_ms ? ` · ${t("tele.ping", { ms: st.ping_ms })}` : "")
@@ -539,6 +761,7 @@
       showError("");
     }
     renderQuickPills();
+    maybeAutoVerify();
   }
 
   // Quick Tunnel and WireGuard phones reach this page outside the tunnel, so
@@ -1134,6 +1357,13 @@
       else if (Boolean(st.running) === expectRunning) showError("");
     } finally {
       state.action = null;
+      if (state.status.running) {
+        // New tunnel: forget the old answer and re-check, retrying while the
+        // phone's tunnel settles onto the new exit.
+        verifyDeviceIp({ force: true, settle: 2, reset: true });
+      } else {
+        clearVerify();
+      }
       renderStatus();
       renderCountries();
     }
@@ -1337,15 +1567,26 @@
   function renderTunnelBanner() {
     const banner = $("tunnelLiveBanner");
     const st = state.status;
-    if (st.tunnel_connected) {
-      const n = Number(st.tunnel_active_conns) || 0;
-      banner.textContent = "Quick Tunnel Connected" + (n ? ` · ${n} active` : "");
+    const p = state.protection;
+    const country = currentCountry().name;
+    const n = Number(st.tunnel_active_conns) || 0;
+    if (st.running && p.verified) {
+      banner.textContent = t("setup.protected", { country });
       banner.className = "wg-live-banner connected";
-    } else if (st.tunnel_ready === false) {
-      banner.textContent = "Quick Tunnel engine (sing-box) is not running on the gateway.";
+    } else if (st.running && p.bypassed) {
+      banner.textContent = t("tunnel.notRouted", { device: state.verify.ip, vpn: st.ip });
       banner.className = "wg-live-banner";
+    } else if (st.running && st.tunnel_connected && p.kind === "verifying") {
+      banner.textContent = t("tunnel.checking");
+      banner.className = "wg-live-banner ready";
+    } else if (st.tunnel_ready === false) {
+      banner.textContent = t("tunnel.engineDown");
+      banner.className = "wg-live-banner";
+    } else if (st.tunnel_connected) {
+      banner.textContent = t("tunnel.linked") + (n ? ` · ${n} active` : "");
+      banner.className = "wg-live-banner ready";
     } else {
-      banner.textContent = "Ready: works anywhere, no Tailscale";
+      banner.textContent = t("tunnel.ready");
       banner.className = "wg-live-banner ready";
     }
   }
@@ -1458,40 +1699,46 @@
     $("copyVlessBtn").textContent = plat === "android" ? t("setup.copyV2ray") : t("setup.copyLink");
   }
 
+  // The celebration only shows once this device is verified on the VPN.
   function renderSetupProgress() {
     if ($("setupModal").hidden) return;
     const st = state.status;
+    const p = state.protection;
     const linked = phoneLinked(st);
-    const code = st.country || state.selectedCountry;
-    const countryObj = state.countries.find((c) => c.code === code);
-    const name = st.country_name || (countryObj && countryObj.name) || code;
+    const name = currentCountry().name;
     const busy = Boolean(st.connecting) || state.action === "connecting";
-    $("phoneProgress").hidden = linked;
-    $("phoneDone").hidden = !linked;
-    if (linked) {
-      const text = st.running
-        ? t("setup.protected", { country: name })
-        : busy
-          ? t("setup.starting", { country: name })
-          : t("setup.linkedOff");
-      $("phoneDoneText").textContent = text;
-      $("phoneDone").className = "phone-done" + (st.running ? " ok" : " pending");
-      if (state.phoneWasLinked === false) announce(text);
+    let doneText = "";
+    if (st.running && p.verified) doneText = t("setup.protected", { country: name });
+    else if (linked && busy) doneText = t("setup.starting", { country: name });
+    else if (linked && st.running && p.kind === "verifying") doneText = t("setup.checking");
+    else if (linked && !st.running) doneText = t("setup.linkedOff");
+    const done = Boolean(doneText);
+    $("phoneProgress").hidden = done;
+    $("phoneDone").hidden = !done;
+    if (done) {
+      $("phoneDoneText").textContent = doneText;
+      $("phoneDone").className = "phone-done" + (p.verified ? " ok" : " pending");
+      if (p.verified && state.phoneWasLinked === false) announce(doneText);
     } else {
       const waitingForScan = state.platform === "desktop" && !state.desktopShowSteps;
-      $("phoneProgressText").textContent = waitingForScan
-        ? t("setup.waitScan")
-        : state.setupStep === 2 ? t("setup.step2of2") : t("setup.step1of2");
+      $("phoneProgressText").textContent = st.running && p.bypassed
+        ? t("setup.notRouted")
+        : st.running && p.kind === "failed"
+          ? t("setup.checkFailed")
+          : waitingForScan
+            ? t("setup.waitScan")
+            : state.setupStep === 2 ? t("setup.step2of2") : t("setup.step1of2");
     }
-    state.phoneWasLinked = linked;
+    state.phoneWasLinked = Boolean(p.verified);
   }
 
   function openSetup(tab = null) {
     state.setupStep = 1;
-    state.phoneWasLinked = phoneLinked(state.status);
+    state.phoneWasLinked = Boolean(state.protection.verified);
     openSheet("setupModal", { focus: "closeSetupBtn" });
     applyPlatformGuide();
     renderSetupProgress();
+    maybeAutoVerify(); // faster re-checks while the sheet waits for this phone
     loadTunnelConfig();
     if (!$("guideDesktop").hidden) loadPairing();
     if (tab) {
@@ -1640,7 +1887,14 @@
   }
 
   $("setupBtn").onclick = () => openSetup();
-  $("deviceNotice").onclick = () => openSetup();
+  $("deviceNoticeText").onclick = () => {
+    if (state.protection.kind === "failed") verifyDeviceIp({ force: true });
+    else openSetup();
+  };
+  $("noticeSetupBtn").onclick = () => openSetup();
+  $("noticeRecheckBtn").onclick = () => verifyDeviceIp({ force: true });
+  $("noticeRotateBtn").onclick = () => rotate();
+  $("verifyBtn").onclick = () => verifyDeviceIp({ force: true });
   $("phoneCallout").onclick = () => openSetup();
   document.querySelectorAll(".setup-tabs .tab-btn").forEach((btn) => {
     btn.onclick = () => switchSetupTab(btn.dataset.tab);
@@ -1789,6 +2043,7 @@
     openSetup,
     loadAll,
     rotate,
+    verifyDeviceIp,
     toggleConnection: () => {
       if (state.action) return;
       if (state.status.running) disconnect();
@@ -1803,9 +2058,16 @@
   };
 
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) clearTimeout(state.pollTimer);
-    else pollStatus();
+    if (document.hidden) {
+      clearTimeout(state.pollTimer);
+      clearTimeout(state.verifyTickTimer);
+    } else {
+      pollStatus();
+      verifyOnReturn();
+    }
   });
+  window.addEventListener("focus", verifyOnReturn);
+  window.addEventListener("online", verifyOnReturn);
 
   (async function boot() {
     const launch = readLaunch();
