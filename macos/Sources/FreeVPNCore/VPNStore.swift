@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Foundation
 
 @MainActor
@@ -38,17 +39,44 @@ public final class VPNStore: ObservableObject {
     @Published public private(set) var copiedIP: Bool = false
     @Published public var lastError: String?
     @Published public var showQuitChoice: Bool = false
+    @Published public private(set) var reconnectState: ReconnectState = .idle
+    @Published public private(set) var networkOnline: Bool = true
 
     public let trafficMeter: TrafficMeter
     public let isPreviewMode: Bool
+    public let settings: AppSettings
+    public let history: ConnectionHistoryStore
+    public let reconnectPolicy: ReconnectPolicy
+    /// Set by the app to open the Settings window on a given tab.
+    public var openSettingsHandler: ((SettingsTab) -> Void)?
+
+    public typealias Sleeper = @Sendable (TimeInterval) async throws -> Void
 
     private let cli: CLIExecuting
     private let favoritesStore: FavoritesStore
     private let defaults: UserDefaults
+    private let notifier: ConnectionNotifying
+    private let sleeper: Sleeper
+    private let clock: () -> Date
     private var tickTask: Task<Void, Never>?
     private var statusPollTask: Task<Void, Never>?
     private var copyResetTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private var serversCacheProviderKey: [String: String] = [:]
+    private var settingsObserver: AnyCancellable?
+    private var networkMonitor: NetworkMonitor?
+    private var transitionIntent: TransitionIntent = .poll
+    private var hasReceivedStatus = false
+    private var didPerformLaunchActions = false
+    private var isAutoReconnecting = false
+    private var reconnectTarget: ReconnectTarget?
+    public private(set) var activeSession: ActiveSession?
+
+    private struct ReconnectTarget: Equatable {
+        let id = UUID()
+        let snapshot: TunnelSnapshot
+        let providerId: String?
+    }
 
     private static let killSwitchKey = "com.usproxy.freevpn.killSwitchEnabled"
     private static let barSpeedKey = "com.usproxy.freevpn.barSpeedEnabled"
@@ -58,13 +86,27 @@ public final class VPNStore: ObservableObject {
         cli: CLIExecuting = ProcessCLIExecutor(),
         trafficMeter: TrafficMeter? = nil,
         defaults: UserDefaults = .standard,
-        isPreviewMode: Bool = false
+        isPreviewMode: Bool = false,
+        settings: AppSettings? = nil,
+        history: ConnectionHistoryStore? = nil,
+        notifier: ConnectionNotifying? = nil,
+        reconnectPolicy: ReconnectPolicy = .standard,
+        sleeper: Sleeper? = nil,
+        clock: @escaping () -> Date = Date.init
     ) {
         self.cli = cli
         self.trafficMeter = trafficMeter ?? TrafficMeter()
         self.defaults = defaults
         self.favoritesStore = FavoritesStore(defaults: defaults)
         self.isPreviewMode = isPreviewMode
+        self.settings = settings ?? AppSettings(defaults: defaults)
+        self.history = history ?? ConnectionHistoryStore(
+            fileURL: isPreviewMode ? nil : ConnectionHistoryStore.defaultFileURL
+        )
+        self.notifier = notifier ?? (isPreviewMode ? NoopConnectionNotifier() : UserNotificationNotifier())
+        self.reconnectPolicy = reconnectPolicy
+        self.sleeper = sleeper ?? { seconds in try await Task.sleep(for: .seconds(seconds)) }
+        self.clock = clock
 
         if defaults.object(forKey: Self.killSwitchKey) != nil {
             self.killSwitchEnabled = defaults.bool(forKey: Self.killSwitchKey)
@@ -74,12 +116,17 @@ public final class VPNStore: ObservableObject {
         self.barSpeedEnabled = defaults.bool(forKey: Self.barSpeedKey)
         self.selectedCountryCode = defaults.string(forKey: Self.selectedCountryKey) ?? "US"
         self.favoriteCodes = favoritesStore.load()
+        // The menu bar label reads settings, so republish their changes.
+        self.settingsObserver = self.settings.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
     }
 
     deinit {
         tickTask?.cancel()
         statusPollTask?.cancel()
         copyResetTask?.cancel()
+        reconnectTask?.cancel()
     }
 
     // MARK: - Computed Properties
@@ -189,15 +236,19 @@ public final class VPNStore: ObservableObject {
 
     public var menuBarLabelText: String? {
         guard status.running else {
-            return phase.isTransitioning ? "…" : nil
+            if phase.isTransitioning || reconnectState.isActive {
+                return "…"
+            }
+            return networkOnline ? nil : "Offline"
         }
-        let code = activeCountryCode
+        let base = settings.menuBarDisplayMode.label(countryCode: activeCountryCode, pingMs: status.pingMs)
         if barSpeedEnabled {
             let down = ByteFormatting.formatCompactRate(trafficMeter.downloadBytesPerSec)
             let up = ByteFormatting.formatCompactRate(trafficMeter.uploadBytesPerSec)
-            return "\(code) ↓\(down) ↑\(up)"
+            let speed = "↓\(down) ↑\(up)"
+            return base.map { "\($0) \(speed)" } ?? speed
         }
-        return code
+        return base
     }
 
     public var isOneClickEnabled: Bool {
@@ -223,9 +274,18 @@ public final class VPNStore: ObservableObject {
             }
         }
 
+        if networkMonitor == nil {
+            let monitor = NetworkMonitor()
+            monitor.start { [weak self] online in
+                self?.handleNetworkChange(online: online)
+            }
+            networkMonitor = monitor
+        }
+
         if statusPollTask == nil {
             statusPollTask = Task { [weak self] in
                 await self?.loadInitialData()
+                await self?.performLaunchActions()
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(8))
                     guard !Task.isCancelled, let self else { break }
@@ -242,6 +302,8 @@ public final class VPNStore: ObservableObject {
         tickTask = nil
         statusPollTask?.cancel()
         statusPollTask = nil
+        networkMonitor?.stop()
+        networkMonitor = nil
     }
 
     public func tickSecond(now: TimeInterval = Date().timeIntervalSince1970) {
@@ -259,6 +321,11 @@ public final class VPNStore: ObservableObject {
             fallbackBytesOut: status.bytesOut,
             now: now
         )
+        if status.running, var session = activeSession {
+            session.bytesIn = max(session.bytesIn, trafficMeter.sessionBytesIn)
+            session.bytesOut = max(session.bytesOut, trafficMeter.sessionBytesOut)
+            activeSession = session
+        }
     }
 
     // MARK: - Data Loading
@@ -422,6 +489,9 @@ public final class VPNStore: ObservableObject {
         guard !phase.isTransitioning else { return }
         if status.running {
             await disconnect()
+        } else if reconnectState.isActive {
+            // Pressing power while auto-reconnect waits means "stop trying".
+            cancelAutoReconnect()
         } else {
             await connect(countryCode: activeCountryCode, providerId: selectedProviderId, serverId: nil)
         }
@@ -434,6 +504,16 @@ public final class VPNStore: ObservableObject {
         providerId: String? = nil,
         serverId: String? = nil,
         forceAuto: Bool = false
+    ) async {
+        cancelAutoReconnect()
+        await performConnect(countryCode: countryCode, providerId: providerId, serverId: serverId, forceAuto: forceAuto)
+    }
+
+    private func performConnect(
+        countryCode: String,
+        providerId: String?,
+        serverId: String?,
+        forceAuto: Bool
     ) async {
         let normalizedCode = countryCode.uppercased()
         selectCountry(normalizedCode)
@@ -459,6 +539,8 @@ public final class VPNStore: ObservableObject {
         }
 
         phase = .connecting
+        transitionIntent = .connect
+        defer { transitionIntent = .poll }
         var args = ["vpn", "start", "--country", normalizedCode]
         if let pid = pinned {
             args.append(contentsOf: ["--provider", pid])
@@ -488,8 +570,11 @@ public final class VPNStore: ObservableObject {
 
     public func disconnect() async {
         guard !phase.isTransitioning else { return }
+        cancelAutoReconnect()
         lastError = nil
         phase = .disconnecting
+        transitionIntent = .disconnect
+        defer { transitionIntent = .poll }
 
         do {
             let response = try await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
@@ -513,6 +598,8 @@ public final class VPNStore: ObservableObject {
         guard status.running, !phase.isTransitioning else { return }
         lastError = nil
         phase = .rotating
+        transitionIntent = .rotate
+        defer { transitionIntent = .poll }
 
         var args = ["vpn", "rotate"]
         if !status.country.isEmpty {
@@ -655,6 +742,7 @@ public final class VPNStore: ObservableObject {
     }
 
     private func applyStatus(_ response: VPNStatusResponse) {
+        let previous = status
         let merged: VPNStatusResponse
         if response.running && response.ip.isEmpty
             && status.running && status.pid == response.pid && !status.ip.isEmpty {
@@ -664,6 +752,7 @@ public final class VPNStore: ObservableObject {
         }
 
         status = merged
+        trackConnectionChange(from: previous, to: merged)
         if let installed = merged.helperInstalled, installed != isOneClickEnabled, !isConfiguringHelper {
             Task { await self.fetchHelperStatus() }
         }
@@ -679,6 +768,200 @@ public final class VPNStore: ObservableObject {
             phase = .disconnected
             elapsedSeconds = 0
             trafficMeter.reset()
+        }
+    }
+}
+
+// MARK: - Events, History, Auto-Reconnect & Launch Behaviour
+
+extension VPNStore {
+    public func openSettings(_ tab: SettingsTab = .general) {
+        openSettingsHandler?(tab)
+    }
+
+    /// Applies the default country/provider and, if enabled, connects. Runs once
+    /// per launch after the first status load.
+    public func performLaunchActions() async {
+        guard !didPerformLaunchActions else { return }
+        didPerformLaunchActions = true
+        guard !status.running else { return }
+        if let code = settings.defaultCountryCode {
+            selectCountry(code)
+        }
+        if let pid = settings.defaultProviderId {
+            selectedProviderId = pid
+        }
+        if settings.autoConnectOnLaunch && !phase.isTransitioning {
+            await connect(countryCode: activeCountryCode, providerId: selectedProviderId, serverId: nil)
+        }
+    }
+
+    /// Feed from `NWPathMonitor`. Coming back online refreshes status and, when
+    /// allowed, resumes a reconnect that was parked while offline.
+    public func handleNetworkChange(online: Bool) {
+        guard online != networkOnline else { return }
+        networkOnline = online
+        guard online else { return }
+
+        if case .waitingForNetwork = reconnectState {
+            if settings.reconnectWhenNetworkReturns, reconnectTarget != nil {
+                startReconnectLoop()
+            } else {
+                reconnectState = .idle
+                reconnectTarget = nil
+            }
+            return
+        }
+        if !phase.isTransitioning && !isPreviewMode {
+            Task { await self.refreshStatus(checkEgress: false) }
+        }
+    }
+
+    /// Stops a pending auto-reconnect (user action or the banner's Cancel).
+    public func cancelAutoReconnect() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectTarget = nil
+        if reconnectState != .idle {
+            reconnectState = .idle
+        }
+    }
+
+    fileprivate func trackConnectionChange(from previous: VPNStatusResponse, to current: VPNStatusResponse) {
+        let intent = transitionIntent
+        defer { hasReceivedStatus = true }
+
+        // The first poll adopts a tunnel that was already up when the app launched.
+        if !hasReceivedStatus && intent == .poll {
+            if current.running {
+                let started = current.connectedAt.map { Date(timeIntervalSince1970: $0) } ?? clock()
+                activeSession = ActiveSession(snapshot: TunnelSnapshot(status: current), startedAt: started)
+            }
+            return
+        }
+
+        if current.running, let session = activeSession, session.snapshot.ip.isEmpty, !current.ip.isEmpty {
+            activeSession?.snapshot = TunnelSnapshot(status: current)
+        }
+
+        guard let event = ConnectionEventClassifier.classify(
+            previous: previous,
+            current: current,
+            intent: intent,
+            reconnecting: isAutoReconnecting
+        ) else { return }
+
+        let now = clock()
+        switch event {
+        case .connected(let snap, _):
+            finishActiveSession(at: now, reason: .switched)
+            activeSession = ActiveSession(snapshot: snap, startedAt: now)
+        case .disconnected:
+            finishActiveSession(at: now, reason: .user)
+        case .dropped(let snap):
+            finishActiveSession(at: now, reason: .dropped)
+            let pinned: String? = previous.autoProvider
+                ? nil
+                : (previous.requestedProvider.isEmpty ? previous.provider : previous.requestedProvider)
+            scheduleAutoReconnect(snapshot: snap, providerId: (pinned?.isEmpty ?? true) ? nil : pinned)
+        case .rotated(_, let to):
+            finishActiveSession(at: now, reason: .rotated)
+            activeSession = ActiveSession(snapshot: to, startedAt: now)
+        case .reconnectFailed:
+            break
+        }
+        notify(event)
+    }
+
+    private func finishActiveSession(at date: Date, reason: ConnectionSession.EndReason) {
+        guard let session = activeSession else { return }
+        activeSession = nil
+        history.record(session.finished(at: date, reason: reason))
+    }
+
+    private func notify(_ event: ConnectionEvent) {
+        guard settings.notificationsEnabled else { return }
+        notifier.post(event)
+    }
+
+    private func scheduleAutoReconnect(snapshot: TunnelSnapshot, providerId: String?) {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        guard !snapshot.countryCode.isEmpty else { return }
+
+        if !networkOnline {
+            guard settings.autoReconnectEnabled || settings.reconnectWhenNetworkReturns else { return }
+            reconnectTarget = ReconnectTarget(snapshot: snapshot, providerId: providerId)
+            reconnectState = .waitingForNetwork(country: snapshot.countryCode)
+            return
+        }
+        guard settings.autoReconnectEnabled else { return }
+        reconnectTarget = ReconnectTarget(snapshot: snapshot, providerId: providerId)
+        startReconnectLoop()
+    }
+
+    private func startReconnectLoop() {
+        reconnectTask?.cancel()
+        reconnectTask = Task { [weak self] in
+            await self?.runReconnectLoop()
+        }
+    }
+
+    /// Retries the dropped country with exponential backoff, then gives up.
+    func runReconnectLoop() async {
+        guard let target = reconnectTarget else { return }
+        let country = target.snapshot.countryCode
+        let maxAttempts = reconnectPolicy.maxAttempts
+
+        for attempt in 1...maxAttempts {
+            guard let delay = reconnectPolicy.delay(beforeAttempt: attempt) else { break }
+            reconnectState = .waiting(country: country, attempt: attempt, maxAttempts: maxAttempts, delay: delay)
+            do {
+                try await sleeper(delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, reconnectTarget == target else { return }
+
+            if status.running {
+                // Came back on its own (or the user reconnected elsewhere).
+                reconnectState = .idle
+                reconnectTarget = nil
+                return
+            }
+            if !networkOnline {
+                reconnectState = .waitingForNetwork(country: country)
+                return
+            }
+
+            reconnectState = .connecting(country: country, attempt: attempt, maxAttempts: maxAttempts)
+            isAutoReconnecting = true
+            await performConnect(
+                countryCode: country,
+                providerId: target.providerId,
+                serverId: nil,
+                forceAuto: target.providerId == nil
+            )
+            isAutoReconnecting = false
+            guard !Task.isCancelled, reconnectTarget == target else { return }
+
+            if status.running {
+                reconnectState = .idle
+                reconnectTarget = nil
+                return
+            }
+        }
+
+        reconnectState = .failed(country: country, attempts: maxAttempts)
+        reconnectTarget = nil
+        reconnectTask = nil
+        notify(.reconnectFailed(target.snapshot, attempts: maxAttempts))
+    }
+
+    /// Clears the "Could not reconnect" banner.
+    public func dismissReconnectFailure() {
+        if case .failed = reconnectState {
+            reconnectState = .idle
         }
     }
 }
