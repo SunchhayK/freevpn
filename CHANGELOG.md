@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.0] - 2026-12-13
+
+### Added
+
+- **Auto-connect on phone arrival (`auto_connect_on_client`, default on):** opening a Quick Tunnel stream from a phone after 120s of quiet automatically connects the gateway VPN in the last-used country on a background thread (with a 60s cooldown after an explicit Disconnect, or 30 minutes if a phone was connected at disconnect time). Toggleable via Settings → Schedule, `POST /api/schedule`, and `us-proxy gateway-admin schedule set --phone-auto-connect on|off`.
+- **Zero-typing magic pairing:** added short-lived, single-use pairing codes (`POST /api/pair`, unauthenticated `POST /api/pair/claim`, `/setup` entry route, and `us-proxy gateway-admin pair`) plus `POST /api/phone/prepare` to warm up the gateway VPN during phone import.
+- **OS-aware 2-step Phone Setup & Focus Home Screen:** the Phone PWA detects iOS, Android, and Desktop, displays a scannable pairing QR on desktop or a single recommended 1-tap Hiddify import with a live connected banner on phones, moves Direct OpenVPN/WireGuard/Tailscale under **Other methods**, puts a 72px power toggle and 1-tap country pills above the fold, and collapses **Details & tools** by default on mobile screens.
+- **1-tap PWA & Shortcuts actions:** added home-screen `shortcuts` to `manifest.json` (`Toggle VPN`, `Connect US`, `Rotate Server`, `Phone Setup`), `?action=` launch handling, and copyable shortcut URLs in Settings.
+
 ## [3.0.1] - 2026-12-13
 
 ### Added
