@@ -279,7 +279,16 @@ def _start_daemon(args: argparse.Namespace, country: str = "US") -> int:
     ]
     if country != "US":
         command += ["--country", country]
+    socks_port = getattr(args, "socks_port", None)
+    if socks_port is not None:
+        command += ["--socks-port", str(socks_port)]
+    rules = getattr(args, "rules", None)
+    if rules:
+        command += ["--rules", str(rules)]
     env = dict(os.environ)
+    auth = getattr(args, "auth", None)
+    if auth:
+        env["US_PROXY_AUTH"] = str(auth)
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(PROJECT_ROOT) + (os.pathsep + existing if existing else "")
     try:
@@ -339,19 +348,33 @@ def _cmd_start(args: argparse.Namespace) -> int:
     if args.mode in {"tor", "auto"}:
         tor = TorBackend() if country == "US" else TorBackend(country=country)
 
+    socks_port = getattr(args, "socks_port", None)
+    rules = getattr(args, "rules", None)
+    auth = getattr(args, "auth", None) or os.environ.get("US_PROXY_AUTH") or None
+
     print(
         f"Starting {country} proxy on http://{args.host}:{args.port} (mode={args.mode})."
     )
+    if socks_port is not None:
+        print(f"SOCKS5 listener on socks5://{args.host}:{socks_port}.")
     print("Press Ctrl+C to stop.")
 
     previous = _install_signal_handlers()
     try:
+        extra_kwargs: Dict[str, Any] = {}
+        if socks_port is not None:
+            extra_kwargs["socks_port"] = int(socks_port)
+        if rules:
+            extra_kwargs["rules"] = rules
+        if auth:
+            extra_kwargs["auth"] = auth
         run_server(
             host=args.host,
             port=args.port,
             mode=args.mode,
             pool=pool,
             tor=tor,
+            **extra_kwargs,
         )
     except PortInUseError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1766,12 +1789,21 @@ def build_parser() -> argparse.ArgumentParser:
             "  ./us-proxy vpngate export        save a free US OpenVPN profile\n"
             "  ./us-proxy vpngate share         serve a profile for a phone/PC + QR\n"
             "  ./us-proxy vpn start             open a US OpenVPN tunnel (admin prompt)\n"
+            "  ./us-proxy --profile work start  start with a saved profile's settings\n"
+            "  ./us-proxy config init           write a commented config file\n"
+            "  ./us-proxy completion zsh        print a shell completion script\n"
+            "\n"
+            "Unset options fall back to US_PROXY_* environment variables, the active\n"
+            "profile, then the config file (see './us-proxy config path').\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--version", action="version", version=f"us-proxy {__version__}"
     )
+    from . import config as user_config
+
+    user_config.add_global_arguments(parser)
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
 
     # start -----------------------------------------------------------------
@@ -1797,6 +1829,22 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=10,
         help="number of verified pool proxies to keep (default: %(default)s)",
+    )
+    start.add_argument(
+        "--socks-port",
+        type=int,
+        default=None,
+        help="optional SOCKS5 listener port on the same host (e.g. 1080)",
+    )
+    start.add_argument(
+        "--rules",
+        default=None,
+        help="path to a split-tunnel routing rules file",
+    )
+    start.add_argument(
+        "--auth",
+        default=None,
+        help="require HTTP Basic / SOCKS5 auth as USER:PASS (or US_PROXY_AUTH env)",
     )
     _add_country_argument(start)
     start.set_defaults(func=_cmd_start)
@@ -2229,8 +2277,59 @@ def _cmd_gateway(args: argparse.Namespace) -> int:
 
 
 def main(args: Optional[Sequence[str]] = None) -> int:
+    from . import config as user_config
+    from . import log as user_log
+
+    argv = list(sys.argv[1:] if args is None else args)
     parser = build_parser()
-    parsed = parser.parse_args(args)
+    user_config.propagate_global_arguments(parser)
+    user_config.install_suggestions(parser)
+    parsed = parser.parse_args(argv)
+
+    # Fill options the user did not type: env > profile > config > default.
+    # ``config``/``profile``/``completion`` set ``lenient_config`` so a broken
+    # file or unknown profile never stops them from repairing it.
+    lenient = bool(getattr(parsed, "lenient_config", False))
+    path = user_config.config_path(getattr(parsed, "global_config", None))
+    try:
+        layers = user_config.load_layers(
+            path, getattr(parsed, "global_profile", None), strict=False
+        )
+    except user_config.ConfigError as exc:
+        if not lenient:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        layers = user_config.Layers(path=path)
+    explicit = user_config.explicit_dests(parser, argv)
+    try:
+        applied = user_config.apply_to_namespace(parser, parsed, layers, explicit)
+    except user_config.ConfigError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if not lenient:
+        for warning in layers.warnings:
+            user_config.warn(warning)
+
+    verbose = int(getattr(parsed, "global_verbose", 0) or 0)
+    quiet = int(getattr(parsed, "global_quiet", 0) or 0)
+    if "global_log_level" not in explicit and (verbose or quiet):
+        level = user_log.resolve_level(None, verbose, quiet)
+    else:
+        level = user_log.resolve_level(
+            getattr(parsed, "global_log_level", None) or user_log.DEFAULT_LEVEL
+        )
+    no_color = bool(getattr(parsed, "global_no_color", False))
+    if no_color:
+        # Exported so helpers and child processes stay plain as well.
+        os.environ["NO_COLOR"] = "1"
+    logger = user_log.setup_logging(
+        level,
+        getattr(parsed, "global_log_format", None) or "text",
+        color=False if no_color else None,
+    )
+    for dest, source in sorted(applied.items()):
+        logger.debug("%s=%r from %s", dest, getattr(parsed, dest, None), source)
+
     command = getattr(parsed, "command", None)
     if not command:
         parser.print_help()
