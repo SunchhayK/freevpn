@@ -1,0 +1,475 @@
+package main
+
+import (
+	"bufio"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const testKey = "test-relay-key-0123456789abcdef"
+
+// writeCert writes a self-signed certificate for 127.0.0.1 and returns it.
+func writeCert(t *testing.T, certFile, keyFile string, serial int64) *x509.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: "freevpn-relay-test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:              []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+// echoServer accepts TCP connections on 127.0.0.1 and echoes every byte.
+func echoServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}()
+		}
+	}()
+	return ln.Addr().String()
+}
+
+type testRelay struct {
+	addr  string
+	roots *x509.CertPool
+}
+
+func startRelay(t *testing.T, allowPrivate bool, n *notifier) testRelay {
+	t.Helper()
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "relay.crt"), filepath.Join(dir, "relay.key")
+	cert := writeCert(t, certFile, keyFile, 1)
+	certs, err := newCertLoader(certFile, keyFile, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config{Fwmark: 0, AllowPrivate: allowPrivate}
+	srv := newServer(newRelay(cfg, testKey, n), certs)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ServeTLS(ln, "", "") }()
+	t.Cleanup(func() { srv.Close() })
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	return testRelay{addr: ln.Addr().String(), roots: roots}
+}
+
+func (tr testRelay) h2Client(t *testing.T) *http.Client {
+	t.Helper()
+	var p http.Protocols
+	p.SetHTTP2(true)
+	return &http.Client{Transport: &http.Transport{
+		Protocols:       &p,
+		TLSClientConfig: &tls.Config{RootCAs: tr.roots, ServerName: "127.0.0.1"},
+	}}
+}
+
+// h2Connect opens an HTTP/2 CONNECT stream to target through the relay.
+func (tr testRelay) h2Connect(t *testing.T, target string, hdr http.Header) (*http.Response, *io.PipeWriter) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest(http.MethodConnect, "https://"+tr.addr, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = target
+	for k, v := range hdr {
+		req.Header[k] = v
+	}
+	resp, err := tr.h2Client(t).Do(req)
+	if err != nil {
+		t.Fatalf("h2 CONNECT: %v", err)
+	}
+	t.Cleanup(func() { resp.Body.Close(); pw.Close() })
+	return resp, pw
+}
+
+func keyHeaders() http.Header { return http.Header{keyHeader: {testKey}} }
+
+func basicHeaders(user, pass string) http.Header {
+	v := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+	return http.Header{"Proxy-Authorization": {"Basic " + v}}
+}
+
+func roundTrip(t *testing.T, w io.Writer, r io.Reader, msg string) {
+	t.Helper()
+	if _, err := io.WriteString(w, msg); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(msg))
+	if _, err := io.ReadFull(r, got); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != msg {
+		t.Fatalf("echo mismatch: got %q want %q", got, msg)
+	}
+}
+
+func TestHTTP2ConnectTunnel(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	resp, pw := tr.h2Connect(t, echo, keyHeaders())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("negotiated %s, want HTTP/2", resp.Proto)
+	}
+	roundTrip(t, pw, resp.Body, "hello over h2\n")
+	roundTrip(t, pw, resp.Body, strings.Repeat("x", 100_000))
+	// Half-close: the echo server sees EOF, closes, and the stream ends.
+	pw.Close()
+	if rest, err := io.ReadAll(resp.Body); err != nil || len(rest) != 0 {
+		t.Fatalf("after half-close: %q, %v", rest, err)
+	}
+}
+
+func TestHTTP2ConcurrentStreams(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	client := tr.h2Client(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			req, _ := http.NewRequest(http.MethodConnect, "https://"+tr.addr, pr)
+			req.Host = echo
+			req.Header.Set(keyHeader, testKey)
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer resp.Body.Close()
+			msg := strings.Repeat(string(rune('a'+i)), 5000)
+			go io.WriteString(pw, msg)
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != msg {
+				t.Errorf("stream %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+// h1Connect dials the relay over TLS (ALPN http/1.1) and sends CONNECT.
+func (tr testRelay) h1Connect(t *testing.T, target string, extra string) (*tls.Conn, *bufio.Reader, *http.Response) {
+	t.Helper()
+	conn, err := tls.Dial("tcp", tr.addr, &tls.Config{
+		RootCAs: tr.roots, ServerName: "127.0.0.1", NextProtos: []string{"http/1.1"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if got := conn.ConnectionState().NegotiatedProtocol; got != "http/1.1" {
+		t.Fatalf("ALPN %q", got)
+	}
+	_, _ = io.WriteString(conn, "CONNECT "+target+" HTTP/1.1\r\nHost: "+target+"\r\n"+extra+"\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn, br, resp
+}
+
+func TestHTTP1ConnectTunnel(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	conn, br, resp := tr.h1Connect(t, echo, keyHeader+": "+testKey+"\r\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	roundTrip(t, conn, br, "hello over http/1.1\n")
+	roundTrip(t, conn, br, strings.Repeat("y", 70_000))
+	_ = conn.CloseWrite()
+	if rest, err := io.ReadAll(br); err != nil || len(rest) != 0 {
+		t.Fatalf("after half-close: %q, %v", rest, err)
+	}
+}
+
+func TestHTTP1ConnectBasicAuth(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	auth := basicHeaders(basicUser, testKey).Get("Proxy-Authorization")
+	conn, br, resp := tr.h1Connect(t, echo, "Proxy-Authorization: "+auth+"\r\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	roundTrip(t, conn, br, "basic ok")
+}
+
+func TestHTTP2BasicAuth(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	resp, pw := tr.h2Connect(t, echo, basicHeaders(basicUser, testKey))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	roundTrip(t, pw, resp.Body, "basic over h2")
+}
+
+func TestAuthRejected(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	cases := map[string]http.Header{
+		"missing":         {},
+		"wrong key":       {keyHeader: {"nope-nope-nope-nope"}},
+		"wrong basic":     basicHeaders(basicUser, "wrong"),
+		"wrong user":      basicHeaders("admin", testKey),
+		"garbage basic":   {"Proxy-Authorization": {"Basic !!!"}},
+		"bearer scheme":   {"Proxy-Authorization": {"Bearer " + testKey}},
+		"key prefix only": {keyHeader: {testKey[:10]}},
+	}
+	for name, hdr := range cases {
+		t.Run(name, func(t *testing.T) {
+			resp, _ := tr.h2Connect(t, echo, hdr)
+			if resp.StatusCode != http.StatusProxyAuthRequired {
+				t.Fatalf("status %d, want 407", resp.StatusCode)
+			}
+			if got := resp.Header.Get("Proxy-Authenticate"); got != `Basic realm="FreeVPN"` {
+				t.Fatalf("Proxy-Authenticate %q", got)
+			}
+		})
+	}
+	_, _, resp := tr.h1Connect(t, echo, "")
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("h1 status %d, want 407", resp.StatusCode)
+	}
+}
+
+func TestNonConnectIs404(t *testing.T) {
+	tr := startRelay(t, true, nil)
+	resp, err := tr.h2Client(t).Get("https://" + tr.addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if resp.Header.Get("Proxy-Authenticate") != "" {
+		t.Fatal("404 must not advertise proxy auth")
+	}
+}
+
+func TestPrivateDestinationsBlocked(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, false, nil)
+	_, port, _ := net.SplitHostPort(echo)
+	for _, target := range []string{echo, "localhost:" + port, "10.0.0.1:443", "[::1]:" + port, "169.254.169.254:80"} {
+		resp, _ := tr.h2Connect(t, target, keyHeaders())
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s: status %d, want 403", target, resp.StatusCode)
+		}
+	}
+}
+
+func TestBlockedIP(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1",
+		"169.254.169.254", "100.64.0.1", "100.127.255.255", "0.0.0.0", "224.0.0.1",
+		"255.255.255.255", "::1", "fe80::1", "fd00::1", "::ffff:127.0.0.1", "::",
+	}
+	for _, s := range blocked {
+		if !blockedIP(netip.MustParseAddr(s)) {
+			t.Errorf("%s should be blocked", s)
+		}
+	}
+	for _, s := range []string{"1.1.1.1", "8.8.8.8", "100.128.0.1", "172.32.0.1", "2606:4700::1111"} {
+		if blockedIP(netip.MustParseAddr(s)) {
+			t.Errorf("%s should be allowed", s)
+		}
+	}
+}
+
+func TestCertificateHotReload(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "relay.crt"), filepath.Join(dir, "relay.key")
+	writeCert(t, certFile, keyFile, 1)
+	loader, err := newCertLoader(certFile, keyFile, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial := func() int64 {
+		c, err := loader.GetCertificate(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(c.Certificate[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf.SerialNumber.Int64()
+	}
+	if got := serial(); got != 1 {
+		t.Fatalf("serial %d", got)
+	}
+	writeCert(t, certFile, keyFile, 2)
+	later := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(certFile, later, later)
+	if got := serial(); got != 2 {
+		t.Fatalf("after renewal serial %d, want 2", got)
+	}
+	// A broken renewal keeps serving the last good certificate.
+	_ = os.WriteFile(certFile, []byte("not a cert"), 0o600)
+	if got := serial(); got != 2 {
+		t.Fatalf("after bad write serial %d, want 2", got)
+	}
+}
+
+func TestCertificateReloadThrottled(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "relay.crt"), filepath.Join(dir, "relay.key")
+	writeCert(t, certFile, keyFile, 1)
+	loader, err := newCertLoader(certFile, keyFile, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = loader.GetCertificate(nil)
+	writeCert(t, certFile, keyFile, 2)
+	c, _ := loader.GetCertificate(nil)
+	leaf, _ := x509.ParseCertificate(c.Certificate[0])
+	if leaf.SerialNumber.Int64() != 1 {
+		t.Fatal("reload should wait for the check interval")
+	}
+}
+
+func TestNotifierEvents(t *testing.T) {
+	var mu sync.Mutex
+	var events []event
+	var badKey bool
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev event
+		_ = json.NewDecoder(r.Body).Decode(&ev)
+		mu.Lock()
+		if r.Header.Get(internalHeader) != "internal-secret" {
+			badKey = true
+		}
+		events = append(events, ev)
+		mu.Unlock()
+	}))
+	defer gw.Close()
+	n := newNotifier(gw.URL, "internal-secret")
+	echo := echoServer(t)
+	tr := startRelay(t, true, n)
+	resp, pw := tr.h2Connect(t, echo, keyHeaders())
+	roundTrip(t, pw, resp.Body, "count me")
+	pw.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		var sawConnect, sawDisconnect bool
+		var rx, tx int64
+		for _, ev := range events {
+			switch ev.Event {
+			case "connect":
+				sawConnect = true
+			case "disconnect":
+				sawDisconnect = true
+			case "activity":
+				rx += ev.RX
+				tx += ev.TX
+			}
+		}
+		mu.Unlock()
+		if sawConnect && sawDisconnect && rx == 8 && tx == 8 {
+			if badKey {
+				t.Fatal("notification sent without the internal key")
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("events not delivered: %+v", events)
+}
+
+func TestParseConfig(t *testing.T) {
+	cfg, err := parseConfig([]string{"--fwmark", "0x100", "--dns", "1.1.1.1, 9.9.9.9:5353", "--listen", "127.0.0.1:9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Fwmark != 256 {
+		t.Fatalf("fwmark %d", cfg.Fwmark)
+	}
+	if strings.Join(cfg.DNS, ",") != "1.1.1.1:53,9.9.9.9:5353" {
+		t.Fatalf("dns %v", cfg.DNS)
+	}
+	if cfg.AllowPrivate {
+		t.Fatal("allow-private must default to false")
+	}
+	if _, err := parseConfig([]string{"--fwmark", "zz"}); err == nil {
+		t.Fatal("bad fwmark accepted")
+	}
+}

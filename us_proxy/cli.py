@@ -2249,6 +2249,11 @@ def build_parser() -> argparse.ArgumentParser:
     gw.add_argument("--wg-tailscale", default="", help="Tailscale host for iPhone WireGuard QR")
     gw.add_argument("--wg-lan", default="", help="LAN host for iPhone WireGuard QR")
     gw.add_argument(
+        "--relay-host",
+        default="",
+        help="public TLS host of the Apple Network Relay (default: $FREEVPN_RELAY_HOST)",
+    )
+    gw.add_argument(
         "--no-bootstrap",
         action="store_true",
         help="skip WireGuard/iptables bootstrap (for UI preview only)",
@@ -2271,6 +2276,7 @@ def _cmd_gateway(args: argparse.Namespace) -> int:
         wg_port=args.wg_port,
         wg_tailscale_host=args.wg_tailscale,
         wg_lan_host=args.wg_lan,
+        relay_host=args.relay_host,
         bootstrap=not bool(args.no_bootstrap),
     )
     return 0

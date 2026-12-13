@@ -18,6 +18,8 @@
   };
 
   // iPadOS reports itself as a Mac, so touch support tells them apart.
+  // ios | android | macos | desktop; macOS behaves as a desktop (pairing QR)
+  // but can also install the no-app Apple Network Relay profile itself.
   function detectPlatform() {
     const ua = navigator.userAgent || "";
     const plat = navigator.platform || "";
@@ -25,7 +27,12 @@
       return "ios";
     }
     if (/Android/i.test(ua)) return "android";
+    if (/^Mac/i.test(plat) || /Macintosh|Mac OS X/i.test(ua)) return "macos";
     return "desktop";
+  }
+
+  function isDesktopPlatform(plat) {
+    return plat === "desktop" || plat === "macos";
   }
 
   // static/i18n.js loads first; fall back to raw keys if it failed to load.
@@ -91,6 +98,8 @@
     wgConfigText: "",
     wgEndpoint: "",
     tunnel: null,
+    // /api/relay/config: Apple Network Relay (no-app iPhone / Mac profile).
+    relay: null,
     pollTimer: null,
     // This device's own egress check (see static/verify.js). status is
     // idle | checking | ok | error; gatewayIp is the VPN IP it was measured
@@ -593,7 +602,7 @@
     }
 
     const ipEl = $("ipValue");
-    const onPhone = state.platform !== "desktop";
+    const onPhone = !isDesktopPlatform(state.platform);
     if (isDisconnecting) {
       $("ipLabel").textContent = t("hero.status");
       ipEl.textContent = t("status.disconnecting");
@@ -742,7 +751,7 @@
       setupBtn.className = "icon-btn setup-pill accent";
     }
     $("phoneCallout").hidden = linked || deviceVerified || state.phoneEverLinked || deviceBypassed ||
-      checkFailed || state.platform === "desktop";
+      checkFailed || isDesktopPlatform(state.platform);
 
     const rateText = running && state.samples.length
       ? `↓ ${$("downRate").textContent}` + (st.ping_ms ? ` · ${t("tele.ping", { ms: st.ping_ms })}` : "")
@@ -1308,7 +1317,7 @@
     const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     picker.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
     // Only focus search with a keyboard; on phones it would pop the keyboard up.
-    if (state.platform === "desktop") $("searchInput").focus({ preventScroll: true });
+    if (isDesktopPlatform(state.platform)) $("searchInput").focus({ preventScroll: true });
   }
 
   function sleep(ms) {
@@ -1605,6 +1614,8 @@
       $("openSingboxBtn").href = links.singbox || "#";
       $("tunnelQrBox").innerHTML = cfg.qr_svg ||
         '<div class="empty-msg">Address too long for a QR code; use Copy Link.</div>';
+      if (cfg.relay_enabled && !state.relay) loadRelayConfig();
+      else applyPlatformGuide();
     } catch (err) {
       $("tunnelOriginChip").textContent = window.location.origin;
       if (!(err instanceof UnauthorizedError)) showError(err.message);
@@ -1674,24 +1685,77 @@
     } else loadWireGuardConfig();
   }
 
+  // -- Apple Network Relay: a .mobileconfig profile, no VPN app ------------
+
+  function relayEnabled() {
+    return Boolean(
+      (state.relay && state.relay.enabled) ||
+      (state.tunnel && state.tunnel.relay_enabled) ||
+      state.status.relay_enabled
+    );
+  }
+
+  // The relay is the primary path on iPhone/iPad whenever the gateway has it.
+  function relayPrimary() {
+    return state.platform === "ios" && relayEnabled();
+  }
+
+  // Same-origin path, so it works whichever host the PWA was opened on.
+  function relayProfileHref() {
+    const url = state.relay && state.relay.mobileconfig_url;
+    if (!url) return "#";
+    let path;
+    try {
+      const u = new URL(url, window.location.origin);
+      path = u.pathname + u.search;
+    } catch (_) {
+      return "#";
+    }
+    if (state.tunnelOrigin) path += "&origin=" + encodeURIComponent(state.tunnelOrigin);
+    return path;
+  }
+
+  async function loadRelayConfig() {
+    const qs = state.tunnelOrigin ? "?origin=" + encodeURIComponent(state.tunnelOrigin) : "";
+    try {
+      const cfg = await apiOptional("/api/relay/config" + qs);
+      state.relay = cfg && cfg.ok ? cfg : null;
+    } catch (_) {
+      state.relay = null;
+    }
+    $("installRelayBtn").href = relayProfileHref();
+    $("macRelayBtn").href = relayProfileHref();
+    applyPlatformGuide();
+    renderSetupProgress();
+  }
+
   function applyPlatformGuide() {
     const plat = state.platform;
-    const desktop = plat === "desktop";
+    const desktop = isDesktopPlatform(plat);
+    const relay = relayPrimary();
     $("guideDesktop").hidden = !desktop || state.desktopShowSteps;
     $("guideMobile").hidden = desktop && !state.desktopShowSteps;
+    $("guideRelay").hidden = !relay;
+    $("macRelay").hidden = !(plat === "macos" && relayEnabled());
+    // Hiddify stays one tap away: inside "Prefer an app?" when the relay leads.
+    const alt = $("hiddifyAlt");
+    const mobile = $("guideMobile");
+    alt.hidden = !relay;
+    if (relay && mobile.parentNode !== alt) alt.appendChild(mobile);
+    else if (!relay && mobile.parentNode === alt) alt.after(mobile);
     const store = $("storeLink");
-    const alt = $("storeLinkAlt");
+    const storeAlt = $("storeLinkAlt");
     if (plat === "android") {
       store.href = STORE_LINKS.android;
       store.textContent = t("setup.storeAndroid");
-      alt.hidden = true;
+      storeAlt.hidden = true;
     } else {
       store.href = STORE_LINKS.ios;
       store.textContent = t("setup.storeIos");
       // On a desktop the steps may be for either phone, so offer both stores.
-      alt.hidden = !desktop;
-      alt.href = STORE_LINKS.android;
-      alt.textContent = t("setup.storeAndroid");
+      storeAlt.hidden = !desktop;
+      storeAlt.href = STORE_LINKS.android;
+      storeAlt.textContent = t("setup.storeAndroid");
     }
     $("step1Title").textContent = t("setup.install");
     // Streisand is iOS-only; v2rayNG (Android) imports the copied link.
@@ -1720,16 +1784,51 @@
       $("phoneDone").className = "phone-done" + (p.verified ? " ok" : " pending");
       if (p.verified && state.phoneWasLinked === false) announce(doneText);
     } else {
-      const waitingForScan = state.platform === "desktop" && !state.desktopShowSteps;
+      const waitingForScan = isDesktopPlatform(state.platform) && !state.desktopShowSteps;
       $("phoneProgressText").textContent = st.running && p.bypassed
         ? t("setup.notRouted")
         : st.running && p.kind === "failed"
           ? t("setup.checkFailed")
           : waitingForScan
             ? t("setup.waitScan")
-            : state.setupStep === 2 ? t("setup.step2of2") : t("setup.step1of2");
+            : state.setupStep === 2
+              ? t(relayPrimary() ? "relay.step2of2" : "setup.step2of2")
+              : t("setup.step1of2");
     }
+    renderRelayVerify();
     state.phoneWasLinked = Boolean(p.verified);
+  }
+
+  // Green only once this iPhone's own egress IP matches the gateway VPN IP.
+  function renderRelayVerify() {
+    if ($("guideRelay").hidden) return;
+    const st = state.status;
+    const p = state.protection;
+    const v = state.verify;
+    let kind = "pending";
+    let text;
+    const ready = st.relay_ready !== undefined ? st.relay_ready : (state.relay ? state.relay.ready : true);
+    if (relayEnabled() && ready === false) {
+      kind = "warn";
+      text = t("relay.notReady");
+    } else if (!st.running) {
+      text = t("relay.vpnOff");
+    } else if (p.verified) {
+      kind = "ok";
+      text = t("relay.verified", { ip: v.ip || st.ip || "" });
+    } else if (p.bypassed && v.ip) {
+      kind = "warn";
+      text = t("relay.notRouted", { ip: v.ip });
+    } else if (p.kind === "failed") {
+      kind = "warn";
+      text = t("relay.checkFailed");
+    } else if (v.status === "checking" || p.kind === "verifying") {
+      text = t("relay.checking");
+    } else {
+      text = t("relay.waiting");
+    }
+    $("relayVerify").className = "relay-verify " + kind;
+    $("relayVerifyText").textContent = text;
   }
 
   function openSetup(tab = null) {
@@ -1740,6 +1839,7 @@
     renderSetupProgress();
     maybeAutoVerify(); // faster re-checks while the sheet waits for this phone
     loadTunnelConfig();
+    if (relayEnabled()) loadRelayConfig();
     if (!$("guideDesktop").hidden) loadPairing();
     if (tab) {
       $("otherMethods").open = true;
@@ -1777,6 +1877,20 @@
       preparePhone();
     });
   });
+
+  // Step 1 of the no-app flow: warm the VPN up, then let Safari download the
+  // profile (a plain navigation: iOS ignores fetch() downloads of profiles).
+  ["installRelayBtn", "macRelayBtn"].forEach((id) => {
+    $(id).addEventListener("click", (e) => {
+      if ($(id).getAttribute("href") === "#") {
+        e.preventDefault();
+        loadRelayConfig();
+        return;
+      }
+      preparePhone();
+    });
+  });
+  $("relayRecheckBtn").onclick = () => verifyDeviceIp({ force: true });
 
   // -- magic pairing (desktop QR -> phone, no token typing) -----------------
 

@@ -2247,6 +2247,76 @@ kbd {
 .other-methods > summary { min-height: 44px; display: flex; align-items: center; margin-bottom: 0; }
 .other-methods[open] > summary { margin-bottom: 10px; }
 
+/* Apple Network Relay: no-app iPhone profile (primary) and the Mac button. */
+.relay-guide .guide-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.relay-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--tint-emerald);
+  color: var(--emerald);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.relay-guide .step-title + .import-btn { margin-bottom: 14px; }
+.relay-verify {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 8px 4px 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--card-elev);
+  color: var(--text-sec);
+  font-size: 13px;
+  line-height: 1.4;
+}
+.relay-verify .link-btn { flex: 0 0 auto; margin: 0; }
+#relayVerifyText { flex: 1; }
+.relay-verify-dot {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+.relay-verify.pending .relay-verify-dot { background: var(--cyan); animation: pulse 1.4s ease-in-out infinite; }
+.relay-verify.ok {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: var(--tint-emerald);
+  color: var(--emerald);
+  font-weight: 700;
+}
+.relay-verify.ok .relay-verify-dot { background: var(--emerald); }
+.relay-verify.warn {
+  border-color: rgba(251, 191, 36, 0.4);
+  background: var(--tint-amber);
+  color: var(--amber);
+}
+.relay-verify.warn .relay-verify-dot { background: var(--amber); }
+.hiddify-alt > summary { min-height: 44px; display: flex; align-items: center; margin-bottom: 0; }
+.hiddify-alt[open] > summary { margin-bottom: 10px; }
+.mac-relay {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+  text-align: center;
+}
+.mac-relay .secondary-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 0 16px;
+  text-decoration: none;
+}
+
 .shortcut-urls {
   list-style: none;
   margin: 10px 0 12px;
@@ -2288,6 +2358,8 @@ kbd {
 :root[data-theme="light"] .details-body > .card { background: var(--card-elev); box-shadow: none; }
 :root[data-theme="light"] .quick-pill.active,
 :root[data-theme="light"] .setup-pill.linked { border-color: rgba(4, 120, 87, 0.4); }
+:root[data-theme="light"] .relay-verify.ok { border-color: rgba(4, 120, 87, 0.4); }
+:root[data-theme="light"] .relay-verify.warn { border-color: rgba(161, 77, 3, 0.4); }
 :root[data-theme="light"] .phone-callout,
 :root[data-theme="light"] .phone-progress { border-color: rgba(14, 116, 144, 0.3); }
 :root[data-theme="light"] .tab-btn.active .tab-tag { background: rgba(255, 255, 255, 0.25); }

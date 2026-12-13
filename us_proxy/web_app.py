@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from . import __version__, linux_gateway, metrics, qr, web_routes
+from . import __version__, linux_gateway, metrics, mobileconfig, qr, web_routes
 
 __all__ = ["DEFAULT_WEB_PORT", "create_server", "run_gateway_server"]
 
@@ -40,6 +40,7 @@ _CONTENT_TYPES = {
 }
 _MANIFEST_TYPE = "application/manifest+json; charset=utf-8"
 SERVICE_NAME = "freevpn-gateway"
+_LOOPBACK_ADDRS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 
 
 class GatewayHTTPServer(ThreadingHTTPServer):
@@ -152,6 +153,52 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
     def _profile_key_ok(self, query: Dict[str, Any]) -> bool:
         key = str((query.get("key") or [""])[0])
         return bool(key) and self.server.gateway.verify_profile_key(key)
+
+    def _is_direct_loopback(self) -> bool:
+        """True for a request from this host that no proxy relayed."""
+        if not self.client_address or str(self.client_address[0]) not in _LOOPBACK_ADDRS:
+            return False
+        # cloudflared or another local proxy also connects from loopback, but
+        # it adds forwarding headers; freevpn-relay never does.
+        return not any(
+            self.headers.get(name)
+            for name in ("CF-Connecting-IP", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP", "Forwarded")
+        )
+
+    def _relay_event(self) -> None:
+        """``POST /api/relay/event``: freevpn-relay reports tunnel activity."""
+        gw = self.server.gateway
+        key = self.headers.get("X-FreeVPN-Internal-Key", "")
+        if not self._is_direct_loopback() or not (key and gw.verify_profile_key(key)):
+            self._send_json({"ok": False, "error": "Forbidden"}, HTTPStatus.FORBIDDEN)
+            return
+        try:
+            body = self._read_json_body()
+            gw.record_relay_event(
+                str(body.get("event") or ""), body.get("rx", 0), body.get("tx", 0)
+            )
+        except (ValueError, UnicodeDecodeError) as exc:
+            self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+        self._send_json({"ok": True})
+
+    def _send_apple_mobileconfig(self, query: Dict[str, Any]) -> None:
+        """``GET /api/relay/apple.mobileconfig``: the no-app iPhone/Mac profile."""
+        gw = self.server.gateway
+        if not gw.relay_enabled:
+            self._send_json(
+                {"ok": False, "error": "Apple Network Relay is not configured (set FREEVPN_RELAY_HOST)"},
+                HTTPStatus.NOT_FOUND,
+            )
+            return
+        # Keep both the public PWA origin and the host this request used
+        # (e.g. a LAN name) off the relay, so the PWA always stays reachable.
+        body = gw.render_apple_relay_mobileconfig(self._tunnel_origin(query), self._request_origin({}))
+        self._send_bytes(
+            body,
+            mobileconfig.MOBILECONFIG_CONTENT_TYPE,
+            extra_headers={"Content-Disposition": 'attachment; filename="FreeVPN-Relay.mobileconfig"'},
+        )
 
     def _send_bytes(
         self,
@@ -422,6 +469,16 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
             return
+        if path == "/api/relay/apple.mobileconfig":
+            # iOS Safari downloads profiles by plain navigation: no Bearer header.
+            if not (self._profile_key_ok(query) or self._authorized()):
+                self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                return
+            try:
+                self._send_apple_mobileconfig(query)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
 
         if not self._authorized():
             self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
@@ -535,6 +592,11 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             # Open on purpose: the one-time code is the credential.
             self._claim_pairing_code()
             return
+        if path == "/api/relay/event":
+            # Loopback + profile key, not the Bearer token: freevpn-relay
+            # runs in the same container and only knows the profile key.
+            self._relay_event()
+            return
         if not self._authorized():
             self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
@@ -618,8 +680,10 @@ def run_gateway_server(
     wg_lan_host: str = "",
     wg_public_host: str = "",
     auth_token: str = "",
+    relay_host: str = "",
     bootstrap: bool = True,
 ) -> None:
+    env = os.environ.get
     gw = linux_gateway.LinuxVpnGateway(
         data_dir=data_dir,
         wg_port=wg_port,
@@ -628,6 +692,12 @@ def run_gateway_server(
         wg_tailscale_host=wg_tailscale_host or os.environ.get("FREEVPN_WG_TAILSCALE", ""),
         ts_hostname=os.environ.get("FREEVPN_TS_HOSTNAME", linux_gateway.TS_DEFAULT_HOSTNAME),
         public_url=os.environ.get("FREEVPN_PUBLIC_URL", ""),
+        relay_host=relay_host or env("FREEVPN_RELAY_HOST", ""),
+        relay_port=int(env("FREEVPN_RELAY_PORT") or linux_gateway.RELAY_DEFAULT_PORT),
+        relay_listen_port=int(env("FREEVPN_RELAY_LISTEN_PORT") or linux_gateway.RELAY_LISTEN_PORT),
+        relay_cert=env("FREEVPN_RELAY_CERT") or linux_gateway.RELAY_DEFAULT_CERT,
+        relay_key_file=env("FREEVPN_RELAY_KEY") or linux_gateway.RELAY_DEFAULT_KEY,
+        web_port=port,
     )
     if bootstrap:
         gw.bootstrap()
@@ -642,3 +712,4 @@ def run_gateway_server(
         srv.serve_forever()
     finally:
         srv.server_close()
+        gw.close()

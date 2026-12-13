@@ -155,10 +155,11 @@ Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
 `docker compose up -d --build` builds and starts `freevpn-gateway` on TCP `8787` (PWA, API, Quick Tunnel WebSocket `/ws`) and UDP `51820` (WireGuard), with a built-in Docker `HEALTHCHECK` against `/healthz`.
 
-### Three ways to connect a phone
+### Ways to connect a phone
 
 | Method | Works on | Client app | Notes |
 | --- | --- | --- | --- |
+| **Apple Network Relay** (iPhone/iPad/Mac, no app) | iOS 17+ and macOS 14+, anywhere | None: a `.mobileconfig` profile | `freevpn-relay` HTTP/2 `CONNECT` server on `8443` (TCP only), same `fwmark 0x100` kill switch. Optional, see below. |
 | **Quick Tunnel** (recommended) | 4G/5G and any Wi-Fi (works behind Cloudflare Tunnel) | Hiddify, Streisand, sing-box, v2rayNG | Local `sing-box` VLESS-over-WebSocket spliced on `/ws` with `fwmark 0x100` kill switch; one-tap import links & QR codes. |
 | **Direct OpenVPN** | Anywhere | OpenVPN Connect | Direct `.ovpn` profile bypassing the home server (cert-only for Riseup/CoopVPN; `vpn`/`vpn` for VPNGate). |
 | **WireGuard** | Home Wi-Fi or forwarded UDP `51820` | WireGuard | Multi-device peer management with per-device QR codes and `.conf` downloads. |
@@ -172,6 +173,21 @@ Tailscale exit node remains available as an opt-in legacy mode (`FREEVPN_ENABLE_
 3. **Auto-connect on phone arrival.** When a phone turns on its Quick Tunnel while the gateway VPN is idle, the gateway starts the VPN in the last-used country. It does not do this within 60 seconds of an explicit Disconnect, or for 30 minutes if a phone was connected when you disconnected. Turn it off under **Settings → Schedule → Auto-connect VPN when phone connects**, or run `gateway-admin schedule set --phone-auto-connect off`.
 
 Direct OpenVPN, WireGuard and Tailscale stay available under **Other methods** in the same sheet.
+
+### iPhone & Mac without an app (Apple Network Relay)
+
+iOS 17+ and macOS 14+ accept a `com.apple.relay.managed` profile installed by hand, with no MDM. The gateway's `freevpn-relay` (Go, stdlib only) then carries every TCP flow as an authenticated HTTP/2 `CONNECT` stream. Its sockets and DNS (`1.1.1.1`/`9.9.9.9`) carry `fwmark 0x100`, so they leave through `tun0` under the same kill switch as the Quick Tunnel. Loopback, private, link-local and CGNAT destinations are refused.
+
+The relay needs a public TLS hostname. With Tailscale Funnel on the host, no VPS is needed:
+
+```bash
+sudo tailscale cert --cert-file /srv/freevpn-certs/relay.crt --key-file /srv/freevpn-certs/relay.key your-host.your-tailnet.ts.net
+sudo tailscale funnel --bg --tcp=443 tcp://127.0.0.1:8443
+```
+
+Then publish `127.0.0.1:8443:8443/tcp`, mount the certificate directory at `/certs:ro`, and set `FREEVPN_RELAY_HOST` (see [docker-compose.override.example.yml](docker-compose.override.example.yml)). The relay starts only when the host is set and both certificate files exist; a renewed certificate is picked up without a restart.
+
+On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**: tap Allow, then Settings → Profile Downloaded → Install. The banner turns green only when the iPhone's own IP matches the gateway VPN IP. Hiddify stays one tap away under **Prefer an app or need UDP?**. On a Mac, the setup sheet adds **Use on this Mac (No App)**. Turn the relay on or off in Settings → General → VPN & Device Management. The profile keeps the PWA host, the relay host, `localhost` and `.local` direct. Relay connections count as phone arrivals, so **Auto-connect VPN when phone connects** works the same way.
 
 ### Phone PWA features
 
@@ -193,6 +209,7 @@ Configure in `docker-compose.yml` or `docker-compose.override.yml` (see [docker-
 - `FREEVPN_TOKEN`: Bearer token protecting `/api/*` and `/metrics` (the PWA prompts once; `/healthz` stays unauthenticated for container probes).
 - `FREEVPN_WG_LAN` / `FREEVPN_WG_PUBLIC`: WireGuard endpoint presets shown in the setup sheet.
 - `FREEVPN_ENABLE_TAILSCALE=1`: Start `tailscaled` at boot.
+- `FREEVPN_RELAY_HOST`: Public TLS hostname of the Apple Network Relay (empty disables it). `FREEVPN_RELAY_PORT` (default `443`) is the port in the profile, `FREEVPN_RELAY_LISTEN_PORT` (default `8443`) the container listen port, and `FREEVPN_RELAY_CERT` / `FREEVPN_RELAY_KEY` (default `/certs/relay.crt`, `/certs/relay.key`) the certificate.
 
 ### Remote administration (`gateway-admin`)
 
@@ -213,7 +230,7 @@ export FREEVPN_TOKEN=your-secret-token
 
 ### Gateway HTTP API
 
-All `/api/*` endpoints (except `/api/pair/claim`) and `/metrics` enforce `FREEVPN_TOKEN` when configured. `/healthz` is always unauthenticated.
+All `/api/*` endpoints (except `/api/pair/claim` and the loopback-only `/api/relay/event`) and `/metrics` enforce `FREEVPN_TOKEN` when configured. `/healthz` is always unauthenticated.
 
 | Endpoint | Methods | Purpose |
 | --- | --- | --- |
@@ -225,6 +242,9 @@ All `/api/*` endpoints (except `/api/pair/claim`) and `/metrics` enforce `FREEVP
 | `/api/pair` | `POST` | Mint a one-time pairing code, `pair_url` and QR |
 | `/api/pair/claim` | `POST` | **Unauthenticated:** trade a live pairing code for the gateway token, once |
 | `/api/phone/prepare` | `POST` | Quick Tunnel import data; starts the VPN in the background if it is idle |
+| `/api/relay/config` | `GET` | Apple Network Relay state, relay URL and profile download link |
+| `/api/relay/apple.mobileconfig` | `GET` | The no-app `.mobileconfig` (also accepts `?key=` with the profile key, for Safari downloads) |
+| `/api/relay/event` | `POST` | **Internal:** `freevpn-relay` connect/activity/disconnect reports; loopback only, `X-FreeVPN-Internal-Key` required |
 | `/api/status`, `/api/providers`, `/api/countries`, `/api/servers` | `GET` | Live gateway state, providers, countries, and latency-probed relays |
 | `/api/connect`, `/api/disconnect`, `/api/rotate`, `/api/probe`, `/api/killswitch`, `/api/speedtest` | `POST` | Async tunnel lifecycle, probing, kill switch, and throughput test |
 | `/api/tunnel/config`, `/api/tunnel/singbox.json`, `/api/tunnel/sub`, `/api/ovpn/profile`, `/api/wireguard/config` | `GET` | Client provisioning payloads and QR configs |
@@ -343,6 +363,7 @@ State locations:
 
 ```bash
 make test          # Python test suite (900+ hermetic pytest tests)
+make test-go       # Apple Network Relay (relay/) vet + tests, needs Go 1.24+
 make test-swift    # macOS Swift package build & XCTest suite (100 tests)
 make smoke         # Gateway HTTP smoke test (/healthz, /sw.js, /metrics, /api/*)
 make build-app     # Build macos/build/FreeVPN.app

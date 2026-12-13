@@ -10,7 +10,7 @@ VERSION  := $(shell $(PYTHON) -c "import re,pathlib;print(re.search(r'__version_
 REVISION := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 
 .DEFAULT_GOAL := help
-.PHONY: help test test-swift smoke lint lint-fix typecheck check build-app \
+.PHONY: help test test-go test-swift smoke lint lint-fix typecheck check build-app \
         docker-build docker-up docker-down docker-logs wheel clean
 
 help: ## Show this help
@@ -18,6 +18,9 @@ help: ## Show this help
 
 test: ## Run the Python test suite
 	$(PYTHON) -m pytest -q
+
+test-go: ## Build and test the Apple Network Relay (relay/, needs Go 1.24+)
+	cd relay && go vet ./... && go test -count=1 ./...
 
 test-swift: ## Build and test the macOS Swift package
 	cd macos && swift build && swift test
