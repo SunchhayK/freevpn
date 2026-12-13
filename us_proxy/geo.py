@@ -8,16 +8,18 @@ repeated calls do not hammer the free endpoints.
 
 from __future__ import annotations
 
+import concurrent.futures
 import http.client
 import ipaddress
+import re
 import json
 import socket
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import asdict, dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
     "GeoInfo",
@@ -36,6 +38,10 @@ __all__ = [
     "is_us_ip",
     "is_country_ip",
     "clear_cache",
+    "GeoConsensus",
+    "CONSENSUS_SOURCES",
+    "get_geo_consensus",
+    "parse_asn",
 ]
 
 DEFAULT_TIMEOUT = 5.0
@@ -380,9 +386,13 @@ class GeoInfo:
 _CACHE: Dict[Tuple[str, str], Tuple[float, GeoInfo]] = {}
 
 
+_CONSENSUS_CACHE: Dict[Tuple[str, str, Tuple[str, ...]], Tuple[float, "GeoConsensus"]] = {}
+
+
 def clear_cache() -> None:
     """Drop every cached lookup (mainly useful in tests)."""
     _CACHE.clear()
+    _CONSENSUS_CACHE.clear()
 
 
 def _cache_get(key: Tuple[str, str]) -> Optional[GeoInfo]:
@@ -714,6 +724,214 @@ def trace_lookup(timeout: float = TRACE_TIMEOUT) -> GeoInfo:
         country_code=loc.upper(),
         source="cloudflare-trace",
     )
+
+
+# ---------------------------------------------------------------------------
+# multi-source consensus
+# ---------------------------------------------------------------------------
+
+#: Sources queried by :func:`get_geo_consensus`, in tie-break priority order.
+#: ``cloudflare-trace`` only knows the caller's own egress address.
+CONSENSUS_SOURCES: Tuple[str, ...] = ("ip-api.com", "ipinfo.io", "cloudflare-trace")
+
+_CONSENSUS_LOOKUPS: Dict[str, str] = {
+    "ip-api.com": "_lookup_ip_api",
+    "ipinfo.io": "_lookup_ipinfo",
+    "cloudflare-trace": "_lookup_trace",
+}
+
+_ASN_RE = re.compile(r"^\s*(AS\d+)\b\s*(.*)$", re.IGNORECASE)
+
+
+def parse_asn(text: Optional[str]) -> Tuple[str, str]:
+    """``"AS13335 Cloudflare, Inc."`` -> ``("AS13335", "Cloudflare, Inc.")``."""
+    match = _ASN_RE.match(str(text or ""))
+    if not match:
+        return "", str(text or "").strip()
+    return match.group(1).upper(), match.group(2).strip()
+
+
+def _lookup_trace(ip: Optional[str], opener: Any, timeout: float) -> GeoInfo:
+    """Cloudflare trace through ``opener`` (so a proxy applies); egress only."""
+    if ip:
+        raise GeoLookupError("cloudflare-trace cannot geolocate a specific address")
+    request = urllib.request.Request(
+        TRACE_URL, headers={"User-Agent": USER_AGENT, "Accept": "text/plain"}
+    )
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            payload = response.read(TRACE_MAX_BYTES)
+    except urllib.error.HTTPError as exc:
+        raise GeoLookupError(f"{TRACE_URL} returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+        raise GeoLookupError(f"{TRACE_URL} unreachable: {exc}") from exc
+    fields: Dict[str, str] = {}
+    for line in payload.decode("utf-8", "replace").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            fields[key.strip()] = value.strip()
+    found_ip, loc = fields.get("ip"), fields.get("loc")
+    if not found_ip or not loc:
+        raise GeoLookupError(f"{TRACE_URL} returned no ip/loc")
+    return GeoInfo(ip=found_ip, country=loc.upper(), country_code=loc.upper(), source="cloudflare-trace")
+
+
+@dataclass(frozen=True)
+class GeoConsensus:
+    """Majority-vote country across several geolocation sources.
+
+    ``confident`` means at least two sources answered and a strict majority
+    of them agree.  ``info`` is the most detailed answer that agrees with the
+    winning country, with ``country_code`` set to the consensus value.
+    """
+
+    ip: str
+    country_code: str
+    country: str
+    votes: int
+    answered: int
+    queried: int
+    confident: bool
+    asn: str = ""
+    as_org: str = ""
+    org: str = ""
+    isp: str = ""
+    info: Optional[GeoInfo] = None
+    sources: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    @property
+    def agreement(self) -> float:
+        return round(self.votes / self.answered, 3) if self.answered else 0.0
+
+    def is_country(self, country: str = "US") -> bool:
+        return self.country_code.upper() == normalize_country(country)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ip": self.ip,
+            "country_code": self.country_code,
+            "country": self.country,
+            "votes": self.votes,
+            "answered": self.answered,
+            "queried": self.queried,
+            "agreement": self.agreement,
+            "confident": self.confident,
+            "asn": self.asn,
+            "as_org": self.as_org,
+            "org": self.org,
+            "isp": self.isp,
+            "info": self.info.to_dict() if self.info is not None else None,
+            "sources": {k: dict(v) for k, v in self.sources.items()},
+        }
+
+
+def _detail_rank(info: GeoInfo) -> int:
+    return sum(bool(v) for v in (info.city, info.region, info.isp, info.org, info.asn, info.timezone))
+
+
+def get_geo_consensus(
+    ip: Optional[str] = None,
+    proxy: Optional[str] = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    use_cache: bool = True,
+    sources: Optional[Sequence[str]] = None,
+) -> GeoConsensus:
+    """Query 2-3 geolocation sources in parallel and majority-vote the country.
+
+    ``sources`` picks from :data:`CONSENSUS_SOURCES` (default: all that can
+    answer; ``cloudflare-trace`` is skipped for a specific ``ip``).  Ties go to
+    the earlier source.  Raises :class:`GeoLookupError` when none answers.
+    """
+    wanted = [str(name) for name in (sources or CONSENSUS_SOURCES) if name in _CONSENSUS_LOOKUPS]
+    if ip:
+        wanted = [name for name in wanted if name != "cloudflare-trace"]
+    if not wanted:
+        raise GeoLookupError("no usable geolocation sources selected")
+    key = (proxy or "", ip or "", tuple(wanted))
+    if use_cache:
+        entry = _CONSENSUS_CACHE.get(key)
+        if entry is not None and time.monotonic() - entry[0] <= CACHE_TTL:
+            return entry[1]
+
+    def _run(name: str) -> Tuple[str, Optional[GeoInfo], Optional[str]]:
+        lookup: Callable[..., GeoInfo] = globals()[_CONSENSUS_LOOKUPS[name]]
+        try:
+            # One opener per thread: OpenerDirector is not documented thread-safe.
+            info = lookup(ip, _build_opener(proxy), timeout)
+        except GeoLookupError as exc:
+            return name, None, str(exc)
+        except Exception as exc:  # a malformed answer must not sink the vote
+            return name, None, f"{type(exc).__name__}: {exc}"
+        if not info.ip or not str(info.country_code or "").strip():
+            return name, None, "no country in answer"
+        return name, info, None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(wanted)) as pool:
+        outcomes = list(pool.map(_run, wanted))
+
+    answers: List[Tuple[str, GeoInfo]] = []
+    report: Dict[str, Dict[str, Any]] = {}
+    for name, info, error in outcomes:
+        if info is None:
+            report[name] = {"ok": False, "error": error}
+            continue
+        code = info.country_code.strip().upper()
+        answers.append((name, info))
+        report[name] = {"ok": True, "country_code": code, "ip": info.ip}
+    if not answers:
+        raise GeoLookupError(
+            "all geolocation providers failed — "
+            + "; ".join(f"{k}: {v.get('error')}" for k, v in report.items())
+        )
+
+    tally: Dict[str, int] = {}
+    for _name, info in answers:
+        code = info.country_code.strip().upper()
+        tally[code] = tally.get(code, 0) + 1
+    order = {name: idx for idx, name in enumerate(wanted)}
+    first_seen: Dict[str, int] = {}
+    for name, info in answers:
+        code = info.country_code.strip().upper()
+        first_seen[code] = min(first_seen.get(code, 99), order.get(name, 99))
+    winner = min(tally, key=lambda c: (-tally[c], first_seen[c]))
+    agreeing = [info for _n, info in answers if info.country_code.strip().upper() == winner]
+    best = max(agreeing, key=lambda info: (_detail_rank(info), -order.get(info.source, 99)))
+    merged = GeoInfo(**{**best.to_dict(), "country_code": winner})
+
+    asn = as_org = ""
+    for candidate in [best] + agreeing:
+        for text in (candidate.asn, candidate.org):
+            num, name = parse_asn(text)
+            if num:
+                asn, as_org = num, name
+                break
+        if asn:
+            break
+    org = next((i.org for i in [best] + agreeing if i.org), "")
+    isp = next((i.isp for i in [best] + agreeing if i.isp), "")
+    country = next(
+        (i.country for i in agreeing if i.country and i.country.upper() != winner),
+        SUPPORTED_COUNTRIES.get(winner, winner),
+    )
+    votes, answered = tally[winner], len(answers)
+    result = GeoConsensus(
+        ip=merged.ip,
+        country_code=winner,
+        country=country,
+        votes=votes,
+        answered=answered,
+        queried=len(wanted),
+        confident=answered >= 2 and votes * 2 > answered,
+        asn=asn,
+        as_org=as_org,
+        org=org,
+        isp=isp,
+        info=merged,
+        sources=report,
+    )
+    if use_cache:
+        _CONSENSUS_CACHE[key] = (time.monotonic(), result)
+    return result
 
 
 def get_public_ip(
