@@ -2207,6 +2207,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     gw.set_defaults(func=_cmd_gateway)
 
+    # Feature modules in us_proxy/commands/ add their own subcommands.
+    from . import commands
+
+    commands.register_all(subparsers)
+
     return parser
 
 
