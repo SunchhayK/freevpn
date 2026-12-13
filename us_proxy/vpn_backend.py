@@ -23,6 +23,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import types
 import urllib.error
@@ -34,6 +35,7 @@ from . import firewall
 from . import geo
 from . import latency
 from . import privileged_helper
+from . import session_log
 from . import system_dns
 from . import system_proxy
 from . import vpn_providers
@@ -43,6 +45,11 @@ try:  # pragma: no cover - the POSIX branch is the only one that runs here
     import pwd
 except ImportError:  # pragma: no cover - non-POSIX
     pwd = None  # type: ignore[assignment]
+
+try:  # pragma: no cover - the POSIX branch is the only one that runs here
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX
+    fcntl = None  # type: ignore[assignment]
 
 
 __all__ = [
@@ -87,6 +94,7 @@ PID_FILE_NAME = "openvpn.pid"
 LOG_FILE_NAME = "openvpn.log"
 MANAGEMENT_SOCKET_NAME = "manage.sock"
 STATE_FILE_NAME = "vpn.state"
+LOCK_FILE_NAME = "vpn.lock"
 #: The ``pf`` anchor ruleset written before :func:`firewall.install_commands`
 #: copies it to ``/etc/pf.anchors/com.usproxy``.
 ANCHOR_FILE_NAME = "pf.anchor"
@@ -146,6 +154,16 @@ DEFAULT_REMOTE_PROTO = "udp"
 SUPPORTED_PROTOS = ("tcp", "udp")
 MANAGEMENT_STOP_COMMAND = b"signal SIGTERM\nquit\n"
 MANAGEMENT_STATE_COMMAND = b"state\nquit\n"
+MANAGEMENT_STATUS_COMMAND = b"status\nquit\n"
+#: ``status`` and the stop pipelined on one connection: OpenVPN's management
+#: interface serves one client at a time, so a separate counters query right
+#: before the stop could hold the socket and make the SIGTERM connect fail.
+MANAGEMENT_STATUS_STOP_COMMAND = b"status\nsignal SIGTERM\nquit\n"
+#: Upper bound on waiting for the ``status`` answer that rides along a stop.
+MANAGEMENT_STOP_STATUS_TIMEOUT = 1.0
+#: How long ``start``/``stop``/``rotate`` wait for another us-proxy process
+#: (``vpn watch``, the menu bar app) to finish its own lifecycle step.
+LIFECYCLE_LOCK_TIMEOUT = 180.0
 SPEEDTEST_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
 
 PrivilegedRunner = Callable[[Sequence[Sequence[str]]], Any]
@@ -568,6 +586,64 @@ def _connected_remote(text: str) -> str:
     return remote
 
 
+def _management_bytes(text: str) -> Tuple[int, int]:
+    """``(bytes_in, bytes_out)`` from a management ``status`` answer, or ``(0, 0)``.
+
+    ``TUN/TAP write bytes`` is what OpenVPN delivered to the host (in) and
+    ``TUN/TAP read bytes`` what the host sent into the tunnel (out).  The
+    wire-level ``TCP/UDP`` counters, which include encapsulation overhead,
+    are the fallback when an older OpenVPN omits the TUN/TAP rows.
+    """
+    values: Dict[str, int] = {}
+    for line in (text or "").splitlines():
+        label, _, raw = line.strip().rpartition(",")
+        try:
+            values[label.strip()] = max(0, int(raw.strip()))
+        except ValueError:
+            continue
+    bytes_in = values.get("TUN/TAP write bytes", values.get("TCP/UDP read bytes", 0))
+    bytes_out = values.get("TUN/TAP read bytes", values.get("TCP/UDP write bytes", 0))
+    return (bytes_in, bytes_out)
+
+
+def _scoring_outcome(
+    provider: str,
+    server: str,
+    *,
+    success: bool,
+    connect_ms: Optional[float] = None,
+    rtt_ms: Optional[float] = None,
+    reason: Optional[str] = None,
+) -> None:
+    """Feed one connect outcome to :mod:`us_proxy.scoring` when it exists.
+
+    The module is optional: an older tree, a missing ``record_outcome`` or a
+    signature that rejects the keyword arguments degrades to a narrower call
+    or to nothing.  A scoring failure must never break a connect.
+    """
+    try:
+        from . import scoring  # type: ignore[attr-defined]
+    except ImportError:
+        return
+    record = getattr(scoring, "record_outcome", None)
+    if not callable(record):
+        return
+    try:
+        record(
+            provider,
+            server,
+            success=bool(success),
+            connect_ms=connect_ms,
+            rtt_ms=rtt_ms,
+            reason=reason,
+        )
+    except TypeError:
+        with contextlib.suppress(Exception):
+            record(provider, server, success=bool(success))
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------
 # backend
 # ---------------------------------------------------------------------------
@@ -597,6 +673,7 @@ class VpnBackend:
         provider: Optional[str] = None,
         use_helper: Optional[bool] = None,
         prober: Optional[Callable[..., Any]] = None,
+        outcome_recorder: Optional[Callable[..., Any]] = None,
     ) -> None:
         self.state_dir = (
             Path(state_dir).expanduser() if state_dir else DEFAULT_STATE_DIR
@@ -632,6 +709,183 @@ class VpnBackend:
         self.usable_candidates: List[Any] = []
         self.skipped_candidates: List[str] = []
         self._last_requires_auth: bool = True
+        #: Connect outcomes go to :mod:`us_proxy.scoring` on the live seam
+        #: only; an injected fake runner (every test) records nothing unless
+        #: the test passes its own recorder.
+        self._outcome_recorder = outcome_recorder
+        #: Re-entrancy depth of :meth:`_lifecycle_lock` (``start`` may call
+        #: ``stop``, ``rotate`` calls both) and the open lock file.
+        self._lock_depth = 0
+        self._lock_handle: Any = None
+        #: In-process guard: the depth counter above is only meaningful for
+        #: the thread holding the lock, and ``flock`` does not exclude two
+        #: threads of one process, so a second thread (the web UI serving two
+        #: requests) waits here instead of slipping past as "re-entrant".
+        self._thread_lock = threading.RLock()
+
+    # -- cross-process lifecycle lock ------------------------------------------
+
+    @property
+    def lock_file(self) -> Path:
+        return self.state_dir / LOCK_FILE_NAME
+
+    @contextlib.contextmanager
+    def _lifecycle_lock(self, timeout: float = LIFECYCLE_LOCK_TIMEOUT) -> Iterator[None]:
+        """Serialize ``start``/``stop``/``rotate`` across processes.
+
+        ``vpn watch`` reconnecting while the menu bar app runs ``vpn start``
+        would otherwise launch two jobs under one launchd label, capture the
+        in-tunnel resolver as the "previous" one, and leave DNS pointing at it
+        after the stop.  The lock is advisory (``flock`` on ``vpn.lock``) and
+        re-entrant within one backend.  A lock file that cannot be created
+        never blocks a stop: the step runs unlocked rather than not at all.
+        """
+        busy_message = (
+            "another us-proxy vpn command (vpn watch or the menu bar"
+            " app) is still starting or stopping the tunnel; try again"
+            " in a moment"
+        )
+        if not self._thread_lock.acquire(timeout=max(0.0, timeout)):
+            raise VpnBackendError(busy_message)
+        try:
+            if self._lock_depth:
+                self._lock_depth += 1
+                try:
+                    yield
+                finally:
+                    self._lock_depth -= 1
+                return
+            with self._file_lock(timeout, busy_message):
+                yield
+        finally:
+            self._thread_lock.release()
+
+    @contextlib.contextmanager
+    def _file_lock(self, timeout: float, busy_message: str) -> Iterator[None]:
+        """The cross-process half of :meth:`_lifecycle_lock` (``flock``)."""
+        handle = None
+        if fcntl is not None:
+            try:
+                self.ensure_state_dir()
+                handle = open(self.lock_file, "a+")
+            except (OSError, VpnBackendError):
+                handle = None
+        if handle is not None:
+            deadline = time.monotonic() + max(0.0, timeout)
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        handle.close()
+                        raise VpnBackendError(busy_message)
+                    time.sleep(0.2)
+                except OSError:
+                    break  # flock unsupported on this filesystem: run unlocked
+        self._lock_depth = 1
+        self._lock_handle = handle
+        try:
+            yield
+        finally:
+            self._lock_depth = 0
+            self._lock_handle = None
+            if handle is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle.close()
+
+    # -- connect outcomes and session history ---------------------------------
+
+    def _record_outcome(
+        self,
+        provider: str,
+        server: str,
+        *,
+        success: bool,
+        connect_ms: Optional[float] = None,
+        rtt_ms: Optional[float] = None,
+        reason: Optional[str] = None,
+    ) -> None:
+        """Report one relay outcome to the injected recorder or :mod:`scoring`."""
+        recorder = self._outcome_recorder
+        if recorder is None:
+            if self._runner is not osascript_runner:
+                return
+            recorder = _scoring_outcome
+        if not server:
+            return
+        try:
+            recorder(
+                str(provider or ""),
+                str(server),
+                success=bool(success),
+                connect_ms=connect_ms,
+                rtt_ms=rtt_ms,
+                reason=reason,
+            )
+        except Exception:
+            pass
+
+    @property
+    def sessions(self) -> session_log.SessionLog:
+        return session_log.SessionLog(self.state_dir)
+
+    def _open_session(self, result: Dict[str, Any]) -> None:
+        """Start a history entry for a verified tunnel; stamps ``result``."""
+        try:
+            entry = self.sessions.open(
+                country=str(result.get("target_country") or self.country or "US"),
+                provider=str(result.get("provider") or ""),
+                provider_name=str(result.get("provider_name") or ""),
+                server=str(result.get("server") or ""),
+                hostname=str(result.get("hostname") or ""),
+                server_id=str(result.get("server_id") or ""),
+                pid=result.get("pid"),
+                started_at=result.get("connected_at") or None,
+            )
+        except Exception:
+            return
+        result["session_id"] = entry["id"]
+        result["session_started_at"] = entry["started_at"]
+
+    def _close_session(
+        self,
+        reason: str,
+        counters: Optional[Tuple[int, int]] = None,
+        detail: str = "",
+    ) -> None:
+        """Close the open history entry, if any (never raises)."""
+        bytes_in, bytes_out = counters if counters else (None, None)
+        with contextlib.suppress(Exception):
+            self.sessions.close(
+                reason,
+                bytes_in=bytes_in or None,
+                bytes_out=bytes_out or None,
+                detail=detail,
+            )
+
+    def _interface_session_bytes(self, state: Dict[str, Any]) -> Tuple[int, int]:
+        """``netstat -ib`` counters of the tunnel interface, or ``(0, 0)``."""
+        tunnel_if = str(state.get("tunnel_if") or "") or (
+            self._tunnel_interface() if self._runner is osascript_runner else ""
+        )
+        return self._interface_bytes(tunnel_if) if tunnel_if else (0, 0)
+
+    def _session_bytes(self, state: Dict[str, Any]) -> Tuple[int, int]:
+        """Best available ``(bytes_in, bytes_out)`` for the running tunnel.
+
+        ``netstat -ib`` interface counters first (live seam only), then the
+        OpenVPN management socket's ``status`` counters.  ``(0, 0)`` when
+        neither answers; it is only meaningful while the tunnel is still up.
+        A stop must not use this: see :meth:`_stop_via_socket`.
+        """
+        counters = self._interface_session_bytes(state)
+        if counters == (0, 0):
+            counters = _management_bytes(
+                self._management_query(MANAGEMENT_STATUS_COMMAND)
+            )
+        return counters
 
     def _helper_active(self) -> bool:
         """True when the one-time root helper is enabled and ready on macOS."""
@@ -720,13 +974,18 @@ class VpnBackend:
         return not isinstance(data, dict)
 
     def write_state(self, state: Dict[str, Any]) -> None:
-        """Best-effort record of the last start/stop; never fatal."""
+        """Best-effort record of the last start/stop; never fatal.
+
+        Written to a temp file and renamed over ``vpn.state``: a plain
+        truncate-and-write let a concurrent reader (``vpn status`` from the
+        menu bar app, a second ``vpn stop``) see an empty file, which reads as
+        "no kill switch" and skipped the anchor removal.  A failed write now
+        leaves the previous state intact instead of a truncated one.
+        """
         try:
             self.ensure_state_dir()
-            self.state_file.write_text(
-                json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-        except (OSError, VpnBackendError):
+            session_log.atomic_write_json(self.state_file, state)
+        except (OSError, VpnBackendError, TypeError, ValueError):
             pass
 
     def read_pid(self) -> Optional[int]:
@@ -1635,6 +1894,29 @@ class VpnBackend:
         ``_rotation`` (internal, from :meth:`rotate`) carries the providers and
         relays already visited so Auto rotation moves across providers.
         """
+        with self._lifecycle_lock():
+            return self._start_locked(
+                servers=servers,
+                index=index,
+                count=count,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                server_id=server_id,
+                switch=switch,
+                _rotation=_rotation,
+            )
+
+    def _start_locked(
+        self,
+        servers: Optional[Sequence[Any]] = None,
+        index: int = 0,
+        count: int = 8,
+        timeout: float = START_TIMEOUT,
+        poll_interval: float = POLL_INTERVAL,
+        server_id: Optional[str] = None,
+        switch: bool = False,
+        _rotation: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         index = max(0, int(index))
         count = max(1, int(count))
         binary = self.binary
@@ -1646,7 +1928,7 @@ class VpnBackend:
         running = self.running_pid()
         if running:
             if switch:
-                self.stop()
+                self.stop(reason="switched")
             else:
                 archived = self.read_state()
                 # A non-US start records its target; without one the tunnel was
@@ -1689,6 +1971,25 @@ class VpnBackend:
                     # The relay's tunnel came up and its exit was already verified,
                     # so a local step failing says nothing about the relay.
                     return self._rollback(state, str(exc), demote=False)
+                # A tunnel started before session history existed (or whose
+                # history file was cleared) gets an entry now.
+                current = self.sessions.current()
+                if current is None:
+                    if archived.get("connected_at") and not state.get("connected_at"):
+                        state["connected_at"] = archived["connected_at"]
+                    self._open_session(state)
+                    if state.get("session_id"):
+                        merged = self.read_state()
+                        merged.update(
+                            {
+                                "session_id": state["session_id"],
+                                "session_started_at": state["session_started_at"],
+                            }
+                        )
+                        self.write_state(merged)
+                else:
+                    state["session_id"] = current.get("id")
+                    state["session_started_at"] = current.get("started_at")
                 return state
 
         probes: Dict[Tuple[str, int, str], latency.ProbeResult] = {}
@@ -1830,7 +2131,7 @@ class VpnBackend:
             if last or not relay_failed:
                 return result
             if self.running_pid():
-                self.stop()
+                self.stop(reason="rollback")
         return result
 
     def _launch_and_verify(
@@ -1861,6 +2162,12 @@ class VpnBackend:
             warning = f"Skipped {len(skipped)} unusable {noun} ({'; '.join(skipped)})"
             print(warning, file=sys.stderr)
 
+        # A pid file left by an earlier tunnel (a crash, a cancelled stop, a
+        # rolled-back batch) must not be mistaken for the new daemon: launchd
+        # returns before OpenVPN writes its own, and a recycled pid is alive,
+        # so ``_wait_for_pid`` would report the stale one as started.
+        self._forget_pid()
+        launched_at = time.monotonic()
         if self._helper_active():
             try:
                 privileged_helper.run_start(
@@ -1898,6 +2205,7 @@ class VpnBackend:
             "hostname": endpoints[0]["hostname"] if endpoints else "",
             "provider": _server_provider_id(primary),
             "provider_name": _server_provider_name(primary),
+            "server_id": str(getattr(primary, "id", "") or ""),
             "ping_ms": measured_rtt or _server_ping_ms(primary),
             "measured_ping_ms": measured_rtt,
             "speed_mbps": getattr(primary, "speed_mbps", None),
@@ -1933,6 +2241,14 @@ class VpnBackend:
             }
         )
         result.update(self._verify_egress(timeout, poll_interval))
+        if result.get("egress") == EGRESS_US:
+            self._record_outcome(
+                str(result.get("provider") or ""),
+                str(result.get("server_id") or result.get("server") or ""),
+                success=True,
+                connect_ms=round((time.monotonic() - launched_at) * 1000.0, 1),
+                rtt_ms=measured_rtt,
+            )
 
         # Remember a relay that connected but did not give the target exit, so
         # the next start demotes it behind the clean candidates (the top-scored
@@ -1953,6 +2269,7 @@ class VpnBackend:
                 # The relay's tunnel came up and its exit was already verified,
                 # so a local step failing says nothing about the relay.
                 return self._rollback(result, str(exc), demote=False)
+            self._open_session(result)
 
         self.write_state(result)
         return result
@@ -2005,6 +2322,12 @@ class VpnBackend:
             if primary and primary not in bad_list:
                 bad_list.append(primary)
             result["bad_servers"] = bad_list
+            self._record_outcome(
+                str(result.get("provider") or archived.get("provider") or ""),
+                str(result.get("server_id") or archived.get("server_id") or primary),
+                success=False,
+                reason=reason,
+            )
         elif "bad_servers" not in result and archived.get("bad_servers") is not None:
             result["bad_servers"] = list(archived["bad_servers"])
         # What this attempt armed lives in ``result``; an already-running tunnel
@@ -2022,11 +2345,20 @@ class VpnBackend:
         # ``vpn.state`` says down, so the live path removes the job too, and the
         # teardown rides along in the same batch.
         pid = result.get("pid") or self.read_pid()
+        # Only a tunnel that already had a verified session (the already-
+        # running path) has an open entry; a fresh attempt never opened one,
+        # and an older open entry is closed as "lost" by the next start.
+        had_session = bool(result.get("already_running"))
+        counters = self._session_bytes(teardown_state) if (pid and had_session) else (0, 0)
         if self._runner is osascript_runner and pid:
             self._stop_with_launchd(pid, SOCKET_STOP_TIMEOUT, teardown_state)
             self._restore_resolvers(teardown_state)
         else:
             self._teardown_leak_protection(teardown_state)
+        if had_session:
+            self._close_session("rollback", counters, detail=reason)
+        for key in ("session_id", "session_started_at"):
+            result.pop(key, None)
         result.update(
             {"running": False, "started": False, "pid": None, "error": reason}
         )
@@ -2037,18 +2369,43 @@ class VpnBackend:
         self.write_state(result)
         return result
 
-    def stop(self, timeout: float = STOP_TIMEOUT) -> bool:
+    def stop(self, timeout: float = STOP_TIMEOUT, *, reason: str = "stopped") -> bool:
         """Stop the tunnel: the management socket first, then the pid kill.
 
         Every return path takes the kill switch off first and repoints the
         resolvers last, so an armed anchor can never outlive its tunnel and cut
         the host off: nothing is recorded as down until the teardown succeeded,
         which leaves a failed one armed for the next ``vpn stop`` to retry.
+
+        ``reason`` ends the open history session ("stopped", "rotated",
+        "switched", "watch-reconnect", ...); a tunnel that was already gone
+        ends it as "lost" instead.
         """
+        with self._lifecycle_lock():
+            return self._stop_locked(timeout, reason=reason)
+
+    def _stop_locked(self, timeout: float = STOP_TIMEOUT, *, reason: str = "stopped") -> bool:
         state = self.read_state()
         pid = self.read_pid()
+        # Interface counters vanish with the utun device, so they are sampled
+        # while the tunnel is still up; a dead tunnel has nothing to sample.
+        # The management counters are NOT queried here: a second connection
+        # ahead of the stop's own can be refused (one client at a time), which
+        # sent a socket-stoppable tunnel down the privileged path.  They ride
+        # along the stop's connection instead.
+        alive = bool(pid and _pid_alive(pid))
+        counters = self._interface_session_bytes(state) if alive else (0, 0)
+        want_status = alive and counters == (0, 0)
+        status_timeout = min(MANAGEMENT_STOP_STATUS_TIMEOUT, max(0.1, timeout))
         if self._helper_active():
-            socket_stopped = self._stop_via_socket(SOCKET_STOP_TIMEOUT)
+            status_out: List[str] = []
+            socket_stopped = self._stop_via_socket(
+                SOCKET_STOP_TIMEOUT,
+                status_timeout=status_timeout if want_status else None,
+                status_out=status_out,
+            )
+            if want_status:
+                counters = _management_bytes("".join(status_out))
             if socket_stopped or (pid and _pid_alive(pid)):
                 if not socket_stopped and self.running_pid() is None:
                     error = VpnBackendError(
@@ -2069,13 +2426,21 @@ class VpnBackend:
                 self._wait_for_exit(pid, timeout)
                 self._restore_resolvers(state)
                 self._forget_pid()
-                self._record_stop()
+                self._record_stop(reason, counters)
                 return True
             self._teardown_leak_protection(state)
-            self._record_stop()
+            self._record_stop("lost")
             return False
 
-        if self._stop_via_socket(SOCKET_STOP_TIMEOUT):
+        status_out = []
+        socket_stopped = self._stop_via_socket(
+            SOCKET_STOP_TIMEOUT,
+            status_timeout=status_timeout if want_status else None,
+            status_out=status_out,
+        )
+        if want_status:
+            counters = _management_bytes("".join(status_out))
+        if socket_stopped:
             self._wait_for_exit(pid, timeout)
             # OpenVPN runs under a launchd job, so the management socket's
             # SIGTERM can be followed by launchd respawning the same config and
@@ -2088,12 +2453,12 @@ class VpnBackend:
             else:
                 self._teardown_leak_protection(state)
             self._forget_pid()
-            self._record_stop()
+            self._record_stop(reason, counters)
             return True
 
         if not pid or not _pid_alive(pid):
             self._teardown_leak_protection(state)
-            self._record_stop()
+            self._record_stop("lost")
             return False
 
         if self.running_pid() is None:
@@ -2111,7 +2476,7 @@ class VpnBackend:
         self._stop_with_launchd(pid, timeout, state)
         self._forget_pid()
         self._restore_resolvers(state)
-        self._record_stop()
+        self._record_stop(reason, counters)
         return True
 
     def _stop_with_launchd(
@@ -2179,20 +2544,61 @@ class VpnBackend:
         with contextlib.suppress(OSError):
             self.pid_file.unlink()
 
-    def _stop_via_socket(self, timeout: float = SOCKET_STOP_TIMEOUT) -> bool:
+    def _stop_via_socket(
+        self,
+        timeout: float = SOCKET_STOP_TIMEOUT,
+        *,
+        status_timeout: Optional[float] = None,
+        status_out: Optional[List[str]] = None,
+    ) -> bool:
+        """Send the management stop; True once the command was written.
+
+        With ``status_timeout`` the ``status`` command is pipelined ahead of
+        the SIGTERM on the same connection (OpenVPN answers commands in
+        order), and whatever arrives within that budget is returned so the
+        session can record its byte counters.  The stop counts as sent once
+        the command is written; an unanswered ``status`` only costs counters.
+        The answer is appended to ``status_out`` when one is given.
+        """
         path = self.socket_file
         try:
             if not path.is_socket():
                 return False
         except OSError:
             return False
+        command = (
+            MANAGEMENT_STATUS_STOP_COMMAND
+            if status_timeout is not None
+            else MANAGEMENT_STOP_COMMAND
+        )
+        chunks: List[bytes] = []
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(max(0.1, timeout))
                 sock.connect(str(path))
-                sock.sendall(MANAGEMENT_STOP_COMMAND)
+                sock.sendall(command)
+                if status_timeout is not None:
+                    deadline = time.monotonic() + max(0.0, status_timeout)
+                    total = 0
+                    while total < 65536:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        sock.settimeout(remaining)
+                        try:
+                            chunk = sock.recv(65536 - total)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if b"\nEND" in b"".join(chunks):
+                            break
         except OSError:
             return False
+        if status_out is not None and chunks:
+            status_out.append(b"".join(chunks).decode("utf-8", "replace"))
         return True
 
     def _management_state(self, timeout: float = 1.0) -> str:
@@ -2202,6 +2608,10 @@ class VpnBackend:
         be absent, stale or unresponsive, so this never raises: a caller falls
         back to the log instead.
         """
+        return self._management_query(MANAGEMENT_STATE_COMMAND, timeout)
+
+    def _management_query(self, command: bytes, timeout: float = 1.0) -> str:
+        """Send one management ``command`` and return the answer ('' on any failure)."""
         path = self.socket_file
         try:
             if not path.is_socket():
@@ -2214,7 +2624,7 @@ class VpnBackend:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(max(0.1, timeout))
                 sock.connect(str(path))
-                sock.sendall(MANAGEMENT_STATE_COMMAND)
+                sock.sendall(command)
                 while total < 65536:
                     try:
                         chunk = sock.recv(65536 - total)
@@ -2276,21 +2686,40 @@ class VpnBackend:
             return remote
         return self._log_peer()
 
-    def _record_stop(self) -> None:
+    def _record_stop(
+        self, reason: str = "stopped", counters: Optional[Tuple[int, int]] = None
+    ) -> None:
         """Record the tunnel as down and drop every leak-protection key.
 
         A stopped tunnel has no anchor and no in-tunnel resolver, so leaving
         those keys behind would let ``vpn status`` report a kill switch that is
-        not loaded and a resolver that is no longer configured.
+        not loaded and a resolver that is no longer configured.  ``stop_reason``
+        and ``stopped_at`` let ``vpn watch`` tell a user's stop from its own.
         """
+        self._close_session(reason, counters)
         state = self.read_state()
         bad_servers = state.get("bad_servers")
         state.update(
-            {"running": False, "started": False, "pid": None, "egress": EGRESS_DOWN}
+            {
+                "running": False,
+                "started": False,
+                "pid": None,
+                "egress": EGRESS_DOWN,
+                "stop_reason": str(reason or "stopped"),
+                "stopped_at": time.time(),
+            }
         )
         if bad_servers:
             state["bad_servers"] = bad_servers
-        for key in ("firewall", "dns", "tunnel_if", "service", "dns_previous"):
+        for key in (
+            "firewall",
+            "dns",
+            "tunnel_if",
+            "service",
+            "dns_previous",
+            "session_id",
+            "session_started_at",
+        ):
             state.pop(key, None)
         self.write_state(state)
 
@@ -2310,6 +2739,25 @@ class VpnBackend:
         rotation moves to the next fastest provider and wraps around once
         every provider has had a turn.
         """
+        with self._lifecycle_lock():
+            return self._rotate_locked(
+                index_next=index_next,
+                count=count,
+                timeout=timeout,
+                poll_interval=poll_interval,
+                country=country,
+                provider=provider,
+            )
+
+    def _rotate_locked(
+        self,
+        index_next: int = 0,
+        count: int = 8,
+        timeout: float = START_TIMEOUT,
+        poll_interval: float = POLL_INTERVAL,
+        country: Optional[str] = None,
+        provider: Optional[str] = None,
+    ) -> Dict[str, Any]:
         if provider is not None:
             raw_prov = provider.strip().lower() if provider.strip() else None
             if raw_prov == "auto":
@@ -2349,7 +2797,7 @@ class VpnBackend:
                 if auto and current_provider:
                     providers = [p for p in providers if p != current_provider] + [current_provider]
                 rotation = {"providers": providers, "relays": relays[-64:]}
-            self.stop()
+            self.stop(reason="rotated")
             return self.start(
                 index=0,
                 count=count,
@@ -2357,7 +2805,7 @@ class VpnBackend:
                 poll_interval=poll_interval,
                 _rotation=rotation,
             )
-        self.stop()
+        self.stop(reason="rotated")
         try:
             return self.start(
                 index=index_next,
@@ -2397,6 +2845,27 @@ class VpnBackend:
         bytes_in, bytes_out = (
             self._interface_bytes(tunnel_if) if (pid is not None and tunnel_if) else (0, 0)
         )
+        if pid is not None and (bytes_in, bytes_out) == (0, 0):
+            # ``--no-killswitch`` records no tunnel_if, and netstat only runs
+            # on the live seam; the management socket counts bytes either way.
+            bytes_in, bytes_out = _management_bytes(
+                self._management_query(MANAGEMENT_STATUS_COMMAND)
+            )
+        session_started_at: Optional[float] = None
+        if pid is not None:
+            raw_started = archived.get("session_started_at") or archived.get("connected_at")
+            try:
+                session_started_at = float(raw_started) if raw_started else None
+            except (TypeError, ValueError):
+                session_started_at = None
+            if bytes_in or bytes_out:
+                with contextlib.suppress(Exception):
+                    self.sessions.update_bytes(bytes_in, bytes_out)
+        uptime_s = (
+            round(max(0.0, time.time() - session_started_at), 1)
+            if session_started_at
+            else None
+        )
         result: Dict[str, Any] = {
             "running": pid is not None,
             "pid": pid,
@@ -2418,6 +2887,9 @@ class VpnBackend:
             "speed_mbps": archived.get("speed_mbps"),
             "bytes_in": bytes_in,
             "bytes_out": bytes_out,
+            "session_started_at": session_started_at,
+            "uptime_s": uptime_s,
+            "session_id": str(archived.get("session_id") or "") if pid is not None else "",
             "helper_installed": self._helper_active(),
             "profile": str(self.profile_file),
             "pid_file": str(self.pid_file),
