@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from . import linux_gateway, qr
+from . import linux_gateway, qr, web_routes
 
 __all__ = ["DEFAULT_WEB_PORT", "create_server", "run_gateway_server"]
 
@@ -263,6 +263,31 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_static(self, filename: str) -> None:
+        static_dir = (WEB_UI_DIR / "static").resolve()
+        target = (static_dir / filename).resolve()
+        if (
+            target.parent != static_dir
+            or target.suffix.lower() not in _CONTENT_TYPES
+            or not target.is_file()
+        ):
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        self._send_bytes(
+            target.read_bytes(), _CONTENT_TYPES[target.suffix.lower()]
+        )
+
+    def _dispatch_extension(self, method: str, path: str, arg: Dict[str, Any]) -> bool:
+        """Run a ``web_routes`` handler for ``path``; return False if none matches."""
+        get_routes, post_routes = web_routes.load_routes()
+        handler = (get_routes if method == "GET" else post_routes).get(path)
+        if handler is None:
+            return False
+        result = handler(self, self.server.gateway, arg)
+        if result is not None:
+            self._send_json(result)
+        return True
+
     def _authorized(self) -> bool:
         token = self.server.auth_token
         if not token:
@@ -306,6 +331,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             return
         if path in ("/style.css", "/app.js", "/manifest.json", "/icon.svg"):
             self._send_file(path.lstrip("/"))
+            return
+        if path.startswith("/static/"):
+            # Extra UI assets live in web_ui/static/ (no subdirectories).
+            self._send_static(path[len("/static/"):])
             return
         if path == "/ws":
             # VLESS authenticates each session with its 128-bit UUID.
@@ -398,7 +427,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(body)
                     return
                 self._send_json(payload)
-            else:
+            elif not self._dispatch_extension("GET", path, query):
                 self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -483,7 +512,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(gw.tailscale_up())
             elif path == "/api/tailscale/logout":
                 self._send_json(gw.tailscale_logout())
-            else:
+            elif not self._dispatch_extension("POST", path, body):
                 self._send_json({"ok": False, "error": "Not found"}, HTTPStatus.NOT_FOUND)
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
