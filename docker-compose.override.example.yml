@@ -16,10 +16,25 @@ services:
       # gateway reachable beyond your LAN).
       # FREEVPN_TOKEN: "change-me"
       # FREEVPN_ENABLE_TAILSCALE: "1"
+      # Apple Network Relay: no-app iPhone (iOS 17+) / Mac (macOS 14+) setup
+      # through a .mobileconfig profile. Needs a public TLS hostname that
+      # forwards raw TCP 443 to 127.0.0.1:8443, e.g. on the host:
+      #   tailscale funnel --bg --tcp=443 tcp://127.0.0.1:8443
+      # plus that hostname's certificate mounted at /certs (see volumes below).
+      # FREEVPN_RELAY_HOST: "your-host.your-tailnet.ts.net"
+      # FREEVPN_RELAY_PORT: "443"          # public port in the profile
+      # FREEVPN_RELAY_LISTEN_PORT: "8443"  # port freevpn-relay listens on
+      # FREEVPN_RELAY_CERT: "/certs/relay.crt"
+      # FREEVPN_RELAY_KEY: "/certs/relay.key"
     # Publish the web UI on loopback only, e.g. behind a reverse proxy.
     # ports: !override
     #   - "51820:51820/udp"
     #   - "127.0.0.1:8787:8787/tcp"
+    # Apple Network Relay: publish on loopback for Tailscale Funnel --tcp=443.
+    # ports:
+    #   - "127.0.0.1:8443:8443/tcp"
     # Mount the source for live edits without rebuilding (restart to reload).
     # volumes:
     #   - ./us_proxy:/app/us_proxy:ro
+    #   # Apple Network Relay certificate (renewals are picked up live):
+    #   - /path/to/certs:/certs:ro

@@ -1,0 +1,630 @@
+"""Apple Network Relay: .mobileconfig, gateway relay state, HTTP routes, PWA.
+
+The gateway runs on a fake command runner, so ``freevpn-relay`` is never
+spawned; the HTTP tests use a real web app on 127.0.0.1. The Go relay itself
+is tested in ``relay/main_test.go``.
+"""
+
+from __future__ import annotations
+
+import base64
+import http.client
+import json
+import plistlib
+import re
+import stat
+import tempfile
+import threading
+import unittest
+import urllib.parse
+from email.message import Message
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+from unittest import mock
+
+from us_proxy import linux_gateway, mobileconfig, web_app
+from us_proxy.web_routes import load_routes
+
+from test_gateway_devices import make_gateway
+
+TOKEN = "relay-test-token"
+RELAY_HOST = "ruinedserver.tail9a26c0.ts.net"
+WEB_UI = Path(web_app.WEB_UI_DIR)
+STATIC = WEB_UI / "static"
+
+
+def _profile(data: bytes) -> Dict[str, Any]:
+    return plistlib.loads(data)
+
+
+def _relay_payload(data: bytes) -> Dict[str, Any]:
+    content = _profile(data)["PayloadContent"]
+    assert len(content) == 1
+    return content[0]
+
+
+def _make_certs(tmp: str) -> Tuple[Path, Path]:
+    cert, key = Path(tmp) / "certs" / "relay.crt", Path(tmp) / "certs" / "relay.key"
+    cert.parent.mkdir(parents=True, exist_ok=True)
+    cert.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    key.write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    return cert, key
+
+
+def _relay_gateway(tmp: str, *, certs: bool = True, **kwargs: Any):
+    if certs:
+        cert, key = _make_certs(tmp)
+    else:
+        cert, key = Path(tmp) / "missing.crt", Path(tmp) / "missing.key"
+    kwargs.setdefault("relay_host", RELAY_HOST)
+    return make_gateway(tmp, relay_cert=cert, relay_key_file=key, **kwargs)
+
+
+# -- .mobileconfig -------------------------------------------------------------
+
+
+class TestMobileconfig(unittest.TestCase):
+    KEY = "k" * 32
+
+    def build(self, **kwargs: Any) -> bytes:
+        kwargs.setdefault("relay_host", RELAY_HOST)
+        kwargs.setdefault("relay_key", self.KEY)
+        return mobileconfig.build_apple_relay_mobileconfig(**kwargs)
+
+    def test_top_level_profile(self):
+        data = self.build()
+        self.assertTrue(data.startswith(b"<?xml"))
+        prof = _profile(data)
+        self.assertEqual(prof["PayloadType"], "Configuration")
+        self.assertEqual(prof["PayloadVersion"], 1)
+        self.assertEqual(prof["PayloadIdentifier"], "com.freevpn.relay.profile")
+        self.assertEqual(prof["PayloadDisplayName"], "FreeVPN")
+        self.assertEqual(prof["PayloadOrganization"], "FreeVPN")
+        self.assertIn("HTTPS/2", prof["PayloadDescription"])
+        self.assertIn("Settings", prof["PayloadDescription"])
+
+    def test_relay_payload(self):
+        payload = _relay_payload(self.build(excluded_domains=["freevpn.labyrinth.buzz"]))
+        self.assertEqual(payload["PayloadType"], "com.apple.relay.managed")
+        self.assertEqual(payload["PayloadVersion"], 1)
+        self.assertEqual(payload["PayloadIdentifier"], "com.freevpn.relay.managed")
+        self.assertIs(payload["UIToggleEnabled"], True)
+        self.assertNotIn("MatchDomains", payload)  # all domains go via the relay
+        self.assertEqual(
+            payload["ExcludedDomains"],
+            sorted(["freevpn.labyrinth.buzz", "local", "localhost", RELAY_HOST]),
+        )
+        (relay,) = payload["Relays"]
+        self.assertEqual(relay["HTTP2RelayURL"], f"https://{RELAY_HOST}/")
+        headers = relay["AdditionalHTTPHeaderFields"]
+        self.assertEqual(headers["X-FreeVPN-Relay-Key"], self.KEY)
+        scheme, encoded = headers["Proxy-Authorization"].split(" ", 1)
+        self.assertEqual(scheme, "Basic")
+        self.assertEqual(base64.b64decode(encoded).decode(), f"freevpn:{self.KEY}")
+
+    def test_custom_port_in_relay_url(self):
+        relay = _relay_payload(self.build(relay_port=8443))["Relays"][0]
+        self.assertEqual(relay["HTTP2RelayURL"], f"https://{RELAY_HOST}:8443/")
+        with self.assertRaises(ValueError):
+            self.build(relay_port=70000)
+
+    def test_uuids_are_deterministic_per_host(self):
+        a, b = _profile(self.build()), _profile(self.build(relay_key="z" * 32))
+        self.assertEqual(a["PayloadUUID"], b["PayloadUUID"])
+        self.assertEqual(a["PayloadContent"][0]["PayloadUUID"], b["PayloadContent"][0]["PayloadUUID"])
+        self.assertNotEqual(a["PayloadUUID"], a["PayloadContent"][0]["PayloadUUID"])
+        other = _profile(self.build(relay_host="other.example.com"))
+        self.assertNotEqual(a["PayloadUUID"], other["PayloadUUID"])
+        # Upper-case UUID strings, as Apple tooling writes them.
+        self.assertRegex(a["PayloadUUID"], r"^[0-9A-F]{8}-[0-9A-F]{4}-5[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}$")
+
+    def test_excluded_domains_deduplicated_and_cleaned(self):
+        payload = _relay_payload(
+            self.build(excluded_domains=["Freevpn.Labyrinth.Buzz.", "freevpn.labyrinth.buzz", "", RELAY_HOST])
+        )
+        self.assertEqual(payload["ExcludedDomains"].count("freevpn.labyrinth.buzz"), 1)
+        self.assertEqual(payload["ExcludedDomains"].count(RELAY_HOST), 1)
+
+    def test_host_is_normalized(self):
+        relay = _relay_payload(self.build(relay_host="  RuinedServer.Tail9a26c0.TS.net. "))["Relays"][0]
+        self.assertEqual(relay["HTTP2RelayURL"], f"https://{RELAY_HOST}/")
+
+    def test_rejects_injected_hosts(self):
+        for bad in (
+            "",
+            "https://evil.com",
+            "evil.com/path",
+            "evil.com:443",
+            "user@evil.com",
+            "a b.com",
+            "evil.com\nX: y",
+            "-bad.com",
+            "bad-.com",
+            "evil.com?x=1",
+            "[::1]",
+            "::1",
+            "a" * 64 + ".com",
+        ):
+            with self.subTest(host=bad), self.assertRaises(ValueError):
+                self.build(relay_host=bad)
+        with self.assertRaises(ValueError):
+            self.build(excluded_domains=["evil.com/path"])
+
+    def test_rejects_bad_keys(self):
+        for bad in ("", "   ", "abc\r\nX-Evil: 1", "has space", "tab\tkey"):
+            with self.subTest(key=bad), self.assertRaises(ValueError):
+                self.build(relay_key=bad)
+
+    def test_ip_literals_never_listed_as_excluded_domains(self):
+        payload = _relay_payload(self.build(relay_host="203.0.113.9"))
+        self.assertEqual(payload["Relays"][0]["HTTP2RelayURL"], "https://203.0.113.9/")
+        self.assertEqual(payload["ExcludedDomains"], ["local", "localhost"])
+        with self.assertRaises(ValueError):
+            self.build(excluded_domains=["192.168.1.5"])
+
+    def test_display_name_is_escaped(self):
+        data = self.build(display_name='Free <VPN> & "Co"')
+        self.assertNotIn(b"<VPN>", data)
+        self.assertEqual(_profile(data)["PayloadDisplayName"], 'Free <VPN> & "Co"')
+
+
+# -- gateway ------------------------------------------------------------------
+
+
+class RelayGatewayTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = self._tmp.name
+
+
+class TestRelayGateway(RelayGatewayTestCase):
+    def test_relay_key_created_private_and_persisted(self):
+        gw, _ = _relay_gateway(self.tmp)
+        key = gw.ensure_relay_key()
+        self.assertGreaterEqual(len(key), 32)
+        path = Path(self.tmp) / "tunnel" / "relay_key"
+        self.assertEqual(path.read_text().strip(), key)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        gw2, _ = _relay_gateway(self.tmp)
+        self.assertEqual(gw2.ensure_relay_key(), key)
+        # The relay key is separate from the Quick Tunnel profile key.
+        self.assertNotEqual(key, gw._ensure_tunnel_secrets()[1])
+
+    def test_short_relay_key_is_replaced(self):
+        path = Path(self.tmp) / "tunnel" / "relay_key"
+        path.parent.mkdir(parents=True)
+        path.write_text("short\n")
+        gw, _ = _relay_gateway(self.tmp)
+        self.assertGreaterEqual(len(gw.ensure_relay_key()), 32)
+
+    def test_disabled_by_default(self):
+        gw, _ = make_gateway(self.tmp)
+        gw.bootstrap()
+        st = gw.status()
+        self.assertFalse(st["relay_enabled"])
+        self.assertFalse(st["relay_ready"])
+        self.assertFalse((Path(self.tmp) / "tunnel" / "relay_key").exists())
+        with self.assertRaises(LookupError):
+            gw.render_apple_relay_mobileconfig()
+
+    def test_enabled_but_not_ready_without_certificate(self):
+        gw, _ = _relay_gateway(self.tmp, certs=False)
+        gw.bootstrap()
+        st = gw.status()
+        self.assertTrue(st["relay_enabled"])
+        self.assertFalse(st["relay_ready"])
+
+    def test_ready_with_certificate(self):
+        gw, _ = _relay_gateway(self.tmp)
+        gw.bootstrap()
+        self.assertTrue(gw.status()["relay_ready"])
+        cfg = gw.render_tunnel_client_config("https://freevpn.example.com")
+        self.assertTrue(cfg["relay_enabled"])
+        self.assertTrue(cfg["relay_ready"])
+        with mock.patch.object(gw, "connect_async"):
+            prepared = gw.prepare_phone("https://freevpn.example.com", connect=False)
+        self.assertTrue(prepared["relay_enabled"])
+        self.assertTrue(prepared["status"]["relay_ready"])
+
+    def test_relay_host_env_style_values(self):
+        clean = linux_gateway._clean_relay_host
+        self.assertEqual(clean(f"https://{RELAY_HOST}/"), RELAY_HOST)
+        self.assertEqual(clean(f" {RELAY_HOST.upper()}. "), RELAY_HOST)
+        self.assertEqual(clean(""), "")
+        with mock.patch("builtins.print"):
+            self.assertEqual(clean("not a host"), "")
+
+    def test_relay_command_keeps_secrets_out_of_argv(self):
+        gw, _ = _relay_gateway(self.tmp, relay_listen_port=9443, web_port=8899)
+        key = gw.ensure_relay_key()
+        _uuid, profile_key = gw._ensure_tunnel_secrets()
+        argv = gw._relay_command("/usr/local/bin/freevpn-relay")
+        joined = " ".join(argv)
+        self.assertNotIn(key, joined)
+        self.assertNotIn(profile_key, joined)
+        opts = dict(zip(argv[1::2], argv[2::2]))
+        self.assertEqual(opts["--listen"], "0.0.0.0:9443")
+        self.assertEqual(opts["--fwmark"], "0x100")
+        self.assertEqual(opts["--key-file"], str(Path(self.tmp) / "tunnel" / "relay_key"))
+        self.assertEqual(opts["--notify-url"], "http://127.0.0.1:8899/api/relay/event")
+        self.assertEqual(opts["--notify-secret-file"], str(Path(self.tmp) / "tunnel" / "profile_key"))
+        self.assertTrue(opts["--cert"].endswith("relay.crt"))
+        self.assertTrue(opts["--key"].endswith("relay.key"))
+
+    def test_relay_config_payload(self):
+        gw, _ = _relay_gateway(self.tmp, public_url="https://freevpn.labyrinth.buzz")
+        gw.bootstrap()
+        cfg = gw.relay_config("https://freevpn.labyrinth.buzz")
+        _uuid, profile_key = gw._ensure_tunnel_secrets()
+        self.assertTrue(cfg["ok"] and cfg["enabled"] and cfg["ready"])
+        self.assertEqual(cfg["host"], RELAY_HOST)
+        self.assertEqual(cfg["port"], 443)
+        self.assertEqual(cfg["relay_url"], f"https://{RELAY_HOST}/")
+        self.assertEqual(
+            cfg["mobileconfig_url"],
+            "https://freevpn.labyrinth.buzz/api/relay/apple.mobileconfig?key=" + urllib.parse.quote(profile_key),
+        )
+        self.assertIn("freevpn.labyrinth.buzz", cfg["excluded_domains"])
+        self.assertIn(RELAY_HOST, cfg["excluded_domains"])
+
+    def test_mobileconfig_excludes_pwa_hosts(self):
+        gw, _ = _relay_gateway(self.tmp, public_url="https://freevpn.labyrinth.buzz")
+        data = gw.render_apple_relay_mobileconfig("http://gateway.lan:8787", "http://192.168.1.5:8787")
+        excluded = _relay_payload(data)["ExcludedDomains"]
+        self.assertEqual(
+            excluded, sorted(["freevpn.labyrinth.buzz", "gateway.lan", "local", "localhost", RELAY_HOST])
+        )
+        relay = _relay_payload(data)["Relays"][0]
+        self.assertEqual(relay["AdditionalHTTPHeaderFields"]["X-FreeVPN-Relay-Key"], gw.ensure_relay_key())
+
+    def test_close_stops_relay_process(self):
+        gw, _ = _relay_gateway(self.tmp)
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        gw._relay_proc = proc
+        gw.close()
+        proc.terminate.assert_called_once()
+        self.assertIsNone(gw._relay_proc)
+
+
+class TestRelayEvents(RelayGatewayTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.gw, _ = _relay_gateway(self.tmp, enable_phone_auto_connect=True)
+        patcher = mock.patch.object(self.gw, "connect", return_value={"ok": True})
+        self.connect = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _settle(self) -> None:
+        for thread in (self.gw._phone_ac_thread, self.gw._async_thread):
+            if thread is not None:
+                thread.join(5)
+
+    def test_connect_triggers_auto_connect_on_client(self):
+        self.gw._state["country"] = "JP"
+        self.gw.record_relay_event("connect")
+        self._settle()
+        self.connect.assert_called_once_with(country="JP", provider=None)
+        self.assertTrue(self.gw.tunnel_stats()["tunnel_connected"])
+
+    def test_auto_connect_respects_setting(self):
+        self.gw.update_schedule({"auto_connect_on_client": False})
+        self.gw.record_relay_event("connect")
+        self._settle()
+        self.connect.assert_not_called()
+
+    def test_activity_and_disconnect(self):
+        self.gw.record_relay_event("connect")
+        self.gw.record_relay_event("activity", rx=100, tx=250)
+        self.gw.record_relay_event("disconnect", rx=5, tx=7)
+        stats = self.gw.tunnel_stats()
+        self.assertEqual(stats["tunnel_active_conns"], 0)
+        self.assertEqual(stats["tunnel_total_conns"], 1)
+        self.assertEqual((stats["tunnel_rx_bytes"], stats["tunnel_tx_bytes"]), (105, 257))
+
+    def test_bad_events_rejected(self):
+        for event, rx in (("hack", 0), ("", 0), ("activity", "lots"), ("activity", True)):
+            with self.subTest(event=event, rx=rx), self.assertRaises(ValueError):
+                self.gw.record_relay_event(event, rx=rx)
+        # Negative counters never subtract.
+        self.gw.record_relay_event("activity", rx=-50, tx=-1)
+        self.assertEqual(self.gw.tunnel_stats()["tunnel_rx_bytes"], 0)
+
+
+# -- HTTP ---------------------------------------------------------------------
+
+
+class _RelayServer:
+    def __init__(self, tmp: str, **kwargs: Any) -> None:
+        self.gw, _ = _relay_gateway(tmp, **kwargs)
+        self.gw.bootstrap()
+        self.srv = web_app.create_server(self.gw, host="127.0.0.1", port=0, auth_token=TOKEN)
+        self.port = self.srv.server_address[1]
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.thread.join(5)
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, Message, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            data = json.dumps(body).encode() if body is not None else None
+            hdrs = dict(headers or {})
+            if data is not None:
+                hdrs.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            return resp.status, resp.headers, resp.read()
+        finally:
+            conn.close()
+
+    def profile_key(self) -> str:
+        return self.gw._ensure_tunnel_secrets()[1]
+
+
+class RelayHttpTestCase(unittest.TestCase):
+    server_kwargs: Dict[str, Any] = {}
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.server = _RelayServer(self._tmp.name, **self.server_kwargs)
+        self.addCleanup(self.server.close)
+
+    def bearer(self) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {TOKEN}"}
+
+
+class TestRelayConfigRoute(RelayHttpTestCase):
+    server_kwargs = {"public_url": "https://freevpn.labyrinth.buzz"}
+
+    def test_registered_as_extension_route(self):
+        get_routes, _post = load_routes()
+        self.assertIn("/api/relay/config", get_routes)
+
+    def test_requires_bearer_token(self):
+        status, _h, _b = self.server.request("GET", "/api/relay/config")
+        self.assertEqual(status, 401)
+        key = self.server.profile_key()
+        status, _h, _b = self.server.request("GET", f"/api/relay/config?key={key}")
+        self.assertEqual(status, 401)
+
+    def test_config(self):
+        status, _h, raw = self.server.request("GET", "/api/relay/config", headers=self.bearer())
+        self.assertEqual(status, 200)
+        cfg = json.loads(raw)
+        self.assertEqual(
+            sorted(cfg),
+            sorted(["ok", "enabled", "ready", "host", "port", "relay_url", "mobileconfig_url", "excluded_domains"]),
+        )
+        self.assertTrue(cfg["enabled"] and cfg["ready"])
+        self.assertTrue(cfg["mobileconfig_url"].startswith("https://freevpn.labyrinth.buzz/api/relay/apple.mobileconfig?key="))
+
+    def test_status_reports_relay(self):
+        status, _h, raw = self.server.request("GET", "/api/status", headers=self.bearer())
+        st = json.loads(raw)
+        self.assertEqual(status, 200)
+        self.assertTrue(st["relay_enabled"])
+        self.assertTrue(st["relay_ready"])
+
+
+class TestMobileconfigRoute(RelayHttpTestCase):
+    server_kwargs = {"public_url": "https://freevpn.labyrinth.buzz"}
+    PATH = "/api/relay/apple.mobileconfig"
+
+    def test_rejects_missing_or_wrong_credentials(self):
+        for path, headers in (
+            (self.PATH, {}),
+            (self.PATH + "?key=wrong-key-wrong-key", {}),
+            (self.PATH, {"Authorization": "Bearer nope"}),
+            (self.PATH + "?key=" + self.server.gw.ensure_relay_key(), {}),  # relay key is not the profile key
+        ):
+            with self.subTest(path=path, headers=headers):
+                status, _h, raw = self.server.request("GET", path, headers=headers)
+                self.assertEqual(status, 401)
+                self.assertEqual(json.loads(raw), {"ok": False, "error": "Unauthorized"})
+
+    def _check_download(self, status: int, headers: Message, raw: bytes) -> Dict[str, Any]:
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/x-apple-aspen-config")
+        self.assertEqual(headers["Content-Disposition"], 'attachment; filename="FreeVPN-Relay.mobileconfig"')
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        return _relay_payload(raw)
+
+    def test_download_with_profile_key(self):
+        # iOS Safari navigates to the link: no Authorization header.
+        key = self.server.profile_key()
+        payload = self._check_download(*self.server.request("GET", f"{self.PATH}?key={key}"))
+        self.assertEqual(
+            payload["Relays"][0]["AdditionalHTTPHeaderFields"]["X-FreeVPN-Relay-Key"],
+            self.server.gw.ensure_relay_key(),
+        )
+        self.assertIn("freevpn.labyrinth.buzz", payload["ExcludedDomains"])
+
+    def test_download_with_bearer_and_query_token(self):
+        self._check_download(*self.server.request("GET", self.PATH, headers=self.bearer()))
+        self._check_download(*self.server.request("GET", f"{self.PATH}?token={TOKEN}"))
+
+    def test_excludes_pwa_hosts(self):
+        key = self.server.profile_key()
+        payload = self._check_download(
+            *self.server.request(
+                "GET",
+                f"{self.PATH}?key={key}&origin=https%3A%2F%2Fphone.example.org",
+                headers={"Host": "gateway.lan:8787"},
+            )
+        )
+        for host in ("phone.example.org", "gateway.lan", "freevpn.labyrinth.buzz", RELAY_HOST, "localhost", "local"):
+            self.assertIn(host, payload["ExcludedDomains"])
+
+    def test_bad_host_header_is_ignored(self):
+        key = self.server.profile_key()
+        payload = self._check_download(
+            *self.server.request("GET", f"{self.PATH}?key={key}", headers={"Host": "evil.com/x"})
+        )
+        self.assertNotIn("evil.com", " ".join(payload["ExcludedDomains"]))
+
+
+class TestMobileconfigRouteDisabled(unittest.TestCase):
+    def test_404_when_relay_host_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = _RelayServer(tmp, relay_host="")
+            try:
+                key = server.profile_key()
+                status, _h, raw = server.request("GET", f"/api/relay/apple.mobileconfig?key={key}")
+                self.assertEqual(status, 404)
+                self.assertFalse(json.loads(raw)["ok"])
+                status, _h, raw = server.request(
+                    "GET", "/api/relay/config", headers={"Authorization": f"Bearer {TOKEN}"}
+                )
+                cfg = json.loads(raw)
+                self.assertFalse(cfg["enabled"])
+                self.assertEqual((cfg["relay_url"], cfg["mobileconfig_url"], cfg["excluded_domains"]), ("", "", []))
+            finally:
+                server.close()
+
+
+class TestRelayEventRoute(RelayHttpTestCase):
+    server_kwargs = {"enable_phone_auto_connect": True}
+    PATH = "/api/relay/event"
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(self.server.gw, "connect", return_value={"ok": True})
+        self.connect = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def internal(self, **extra: str) -> Dict[str, str]:
+        return {"X-FreeVPN-Internal-Key": self.server.profile_key(), **extra}
+
+    def post(self, body: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
+        status, _h, raw = self.server.request("POST", self.PATH, body=body, headers=headers)
+        return status, json.loads(raw)
+
+    def test_connect_event_triggers_auto_connect(self):
+        status, data = self.post({"event": "connect"}, self.internal())
+        self.assertEqual((status, data), (200, {"ok": True}))
+        for thread in (self.server.gw._phone_ac_thread, self.server.gw._async_thread):
+            if thread is not None:
+                thread.join(5)
+        self.connect.assert_called_once()
+        self.assertTrue(self.server.gw.tunnel_stats()["tunnel_connected"])
+
+    def test_activity_and_disconnect(self):
+        self.post({"event": "connect"}, self.internal())
+        self.post({"event": "activity", "rx": 1000, "tx": 2000}, self.internal())
+        status, _ = self.post({"event": "disconnect", "rx": 0, "tx": 0}, self.internal())
+        self.assertEqual(status, 200)
+        stats = self.server.gw.tunnel_stats()
+        self.assertEqual((stats["tunnel_rx_bytes"], stats["tunnel_tx_bytes"]), (1000, 2000))
+        self.assertEqual(stats["tunnel_active_conns"], 0)
+
+    def test_rejects_without_internal_key(self):
+        for headers in (
+            {},
+            {"X-FreeVPN-Internal-Key": "wrong"},
+            {"Authorization": f"Bearer {TOKEN}"},  # the web token is not enough
+            {"X-FreeVPN-Internal-Key": self.server.gw.ensure_relay_key()},
+        ):
+            with self.subTest(headers=headers):
+                status, data = self.post({"event": "connect"}, headers)
+                self.assertEqual(status, 403)
+                self.assertFalse(data["ok"])
+        self.assertEqual(self.server.gw.tunnel_stats()["tunnel_total_conns"], 0)
+
+    def test_rejects_proxied_requests(self):
+        # cloudflared on loopback adds forwarding headers; never trust those.
+        for name in ("X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP", "Forwarded"):
+            with self.subTest(header=name):
+                status, _ = self.post({"event": "connect"}, self.internal(**{name: "203.0.113.5"}))
+                self.assertEqual(status, 403)
+        self.assertEqual(self.server.gw.tunnel_stats()["tunnel_total_conns"], 0)
+
+    def test_bad_event_is_400(self):
+        status, data = self.post({"event": "explode"}, self.internal())
+        self.assertEqual(status, 400)
+        self.assertFalse(data["ok"])
+
+    def test_non_loopback_client_rejected(self):
+        handler = web_app.GatewayRequestHandler.__new__(web_app.GatewayRequestHandler)
+        handler.headers = Message()
+        for addr, ok in (("127.0.0.1", True), ("::1", True), ("192.168.1.20", False), ("172.17.0.1", False)):
+            with self.subTest(addr=addr):
+                handler.client_address = (addr, 50000)
+                self.assertIs(handler._is_direct_loopback(), ok)
+
+
+# -- PWA ----------------------------------------------------------------------
+
+
+def _english_keys() -> set:
+    src = (STATIC / "i18n.js").read_text(encoding="utf-8")
+    en_block = src[src.index("en: {"): src.index("es: {")]
+    return set(re.findall(r'^\s*"([\w.]+)":', en_block, re.M))
+
+
+class TestRelayUi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        cls.js = (WEB_UI / "app.js").read_text(encoding="utf-8")
+        cls.css = (WEB_UI / "style.css").read_text(encoding="utf-8")
+
+    def test_relay_markup_present(self):
+        for elem_id in (
+            "guideRelay", "installRelayBtn", "relayVerify", "relayVerifyText",
+            "relayRecheckBtn", "hiddifyAlt", "macRelay", "macRelayBtn",
+        ):
+            with self.subTest(id=elem_id):
+                self.assertEqual(self.html.count(f'id="{elem_id}"'), 1)
+                self.assertIn(f'$("{elem_id}")', self.js)
+
+    def test_relay_section_precedes_hiddify(self):
+        self.assertLess(self.html.index('id="guideRelay"'), self.html.index('id="guideMobile"'))
+        self.assertLess(self.html.index('id="hiddifyAlt"'), self.html.index('id="guideMobile"'))
+
+    def test_copy(self):
+        self.assertIn("Install FreeVPN Profile (No App)", self.html)
+        self.assertIn("Prefer an app or need UDP? Use Hiddify", self.html)
+        self.assertIn("Use on this Mac (No App)", self.html)
+        self.assertIn("Tap Allow, then open Settings → Profile Downloaded → Install.", self.html)
+
+    def test_i18n_keys(self):
+        keys = _english_keys()
+        used = set(re.findall(r't\("(relay\.[\w.]+)"', self.js))
+        used |= set(re.findall(r'"(relay\.[\w.]+)"', self.js))
+        used |= set(re.findall(r'data-i18n="(relay\.[\w.]+)"', self.html))
+        self.assertTrue(used)
+        self.assertEqual(sorted(used - keys), [])
+
+    def test_platform_detection_and_wiring(self):
+        self.assertIn('return "macos"', self.js)
+        self.assertIn("function isDesktopPlatform", self.js)
+        self.assertNotIn('state.platform === "desktop"', self.js)
+        self.assertIn('"/api/relay/config"', self.js)
+        self.assertIn("relayEnabled()", self.js)
+        # Verification reuses the device egress check, and Install warms the VPN.
+        self.assertIn('$("relayRecheckBtn").onclick = () => verifyDeviceIp({ force: true })', self.js)
+        install = self.js[self.js.index('["installRelayBtn", "macRelayBtn"]'):]
+        self.assertIn("preparePhone()", install[:600])
+
+    def test_css_both_themes_and_balanced(self):
+        self.assertEqual(self.css.count("{"), self.css.count("}"))
+        for sel in (".relay-verify.ok", ".relay-verify.warn", ".relay-badge", ".mac-relay"):
+            self.assertIn(sel, self.css)
+        self.assertIn(':root[data-theme="light"] .relay-verify.ok', self.css)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -215,7 +215,31 @@
             <button class="secondary-btn" id="regenPairBtn" type="button" data-i18n="pair.new">New code</button>
           </div>
           <button class="link-btn" id="showPhoneStepsBtn" type="button" data-i18n="pair.here">Set up this device instead</button>
+          <!-- macOS 14+: the Apple Network Relay profile works on the Mac too. -->
+          <div class="mac-relay" id="macRelay" hidden>
+            <a class="secondary-btn" id="macRelayBtn" href="#" data-i18n="relay.mac">Use on this Mac (No App)</a>
+            <p class="guide-note" data-i18n="relay.macHint">Then open System Settings → General → Device Management (or Privacy &amp; Security → Profiles) and install FreeVPN.</p>
+          </div>
         </section>
+
+        <!-- iPhone / iPad with Apple Network Relay: a profile, no app. -->
+        <section class="setup-guide relay-guide" id="guideRelay" aria-labelledby="relayTitle" hidden>
+          <h3 class="guide-title" id="relayTitle"><span data-i18n="relay.title">No app needed</span> <span class="relay-badge" data-i18n="relay.badge">Recommended</span></h3>
+          <div class="step-title"><span class="step-num">1</span><span data-i18n="relay.step1">Install the FreeVPN profile</span></div>
+          <a class="primary-btn import-btn" id="installRelayBtn" href="#" data-i18n="relay.install">Install FreeVPN Profile (No App)</a>
+          <div class="step-title"><span class="step-num">2</span><span data-i18n="relay.step2">Allow, then install it in Settings</span></div>
+          <p class="guide-note" data-i18n="relay.step2Hint">Tap Allow, then open Settings → Profile Downloaded → Install. Toggle it anytime in Settings → General → VPN &amp; Device Management.</p>
+          <div class="relay-verify" id="relayVerify" role="status" aria-live="polite">
+            <span class="relay-verify-dot" aria-hidden="true"></span>
+            <span id="relayVerifyText">Waiting for this iPhone to use the VPN...</span>
+            <button class="link-btn" id="relayRecheckBtn" type="button" data-i18n="relay.recheck">Re-check</button>
+          </div>
+        </section>
+
+        <!-- With the relay on iOS, the Hiddify steps move in here (app.js). -->
+        <details class="legacy-box hiddify-alt" id="hiddifyAlt" hidden>
+          <summary data-i18n="relay.useHiddify">Prefer an app or need UDP? Use Hiddify</summary>
+        </details>
 
         <!-- iPhone / Android: install one app, tap one button. -->
         <section class="setup-guide" id="guideMobile" aria-label="Phone setup steps">

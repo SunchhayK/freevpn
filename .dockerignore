@@ -1,4 +1,4 @@
-# The image only needs us_proxy/ and the us-proxy launcher.
+# The image only needs us_proxy/, relay/ and the us-proxy launcher.
 .git
 .gitignore
 .github
@@ -33,3 +33,6 @@ build/
 dist/
 *.egg-info/
 .DS_Store
+
+# Go tests are not built into freevpn-relay.
+relay/*_test.go

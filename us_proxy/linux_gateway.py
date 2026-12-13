@@ -13,6 +13,10 @@ Designed to run inside a Docker container with ``NET_ADMIN`` and ``/dev/net/tun`
   its outbound sockets carry ``fwmark 0x100`` and are kernel-pinned to ``tun0``.
 - Exports direct OpenVPN profiles for OpenVPN Connect and runs a watchdog that
   fails over to the next relay when the active one drops.
+- Optionally runs ``freevpn-relay``, an HTTP/2 ``CONNECT`` server for Apple
+  Network Relay (``com.apple.relay.managed``), so iPhones and Macs route
+  traffic through the gateway with a ``.mobileconfig`` and no VPN app. Its
+  sockets carry the same ``fwmark 0x100`` as sing-box.
 - Manages multiple WireGuard devices (peers ``10.66.66.2``-``.254``), session
   history with daily data usage, favorites, and a scheduler for timed
   auto-rotation, quiet hours and auto-connect at boot (``gateway_store``).
@@ -42,7 +46,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import gateway_store, geo, latency, qr, vpn_providers
+from . import gateway_store, geo, latency, mobileconfig, qr, vpn_providers
 from .vpn_backend import (
     ALL_INLINE_BLOCKS,
     EGRESS_DOWN,
@@ -77,6 +81,8 @@ __all__ = [
     "PREFERRED_AUTO_PROVIDERS",
     "WG_DEFAULT_DEVICE",
     "SCHEDULER_INTERVAL",
+    "RELAY_LISTEN_PORT",
+    "RELAY_EVENTS",
 ]
 
 WG_INTERFACE = "wg0"
@@ -117,6 +123,15 @@ PAIR_TTL_MAX = 1800
 #: Upper bound on live pairing codes; the oldest is evicted past it.
 PAIR_MAX_ACTIVE = 32
 TUNNEL_EARLY_DATA = 2048
+#: Apple Network Relay (``freevpn-relay``): public port in the profile, local
+#: TLS listen port, and default certificate paths mounted at ``/certs``.
+RELAY_DEFAULT_PORT = 443
+RELAY_LISTEN_PORT = 8443
+RELAY_DEFAULT_CERT = "/certs/relay.crt"
+RELAY_DEFAULT_KEY = "/certs/relay.key"
+RELAY_BINARY = "freevpn-relay"
+#: Events ``freevpn-relay`` may report on ``POST /api/relay/event``.
+RELAY_EVENTS = ("connect", "activity", "disconnect")
 
 WATCHDOG_INTERVAL = 15.0
 WATCHDOG_PROBE_INTERVAL = 45.0
@@ -208,6 +223,20 @@ def _read_sys_net_bytes(interface: str) -> Tuple[int, int]:
 
 def _relay_key(server: Any) -> str:
     return str(getattr(server, "ip", "") or getattr(server, "hostname", "") or "")
+
+
+def _clean_relay_host(value: str) -> str:
+    """FREEVPN_RELAY_HOST as a bare hostname; "" (relay off) when invalid."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    if "://" in raw:
+        raw = urllib.parse.urlsplit(raw).hostname or ""
+    try:
+        return mobileconfig.clean_hostname(raw)
+    except ValueError:
+        print(f"FREEVPN_RELAY_HOST {value!r} is not a hostname; Apple Network Relay disabled", flush=True)
+        return ""
 
 
 def _tcp_reachable(host: str, port: int, timeout: float = TCP_PROBE_TIMEOUT) -> bool:
@@ -303,6 +332,12 @@ class LinuxVpnGateway:
         prober: Optional[Callable[..., latency.ProbeResult]] = None,
         enable_scheduler: Optional[bool] = None,
         enable_phone_auto_connect: Optional[bool] = None,
+        relay_host: str = "",
+        relay_port: int = RELAY_DEFAULT_PORT,
+        relay_listen_port: int = RELAY_LISTEN_PORT,
+        relay_cert: str | Path = RELAY_DEFAULT_CERT,
+        relay_key_file: str | Path = RELAY_DEFAULT_KEY,
+        web_port: int = 8787,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
@@ -341,6 +376,17 @@ class LinuxVpnGateway:
         self._tunnel_last_activity = 0.0
         self._tunnel_rx_bytes = 0
         self._tunnel_tx_bytes = 0
+        # Apple Network Relay (freevpn-relay). relay_key_file is the TLS
+        # private key; the relay auth secret lives in tunnel/relay_key.
+        self.relay_host = _clean_relay_host(relay_host)
+        self.relay_port = int(relay_port or RELAY_DEFAULT_PORT)
+        self.relay_listen_port = int(relay_listen_port or RELAY_LISTEN_PORT)
+        self.relay_cert = Path(relay_cert or RELAY_DEFAULT_CERT)
+        self.relay_key_file = Path(relay_key_file or RELAY_DEFAULT_KEY)
+        self.web_port = int(web_port)
+        self._relay_proc: Optional[subprocess.Popen[Any]] = None
+        self._relay_ready = False
+        self._relay_secret = ""
         # Phone auto-connect: start the VPN when a phone arrives on the Quick
         # Tunnel. Off by default under a fake runner so tests stay offline.
         self._enable_phone_auto_connect = (
@@ -508,6 +554,7 @@ class LinuxVpnGateway:
                 self._ensure_tailscale()
             self._apply_firewall(vpn_running=self._is_openvpn_running())
             self._ensure_singbox()
+            self._ensure_relay()
             if self._enable_watchdog:
                 self._start_watchdog()
             if self._enable_scheduler:
@@ -1693,6 +1740,186 @@ class LinuxVpnGateway:
                 "tunnel_ws_port": self.tunnel_ws_port,
             }
 
+    # -- Apple Network Relay: freevpn-relay (HTTP/2 CONNECT) ----------------
+
+    @property
+    def relay_secret_file(self) -> Path:
+        return self.tunnel_dir / "relay_key"
+
+    def ensure_relay_key(self) -> str:
+        """Return the relay auth key, creating ``tunnel/relay_key`` (0600) once."""
+        with self._tunnel_lock:
+            if self._relay_secret:
+                return self._relay_secret
+            self.tunnel_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                key = self.relay_secret_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                key = ""
+            if len(key) < 32:
+                key = secrets.token_urlsafe(24)
+                _write_private(self.relay_secret_file, key + "\n")
+            self._relay_secret = key
+            return key
+
+    @property
+    def relay_enabled(self) -> bool:
+        return bool(self.relay_host)
+
+    def _relay_files_ready(self) -> bool:
+        return self.relay_cert.is_file() and self.relay_key_file.is_file()
+
+    def _relay_command(self, binary: str) -> List[str]:
+        return [
+            binary,
+            "--listen", f"0.0.0.0:{self.relay_listen_port}",
+            "--cert", str(self.relay_cert),
+            "--key", str(self.relay_key_file),
+            "--key-file", str(self.relay_secret_file),
+            "--fwmark", hex(TUNNEL_FWMARK),
+            "--notify-url", f"http://127.0.0.1:{self.web_port}/api/relay/event",
+            "--notify-secret-file", str(self.tunnel_dir / "profile_key"),
+        ]
+
+    def _ensure_relay(self) -> None:
+        """Start freevpn-relay when a relay host and its certificate are configured."""
+        if not self.relay_enabled or not self._relay_files_ready():
+            self._relay_ready = False
+            return
+        self.ensure_relay_key()
+        self._ensure_tunnel_secrets()  # profile_key authenticates its events
+        if self._runner is not _default_runner:
+            self._relay_ready = True
+            return
+        if self._relay_proc is not None and self._relay_proc.poll() is None:
+            self._relay_ready = True
+            return
+        binary = shutil.which(RELAY_BINARY)
+        if not binary:
+            self._relay_ready = False
+            return
+        log_fp = open(self.tunnel_dir / "relay.log", "ab")
+        try:
+            self._relay_proc = subprocess.Popen(
+                self._relay_command(binary),
+                stdin=subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=log_fp,
+                close_fds=True,
+                start_new_session=True,
+            )
+        finally:
+            log_fp.close()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self._relay_proc.poll() is None:
+            if _tcp_reachable("127.0.0.1", self.relay_listen_port, timeout=0.3):
+                break
+            time.sleep(0.2)
+        self._relay_ready = self._relay_proc.poll() is None
+
+    def _relay_alive(self) -> bool:
+        if not self.relay_enabled:
+            return False
+        if self._runner is not _default_runner:
+            return self._relay_ready
+        return self._relay_proc is not None and self._relay_proc.poll() is None
+
+    def _relay_watch(self) -> None:
+        """Restart freevpn-relay if it exited (e.g. a certificate appeared later)."""
+        if self._runner is _default_runner and self.relay_enabled and not self._relay_alive():
+            self._ensure_relay()
+
+    def stop_relay(self) -> None:
+        proc, self._relay_proc = self._relay_proc, None
+        self._relay_ready = False
+        if proc is None or proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def close(self) -> None:
+        """Stop background helpers started by this process (relay, threads)."""
+        self.stop_relay()
+        self.stop_watchdog()
+        self.stop_scheduler()
+
+    def relay_status(self) -> Dict[str, Any]:
+        return {"relay_enabled": self.relay_enabled, "relay_ready": self._relay_alive()}
+
+    def relay_config(self, public_origin: str = "") -> Dict[str, Any]:
+        """What the PWA needs to offer the no-app Apple profile."""
+        enabled = self.relay_enabled
+        excluded = self.relay_excluded_domains(public_origin) if enabled else []
+        origin = self._resolve_origin(public_origin)[0]
+        _uuid, key = self._ensure_tunnel_secrets()
+        return {
+            "ok": True,
+            "enabled": enabled,
+            "ready": self._relay_alive(),
+            "host": self.relay_host,
+            "port": self.relay_port,
+            "relay_url": mobileconfig.relay_url(self.relay_host, self.relay_port) if enabled else "",
+            "mobileconfig_url": (
+                f"{origin}/api/relay/apple.mobileconfig?{urllib.parse.urlencode({'key': key})}"
+                if enabled
+                else ""
+            ),
+            "excluded_domains": excluded,
+        }
+
+    def relay_excluded_domains(self, *origins: str) -> List[str]:
+        """Hosts that bypass the relay: the PWA's own hosts and FREEVPN_PUBLIC_URL.
+
+        IP literals are left out; ``ExcludedDomains`` takes domain names.
+        """
+        hosts = {self.relay_host, *mobileconfig.DEFAULT_EXCLUDED_DOMAINS}
+        for origin in (*origins, self.public_url):
+            if not origin:
+                continue
+            host = urllib.parse.urlsplit(origin if "://" in origin else f"//{origin}").hostname
+            try:
+                hosts.add(mobileconfig.clean_hostname(host or "", allow_ip=False))
+            except ValueError:
+                continue
+        return sorted(hosts)
+
+    def render_apple_relay_mobileconfig(self, *origins: str) -> bytes:
+        """The ``.mobileconfig``; ``origins`` are PWA origins kept off the relay."""
+        if not self.relay_enabled:
+            raise LookupError("Apple Network Relay is not configured (set FREEVPN_RELAY_HOST)")
+        return mobileconfig.build_apple_relay_mobileconfig(
+            relay_host=self.relay_host,
+            relay_key=self.ensure_relay_key(),
+            relay_port=self.relay_port,
+            excluded_domains=self.relay_excluded_domains(*origins),
+        )
+
+    def record_relay_event(self, event: str, rx: Any = 0, tx: Any = 0) -> None:
+        """Feed a freevpn-relay event into the shared tunnel stats.
+
+        A relay ``connect`` counts like a Quick Tunnel connect, so a phone
+        arriving over Apple Network Relay triggers ``auto_connect_on_client``.
+        """
+        if event not in RELAY_EVENTS:
+            raise ValueError(f"event must be one of {', '.join(RELAY_EVENTS)}")
+        if isinstance(rx, bool) or isinstance(tx, bool):
+            raise ValueError("rx and tx must be integers")
+        try:
+            rx_n, tx_n = max(0, int(rx or 0)), max(0, int(tx or 0))
+        except (TypeError, ValueError):
+            raise ValueError("rx and tx must be integers") from None
+        if event == "connect":
+            self.record_tunnel_connect()
+        elif event == "disconnect":
+            if rx_n or tx_n:
+                self.record_tunnel_activity(rx_n, tx_n)
+            self.record_tunnel_disconnect()
+        else:
+            self.record_tunnel_activity(rx_n, tx_n)
+
     def _resolve_origin(self, public_origin: str = "") -> Tuple[str, str, str, int]:
         """Return (origin, scheme, host, port) for phone-facing tunnel URLs."""
         origin = (
@@ -1755,6 +1982,7 @@ class LinuxVpnGateway:
             },
             "qr_svg": qr_svg,
             **self.tunnel_stats(),
+            **self.relay_status(),
         }
 
     def render_singbox_client_json(self, public_origin: str = "") -> Dict[str, Any]:
@@ -2969,6 +3197,7 @@ class LinuxVpnGateway:
         Returns the action taken (for tests): ``off``, ``idle``, ``quiet``,
         ``waiting`` or ``rotate``.
         """
+        self._relay_watch()
         self._sample_usage()
         sched = self._schedule.get()
         minutes = int(sched.get("auto_rotate_minutes") or 0)
@@ -3144,4 +3373,5 @@ class LinuxVpnGateway:
                 "auto_connect_on_client": self._auto_connect_on_client_enabled(),
                 "phone_auto_connected_at": self._phone_auto_connected_at,
                 **self.tunnel_stats(),
+                **self.relay_status(),
             }

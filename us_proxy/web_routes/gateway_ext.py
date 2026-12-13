@@ -1,4 +1,4 @@
-"""Gateway management API: devices, history, usage, schedule, favorites, phone pairing.
+"""Gateway management API: devices, history, usage, schedule, favorites, phone pairing, relay.
 
 Thin HTTP adapters over :class:`us_proxy.linux_gateway.LinuxVpnGateway`. Every
 JSON response carries ``"ok"``. Unknown device ids answer ``404``; bad input
@@ -142,6 +142,13 @@ def _phone_prepare(request: Any, gw: Any, body: Dict[str, Any]) -> Dict[str, Any
     return payload
 
 
+# -- Apple Network Relay (no-app iPhone / Mac) --------------------------------
+
+
+def _relay_config(request: Any, gw: Any, query: Dict[str, Any]) -> Dict[str, Any]:
+    return gw.relay_config(request._tunnel_origin(query))
+
+
 GET_ROUTES = {
     "/api/devices": _devices,
     "/api/devices/config": _device_config,
@@ -149,6 +156,7 @@ GET_ROUTES = {
     "/api/usage": _usage,
     "/api/schedule": _schedule,
     "/api/favorites": _favorites,
+    "/api/relay/config": _relay_config,
 }
 
 POST_ROUTES = {
