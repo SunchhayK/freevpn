@@ -1,0 +1,35 @@
+# The image only needs us_proxy/ and the us-proxy launcher.
+.git
+.gitignore
+.github
+.research
+.editorconfig
+.dockerignore
+.env
+.env.*
+*.ovpn
+
+# macOS app, tests and docs are not part of the gateway image.
+macos/
+tests/
+docs/
+scripts/
+*.md
+us-proxy-menu
+us-proxy.cmd
+Makefile
+pyproject.toml
+docker-compose*.yml
+
+# Caches and build output
+**/__pycache__
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+.DS_Store

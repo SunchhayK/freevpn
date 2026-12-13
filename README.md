@@ -468,6 +468,22 @@ Environment variables (all optional; set them under `environment:` in `docker-co
 | `us-proxy test [--proxy URL]` | Measure a request through the proxy and report IP, country, latency |
 | `us-proxy pool list [--limit N]` | Scrape, validate and list proxies with latency |
 | `us-proxy pool refresh [--limit N]` | Refresh the pool and print the verified proxies |
+| `us-proxy start [--host H] [--port P] [--socks-port S] [--mode M] [--rules FILE] [--auth U:P] [--daemon]` | Start the local HTTP/SOCKS5 forward proxy with optional split-tunnel rules and auth |
+| `us-proxy route check\|pac ...` | Explain split-tunnel routing decisions or generate a PAC file |
+| `us-proxy proxy-stats [--host H] [--port P] [--json]` | Show live traffic, connection, and upstream counters from the local proxy |
+| `us-proxy geo-check [--ip IP] [--country C] [--json]` | Run multi-provider geolocation consensus with ASN and agreement score |
+| `us-proxy doctor [--json] [--offline] [--strict]` | Run environment, binary, helper, firewall, DNS, and HTTPS health checks |
+| `us-proxy leaktest [--country C] [--proxy URL] [--json]` | Run IPv4, IPv6, DNS, and WebRTC leak checks |
+| `us-proxy metrics [--format prometheus\|json]` | Output process and proxy/gateway metrics |
+| `us-proxy config path\|init\|show\|get\|set\|unset\|edit` | Manage layered TOML configuration (`~/.config/us-proxy/config.toml`) |
+| `us-proxy profile list\|show\|create\|delete\|use` | Manage named configuration profiles (`--profile NAME`) |
+| `us-proxy completion bash\|zsh\|fish` | Generate shell completion scripts dynamically from the CLI |
+| `us-proxy reputation list\|show\|forget [--json]` | Inspect or reset persisted relay reputation scores |
+| `us-proxy cache status\|clear [--json]` | Inspect or clear provider disk cache and circuit breakers |
+| `us-proxy vpn-history [--limit N] [--clear] [--json]` | Inspect or clear macOS OpenVPN session history |
+| `us-proxy vpn-favorites [list\|add\|remove] [--json]` | Manage ordered country/provider VPN shortcuts |
+| `us-proxy vpn-watch [--interval S] [--once] [--json]` | Watch the macOS OpenVPN tunnel and auto-rotate on unexpected drops |
+| `us-proxy gateway-admin [--url U] [--token T] devices\|history\|usage\|schedule\|favorites` | Manage a running Linux gateway remotely over its HTTP API |
 | `us-proxy vpngate list [--limit N]` | List top VPNGate OpenVPN servers |
 | `us-proxy vpngate export [--index I] [--output FILE] [--embed-credentials]` | Save an `.ovpn` profile (optionally with the shared login baked in) |
 | `us-proxy vpngate share [--index I] [--country C] [--once] [--timeout S]` | Serve one profile on the LAN with a QR code, for a phone or PC |
@@ -542,8 +558,10 @@ The proxy records its PID and bind address in `~/.us-proxy/proxy.state`, which
 ## Development
 
 ```bash
-python3 -m unittest discover tests
+make test          # Python test suite (pytest)
+make test-swift    # macOS Swift package build & tests
+make smoke         # Gateway HTTP smoke test (/healthz, /sw.js, /metrics, /api/*)
 ```
 
-The test suite is hermetic: all network access is mocked and no host network
+The test suites are hermetic: all network access is mocked and no host network
 settings are changed.

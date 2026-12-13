@@ -1,0 +1,88 @@
+# Packaging and dev-tool configuration.
+#
+# The runtime is standard-library only: `dependencies` stays empty. setuptools
+# is needed to *build* a wheel or sdist, never to run us-proxy. ruff, mypy and
+# pytest are dev tools (see docs/CONTRIBUTING.md and the Makefile).
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "us-proxy"
+dynamic = ["version"]
+description = "Local forward proxy, VPNGate/OpenVPN tunnel and Linux WireGuard gateway with a free egress in the country you pick."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: Proxy Servers",
+    "Topic :: System :: Networking",
+]
+
+[project.scripts]
+us-proxy = "us_proxy.cli:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = ["us_proxy", "us_proxy.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+# The gateway serves the PWA straight from the package directory.
+us_proxy = ["web_ui/*", "web_ui/static/*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "us_proxy.__version__" }
+
+# --------------------------------------------------------------------------- #
+# pytest
+# --------------------------------------------------------------------------- #
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = ["default"]
+
+# --------------------------------------------------------------------------- #
+# ruff: modest rule set (pyflakes, pycodestyle errors, isort-free) so the
+# existing code passes. Tighten gradually.
+# --------------------------------------------------------------------------- #
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+extend-exclude = ["macos", ".research"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B006", "B008", "PLE"]
+ignore = []
+
+[tool.ruff.lint.per-file-ignores]
+"us_proxy/__init__.py" = ["F401"]
+"tests/*" = ["E731"]
+
+# --------------------------------------------------------------------------- #
+# mypy: lenient. Catch obvious breakage without demanding full annotations.
+# --------------------------------------------------------------------------- #
+[tool.mypy]
+python_version = "3.11"
+files = ["us_proxy"]
+ignore_missing_imports = true
+follow_imports = "silent"
+check_untyped_defs = false
+disallow_untyped_defs = false
+warn_unused_ignores = false
+warn_redundant_casts = true
+no_implicit_optional = true
+show_error_codes = true
+pretty = false

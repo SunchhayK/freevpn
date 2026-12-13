@@ -5,6 +5,51 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.0.0] - 2026-12-13
+
+### Added
+
+- **SOCKS5, split-tunnel routing, Basic auth, PAC & live stats (`us_proxy/server.py`, `routing.py`, `proxy_stats.py`, `commands/route_cmd.py`):**
+  - `us-proxy start` now accepts `--socks-port PORT`, `--rules FILE`, and `--auth USER:PASS` (or `US_PROXY_AUTH`).
+  - Domain/wildcard/CIDR/IP/port split-tunnel rules (`direct`, `proxy`, `block`) with built-in private/loopback bypass, PAC generation (`route pac`, `/pac`), and live traffic counters (`proxy-stats`, `/stats`).
+  - Self-loop detection for loopback and wildcard bind addresses (`0.0.0.0`, `[::]`), plus persistent proxy pool cache and exponential backoff (`pool.py`).
+  - Multi-provider geolocation consensus (`geo.get_geo_consensus`, `geo-check`) with ASN parsing and agreement scoring.
+- **Provider resilience & relay reputation (`us_proxy/provider_cache.py`, `scoring.py`, `commands/reputation_cmd.py`, `web_routes/reputation_ext.py`):**
+  - Conditional HTTP fetching (ETag / `Last-Modified` / 304), stale-while-revalidate disk cache, transient retries with jittered backoff, and per-provider circuit breakers.
+  - Persistent Beta-Bernoulli relay reputation store with time decay (`reputation list|show|forget`, `cache status|clear`, `/api/reputation`, `/api/cache`) integrated into latency ranking.
+- **Diagnostics, leak testing, metrics & structured logging (`us_proxy/diagnostics.py`, `leaktest.py`, `metrics.py`, `log.py`, `commands/doctor_cmd.py`, `web_routes/observability.py`):**
+  - `us-proxy doctor [--json] [--offline] [--strict]`, `us-proxy leaktest [--country CC] [--json]`, and `us-proxy metrics [--format prometheus|json]`.
+  - Gateway endpoints `/healthz` (unauthenticated), `/metrics` (Prometheus 0.0.4), `/api/diagnostics`, `/api/leaktest`, `/api/metrics`, and `/api/version`.
+  - Structured text/JSON logging with `NO_COLOR`/`FORCE_COLOR` support and `-v`/`-q`/`--log-level`/`--log-format` global flags.
+- **TOML configuration, named profiles & shell completions (`us_proxy/config.py`, `commands/config_cmd.py`, `profile_cmd.py`, `completion_cmd.py`):**
+  - Layered settings (`CLI > US_PROXY_* env > --profile > default_profile > config.toml > defaults`) with did-you-mean CLI suggestions.
+  - `us-proxy config path|init|show|get|set|unset|edit`, `us-proxy profile list|show|create|delete|use`, and `us-proxy completion bash|zsh|fish`.
+- **macOS VPN session history, favorites & watchdog (`us_proxy/session_log.py`, `commands/vpn_ext.py`):**
+  - Per-session history and ordered favorites persisted atomically with `flock`, plus `vpn-history`, `vpn-favorites`, and `vpn-watch` auto-reconnect watchdog.
+  - Thread-safe and cross-process lifecycle locking on `VpnBackend`.
+- **Multi-device Linux gateway, schedules, history & admin CLI (`us_proxy/gateway_store.py`, `linux_gateway.py`, `web_routes/gateway_ext.py`, `commands/gateway_admin.py`):**
+  - Multi-peer WireGuard device management (`list`, `add`, `rename`, `remove`, per-device QR/`.conf` download), session history, 30-day daily usage tracking, server-synced favorites, and auto-rotate / auto-connect / quiet-hours scheduler.
+  - `us-proxy gateway-admin` remote CLI over the gateway HTTP API (writing `.conf` files with mode `0600`).
+- **Phone PWA overhaul (`us_proxy/web_ui/`):**
+  - Dark & high-contrast light themes (`theme.js`), multi-language i18n (`i18n.js`), root-scoped app-shell service worker (`/sw.js`) with offline banner, interactive sheets (`sheets.js`) for Devices, History & 30-day Usage chart, Diagnostics & Leak Test, Settings, and Keyboard Shortcuts (`c`, `r`, `/`, `?`, `Esc`).
+- **macOS SwiftUI menu bar app expansion (`macos/Sources/FreeVPNCore/`, `FreeVPNMenu/`):**
+  - Wired `AppController` into `FreeVPNEntrypoint.swift` with Preferences window (General, Connection, Shortcut, History, Diagnostics tabs), global hotkey recorder, native macOS notifications, `NWPathMonitor` offline banner & auto-reconnect with exponential backoff, launch-at-login helper, and 100 XCTest unit tests.
+- **Packaging, CI & Developer Experience:**
+  - Added `pyproject.toml`, `Makefile`, `.editorconfig`, `.dockerignore`, `docker-compose.override.example.yml`, `.github/workflows/ci.yml`, `scripts/smoke.sh`, and Docker `HEALTHCHECK` + OCI labels.
+  - Modular extension registries (`us_proxy/commands/`, `us_proxy/web_routes/`) so new CLI commands and gateway API routes register cleanly without editing core routers.
+
+### Security
+
+- **Privileged helper v4 (`us_proxy/privileged_helper.py`):** tightened `sanitize_ovpn_config` to block `--`-prefixed dangerous directives (e.g. `--up`), lines exceeding 256 bytes, `http-proxy` credential-file arguments, inline block tag escapes, and restored symlink checks on PID/log/socket files.
+- Validated WireGuard endpoint overrides in `LinuxVpnGateway` against config-injection newlines and fixed IPv6 `[host]:port` double-port formatting.
+
+### Fixed
+
+- Single-connection management-socket stop in `VpnBackend` (`status` + `signal SIGTERM` + `quit`) avoids `ECONNREFUSED` on single-client OpenVPN management sockets and keeps prompt-free stops working.
+- Fixed whitespace normalization in WireGuard device renaming and `tun0` counter-reset baseline handling in gateway session byte tracking.
+- Fixed unbracketed IPv6 host parsing and empty-host `CONNECT` handling in `server.py`.
+- Fixed `HeaderView.swift` text wrapping in the macOS popover header when connected with the session timer visible.
+
 ## [2.7.0] - 2026-12-06
 
 ### Added

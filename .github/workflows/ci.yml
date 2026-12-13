@@ -1,0 +1,114 @@
+# Portable CI: GitHub Actions syntax, also runs on Gitea/Forgejo Actions.
+# Runner labels (ubuntu-latest, macos-latest) may need mapping on a
+# self-hosted runner; jobs whose labels are missing simply stay queued.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: pytest (py${{ matrix.python }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # pytest is the only test dependency; the runtime is stdlib-only.
+      - run: python -m pip install --upgrade pip pytest
+      - run: python -m pytest -q
+      - name: Gateway smoke test
+        if: runner.os == 'Linux'
+        run: PYTHON=python scripts/smoke.sh
+
+  lint:
+    name: ruff + mypy (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The code base is not lint-clean yet; flip to blocking once it is.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --upgrade pip ruff mypy
+      - name: ruff
+        run: python -m ruff check --output-format=github .
+      - name: mypy
+        if: always()
+        run: python -m mypy
+
+  package:
+    name: wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip wheel . --no-deps -w dist
+      - name: Wheel ships the web UI and the console script
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          whl = glob.glob("dist/*.whl")[0]
+          names = zipfile.ZipFile(whl).namelist()
+          for need in ("us_proxy/web_ui/index.html", "us_proxy/web_ui/app.js"):
+              assert need in names, f"{need} missing from {whl}"
+          eps = [n for n in names if n.endswith("entry_points.txt")]
+          assert eps and b"us-proxy = us_proxy.cli:main" in zipfile.ZipFile(whl).read(eps[0])
+          print(whl, "OK", len(names), "files")
+          PY
+      - name: Install into a clean venv
+        run: |
+          python -m venv /tmp/venv
+          /tmp/venv/bin/pip install dist/*.whl
+          /tmp/venv/bin/us-proxy --version
+
+  swift:
+    name: swift build + test
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: macos
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift --version
+      - run: swift build
+      - run: swift test
+
+  docker:
+    name: docker build (no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build gateway image
+        run: |
+          VERSION=$(python3 -c "import re,pathlib;print(re.search(r'__version__ = \"([^\"]+)\"',pathlib.Path('us_proxy/__init__.py').read_text()).group(1))")
+          docker build \
+            --build-arg VERSION="$VERSION" \
+            --build-arg REVISION="${GITHUB_SHA::12}" \
+            -t freevpn-gateway:ci .
+      - name: Image runs the CLI
+        run: docker run --rm --entrypoint python3 freevpn-gateway:ci -m us_proxy --version
