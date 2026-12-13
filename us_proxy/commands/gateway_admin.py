@@ -1,0 +1,383 @@
+"""``us-proxy gateway-admin``: manage a running Linux gateway over its HTTP API.
+
+Talks to the gateway web app (``us-proxy gateway`` / Docker) with the same
+bearer token as the phone PWA, so devices, session history, data usage,
+schedules and favorites can be managed from a terminal::
+
+    us-proxy gateway-admin --url http://nas:8787 --token SECRET devices list
+    us-proxy gateway-admin devices add "Pixel 8" --qr
+    us-proxy gateway-admin history --limit 20
+    us-proxy gateway-admin schedule set --auto-rotate 60 --quiet 23:00-07:00
+
+``--url`` defaults to ``$FREEVPN_URL`` (else ``http://127.0.0.1:8787``) and
+``--token`` to ``$FREEVPN_TOKEN``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Dict, Optional
+
+__all__ = ["register", "GatewayAdminError", "api_request"]
+
+DEFAULT_URL = "http://127.0.0.1:8787"
+
+
+class GatewayAdminError(RuntimeError):
+    """Raised when the gateway API is unreachable or answers with an error."""
+
+
+def api_request(
+    base_url: str,
+    path: str,
+    *,
+    token: str = "",
+    body: Optional[Dict[str, Any]] = None,
+    query: Optional[Dict[str, Any]] = None,
+    timeout: float = 20.0,
+    raw: bool = False,
+) -> Any:
+    """GET (``body is None``) or POST JSON to the gateway; return decoded JSON (or bytes)."""
+    if urllib.parse.urlparse(base_url).scheme not in ("http", "https"):
+        raise GatewayAdminError(f"Invalid gateway URL {base_url!r}: use http://host:port")
+    url = base_url.rstrip("/") + path
+    if query:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    try:
+        req = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
+    except ValueError as exc:  # e.g. --url without http://
+        raise GatewayAdminError(f"Invalid gateway URL {base_url!r}: {exc}") from None
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")
+        try:
+            detail = json.loads(detail).get("error") or detail
+        except (ValueError, AttributeError):
+            pass
+        raise GatewayAdminError(f"HTTP {exc.code}: {detail}") from None
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        raise GatewayAdminError(f"Cannot reach gateway at {base_url}: {exc}") from None
+    if raw:
+        return payload
+    try:
+        result = json.loads(payload.decode("utf-8"))
+    except ValueError:  # includes UnicodeDecodeError
+        raise GatewayAdminError(f"Gateway at {base_url} returned a non-JSON response") from None
+    if isinstance(result, dict) and result.get("ok") is False:
+        raise GatewayAdminError(str(result.get("error") or "Gateway reported an error"))
+    return result
+
+
+def _fmt_bytes(value: Any) -> str:
+    size = float(value or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} TB"  # pragma: no cover - loop always returns
+
+
+def _fmt_duration(seconds: Any) -> str:
+    secs = int(seconds or 0)
+    hours, rem = divmod(secs, 3600)
+    return f"{hours}h{rem // 60:02d}m" if hours else f"{rem // 60}m{rem % 60:02d}s"
+
+
+def _call(args: argparse.Namespace, path: str, **kwargs: Any) -> Any:
+    return api_request(args.url, path, token=args.token, **kwargs)
+
+
+def _emit(args: argparse.Namespace, payload: Any, text: str) -> None:
+    print(json.dumps(payload, indent=2) if args.json else text)
+
+
+# -- devices -----------------------------------------------------------------
+
+
+def _devices_list(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/devices")
+    lines = [f"{'ID':<10} {'NAME':<20} {'ADDRESS':<13} {'STATE':<8} {'RX':>9} {'TX':>9}"]
+    for d in data.get("devices", []):
+        lines.append(
+            f"{d['id']:<10} {str(d['name'])[:20]:<20} {d['address']:<13} "
+            f"{'online' if d.get('online') else 'offline':<8} "
+            f"{_fmt_bytes(d.get('rx_bytes')):>9} {_fmt_bytes(d.get('tx_bytes')):>9}"
+        )
+    _emit(args, data, "\n".join(lines))
+
+
+def _print_config(args: argparse.Namespace, data: Dict[str, Any]) -> None:
+    if args.output:
+        # The config holds a private key: create it 0600 from the start
+        # instead of chmod-ing after a world-readable write.
+        try:
+            fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(data["config"])
+            os.chmod(args.output, 0o600)  # pre-existing file keeps its old mode otherwise
+        except OSError as exc:
+            raise GatewayAdminError(f"Cannot write {args.output}: {exc}") from None
+        print(f"Wrote {args.output}")
+    elif args.json:
+        print(json.dumps(data, indent=2))
+    else:
+        print(data["config"], end="")
+    if getattr(args, "qr", False) and not args.json:
+        from .. import qr
+
+        try:
+            print(qr.render_ansi(qr.encode(data["config"], level="L")))
+        except qr.QrError:
+            print("(QR unavailable for this config; use the file instead)", file=sys.stderr)
+
+
+def _devices_add(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/devices", body={"name": args.name, "endpoint": args.endpoint or None})
+    if not args.json:
+        dev = data["device"]
+        print(f"Added {dev['name']} ({dev['id']}) at {dev['address']}", file=sys.stderr)
+    _print_config(args, data)
+
+
+def _devices_remove(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/devices/remove", body={"id": args.id})
+    _emit(args, data, f"Removed device {args.id}")
+
+
+def _devices_rename(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/devices/rename", body={"id": args.id, "name": args.name})
+    _emit(args, data, f"Renamed {args.id} to {data['device']['name']}")
+
+
+def _devices_config(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/devices/config", query={"id": args.id, "endpoint": args.endpoint or None})
+    _print_config(args, data)
+
+
+# -- history / usage ---------------------------------------------------------
+
+
+def _history_show(args: argparse.Namespace) -> Any:
+    import time as _time
+
+    data = _call(args, "/api/history", query={"limit": args.limit})
+    lines = [f"{'STARTED':<17} {'COUNTRY':<7} {'PROVIDER':<15} {'DURATION':>9} {'RX':>9} {'TX':>9}  END"]
+    for s in data.get("sessions", []):
+        started = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(float(s.get("started_at") or 0)))
+        lines.append(
+            f"{started:<17} {s.get('country') or '':<7} {str(s.get('provider') or '')[:15]:<15} "
+            f"{_fmt_duration(s.get('duration_s')):>9} {_fmt_bytes(s.get('rx_bytes')):>9} "
+            f"{_fmt_bytes(s.get('tx_bytes')):>9}  {s.get('end_reason') or 'active'}"
+        )
+    t = data.get("totals", {})
+    lines.append(
+        f"{t.get('sessions', 0)} sessions, {_fmt_duration(t.get('duration_s'))}, "
+        f"{_fmt_bytes(t.get('rx_bytes'))} down / {_fmt_bytes(t.get('tx_bytes'))} up"
+    )
+    _emit(args, data, "\n".join(lines))
+
+
+def _history_clear(args: argparse.Namespace) -> Any:
+    _emit(args, _call(args, "/api/history/clear", body={}), "History cleared")
+
+
+def _usage_show(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/usage", query={"days": args.days})
+    lines = [
+        f"Today: {_fmt_bytes(data['today']['rx'])} down / {_fmt_bytes(data['today']['tx'])} up",
+        f"Month: {_fmt_bytes(data['month']['rx'])} down / {_fmt_bytes(data['month']['tx'])} up",
+    ]
+    lines += [
+        f"  {d['date']}  {_fmt_bytes(d['rx']):>9} {_fmt_bytes(d['tx']):>9}"
+        for d in data.get("by_day", [])
+        if d.get("rx") or d.get("tx")
+    ]
+    _emit(args, data, "\n".join(lines))
+
+
+# -- schedule / favorites ----------------------------------------------------
+
+
+def _schedule_text(data: Dict[str, Any]) -> str:
+    ac, qh = data["auto_connect"], data["quiet_hours"]
+    rot = data["auto_rotate_minutes"]
+    return "\n".join(
+        [
+            f"Auto-rotate:  {f'every {rot} min' if rot else 'off'}",
+            "Auto-connect: "
+            + (f"on ({ac['country']}, {ac.get('provider') or 'auto'})" if ac["enabled"] else "off"),
+            "Quiet hours:  " + (f"{qh['start']}-{qh['end']}" if qh["enabled"] else "off"),
+        ]
+    )
+
+
+def _schedule_show(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/schedule")
+    _emit(args, data, _schedule_text(data))
+
+
+def _schedule_set(args: argparse.Namespace) -> Any:
+    patch: Dict[str, Any] = {}
+    if args.auto_rotate is not None:
+        patch["auto_rotate_minutes"] = args.auto_rotate
+    ac: Dict[str, Any] = {}
+    if args.auto_connect is not None:
+        ac["enabled"] = args.auto_connect == "on"
+    if args.country:
+        ac["country"] = args.country
+    if args.provider:
+        ac["provider"] = args.provider
+    if ac:
+        patch["auto_connect"] = ac
+    if args.quiet is not None:
+        if args.quiet == "off":
+            patch["quiet_hours"] = {"enabled": False}
+        else:
+            start, sep, end = args.quiet.partition("-")
+            if not sep:
+                raise GatewayAdminError("--quiet takes HH:MM-HH:MM or off")
+            patch["quiet_hours"] = {"enabled": True, "start": start, "end": end}
+    if not patch:
+        raise GatewayAdminError("Nothing to change; see gateway-admin schedule set --help")
+    data = _call(args, "/api/schedule", body=patch)
+    _emit(args, data, _schedule_text(data))
+
+
+def _favorites_text(data: Dict[str, Any]) -> str:
+    items = data.get("favorites", [])
+    if not items:
+        return "No favorites."
+    return "\n".join(f"{f['country']:<3} {f.get('provider') or 'auto':<15} {f['label']}" for f in items)
+
+
+def _favorites_list(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/favorites")
+    _emit(args, data, _favorites_text(data))
+
+
+def _favorites_change(args: argparse.Namespace) -> Any:
+    body: Dict[str, Any] = {"action": args.fav_action, "country": args.country, "provider": args.provider}
+    if getattr(args, "label", None):
+        body["label"] = args.label
+    data = _call(args, "/api/favorites", body=body)
+    _emit(args, data, _favorites_text(data))
+
+
+# -- argparse ----------------------------------------------------------------
+
+
+def _run(handler: Any) -> Any:
+    def _wrapped(args: argparse.Namespace) -> int:
+        try:
+            handler(args)
+        except GatewayAdminError as exc:
+            print(f"gateway-admin: {exc}", file=sys.stderr)
+            return 1
+        return 0
+
+    return _wrapped
+
+
+def _need_sub(parser: argparse.ArgumentParser) -> Any:
+    def _help(args: argparse.Namespace) -> int:
+        parser.print_help()
+        return 1
+
+    return _help
+
+
+def register(subparsers: "argparse._SubParsersAction") -> None:
+    admin = subparsers.add_parser(
+        "gateway-admin",
+        help="manage a running Linux gateway (devices, history, schedule) over HTTP",
+        description="Manage a running FreeVPN Linux gateway through its HTTP API.",
+    )
+    admin.add_argument(
+        "--url",
+        default=os.environ.get("FREEVPN_URL", DEFAULT_URL),
+        help="gateway web app URL (default: $FREEVPN_URL or %s)" % DEFAULT_URL,
+    )
+    admin.add_argument(
+        "--token",
+        default=os.environ.get("FREEVPN_TOKEN", ""),
+        help="API bearer token (default: $FREEVPN_TOKEN)",
+    )
+    admin.add_argument("--json", action="store_true", help="print raw JSON responses")
+    admin.set_defaults(func=_need_sub(admin))
+    sub = admin.add_subparsers(dest="admin_command")
+
+    # devices
+    devices = sub.add_parser("devices", help="list, add, remove or rename WireGuard devices")
+    devices.set_defaults(func=_run(_devices_list))
+    dsub = devices.add_subparsers(dest="devices_command")
+    dsub.add_parser("list", help="list devices with live handshake/traffic").set_defaults(
+        func=_run(_devices_list)
+    )
+    for name, help_text, handler in (
+        ("add", "create a device and print its WireGuard config", _devices_add),
+        ("config", "print an existing device's WireGuard config", _devices_config),
+    ):
+        p = dsub.add_parser(name, help=help_text)
+        p.add_argument("name" if name == "add" else "id", help="device name" if name == "add" else "device id")
+        p.add_argument("--endpoint", default="", help="WireGuard endpoint host[:port] for the config")
+        p.add_argument("-o", "--output", default="", help="write the .conf to this file")
+        p.add_argument("--qr", action="store_true", help="also print a terminal QR code")
+        p.set_defaults(func=_run(handler))
+    rm = dsub.add_parser("remove", help="delete a device and revoke its peer")
+    rm.add_argument("id")
+    rm.set_defaults(func=_run(_devices_remove))
+    rn = dsub.add_parser("rename", help="rename a device")
+    rn.add_argument("id")
+    rn.add_argument("name")
+    rn.set_defaults(func=_run(_devices_rename))
+
+    # history + usage
+    history = sub.add_parser("history", help="show VPN session history (or 'history clear')")
+    history.add_argument("--limit", type=int, default=50, help="sessions to show (default: %(default)s)")
+    history.set_defaults(func=_run(_history_show))
+    hsub = history.add_subparsers(dest="history_command")
+    hsub.add_parser("clear", help="forget finished sessions").set_defaults(func=_run(_history_clear))
+
+    usage = sub.add_parser("usage", help="show today/month data usage and the daily breakdown")
+    usage.add_argument("--days", type=int, default=30, help="days of breakdown (default: %(default)s)")
+    usage.set_defaults(func=_run(_usage_show))
+
+    # schedule
+    schedule = sub.add_parser("schedule", help="show or change auto-rotate, auto-connect and quiet hours")
+    schedule.set_defaults(func=_run(_schedule_show))
+    ssub = schedule.add_subparsers(dest="schedule_command")
+    ssub.add_parser("show", help="print the schedule").set_defaults(func=_run(_schedule_show))
+    sset = ssub.add_parser("set", help="change any subset of schedule fields")
+    sset.add_argument("--auto-rotate", type=int, metavar="MINUTES", help="rotate every N minutes (0 = off)")
+    sset.add_argument("--auto-connect", choices=("on", "off"), help="connect at gateway boot")
+    sset.add_argument("--country", default="", help="auto-connect country code")
+    sset.add_argument("--provider", default="", help="auto-connect provider (or 'auto')")
+    sset.add_argument("--quiet", metavar="HH:MM-HH:MM|off", help="quiet hours that pause auto-rotate")
+    sset.set_defaults(func=_run(_schedule_set))
+
+    # favorites
+    favs = sub.add_parser("favorites", help="list, add or remove favorite countries/providers")
+    favs.set_defaults(func=_run(_favorites_list))
+    fsub = favs.add_subparsers(dest="favorites_command")
+    fsub.add_parser("list", help="list favorites").set_defaults(func=_run(_favorites_list))
+    for action in ("add", "remove"):
+        p = fsub.add_parser(action, help=f"{action} a favorite")
+        p.add_argument("country")
+        p.add_argument("--provider", default=None, help="provider id (omit for Auto)")
+        if action == "add":
+            p.add_argument("--label", default="", help="display label")
+        p.set_defaults(func=_run(_favorites_change), fav_action=action)
