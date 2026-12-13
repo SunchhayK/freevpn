@@ -1,4 +1,4 @@
-"""Gateway management API: WireGuard devices, session history, usage, schedule, favorites.
+"""Gateway management API: devices, history, usage, schedule, favorites, phone pairing.
 
 Thin HTTP adapters over :class:`us_proxy.linux_gateway.LinuxVpnGateway`. Every
 JSON response carries ``"ok"``. Unknown device ids answer ``404``; bad input
@@ -7,8 +7,11 @@ raises ``ValueError``, which the web app turns into a ``400`` JSON error.
 
 from __future__ import annotations
 
+import urllib.parse
 from http import HTTPStatus
 from typing import Any, Callable, Dict, Optional
+
+from .. import qr
 
 from ..linux_gateway import UnknownDeviceError
 
@@ -109,6 +112,36 @@ def _favorites_update(request: Any, gw: Any, body: Dict[str, Any]) -> Dict[str, 
     return gw.update_favorites(body)
 
 
+# -- phone pairing / one-tap setup -------------------------------------------
+
+
+def _origin(request: Any, body: Dict[str, Any]) -> str:
+    """Body ``origin`` override, then FREEVPN_PUBLIC_URL, then the request host."""
+    return request._tunnel_origin({"origin": [str(body.get("origin") or "")]})
+
+
+def _pair(request: Any, gw: Any, body: Dict[str, Any]) -> Dict[str, Any]:
+    minted = gw.create_pairing_code(body.get("ttl"))
+    origin = _origin(request, body) or "http://127.0.0.1:8787"
+    pair_url = f"{origin}/setup?{urllib.parse.urlencode({'pair': minted['code']})}"
+    try:
+        qr_svg = qr.render_svg(qr.encode(pair_url, level="M"), quiet=4)
+    except qr.QrError:
+        qr_svg = ""
+    return {"ok": True, **minted, "pair_url": pair_url, "qr_svg": qr_svg}
+
+
+def _phone_prepare(request: Any, gw: Any, body: Dict[str, Any]) -> Dict[str, Any]:
+    connect = body.get("connect")
+    payload = gw.prepare_phone(
+        _origin(request, body),
+        connect=None if connect is None else bool(connect),
+        country=body.get("country") or None,
+    )
+    payload["status"] = request._attach_client_status(payload["status"])
+    return payload
+
+
 GET_ROUTES = {
     "/api/devices": _devices,
     "/api/devices/config": _device_config,
@@ -125,4 +158,6 @@ POST_ROUTES = {
     "/api/history/clear": _history_clear,
     "/api/schedule": _schedule_update,
     "/api/favorites": _favorites_update,
+    "/api/pair": _pair,
+    "/api/phone/prepare": _phone_prepare,
 }

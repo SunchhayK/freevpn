@@ -165,15 +165,25 @@ Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
 Tailscale exit node remains available as an opt-in legacy mode (`FREEVPN_ENABLE_TAILSCALE=1`).
 
+### Phone setup in 2 taps
+
+1. **Pair without typing.** Open the PWA on a computer and tap **Set up phone** to get a one-time QR code, or run `./us-proxy gateway-admin pair --origin https://vpn.example.com`. Scan it with the phone camera. The link (`/setup?pair=CODE`) unlocks the PWA on the phone, so nobody types `FREEVPN_TOKEN`. Codes are random, single-use, and expire after 5 minutes by default (30 to 1800 seconds).
+2. **Install and import.** The setup sheet detects iPhone or Android and shows one store link (Hiddify) and one **1-Tap Import into Hiddify** button. Streisand, sing-box and v2rayNG are one chip away. A live banner turns green when the phone connects.
+3. **Auto-connect on phone arrival.** When a phone turns on its Quick Tunnel while the gateway VPN is idle, the gateway starts the VPN in the last-used country. It does not do this within 60 seconds of an explicit Disconnect, or for 30 minutes if a phone was connected when you disconnected. Turn it off under **Settings → Schedule → Auto-connect VPN when phone connects**, or run `gateway-admin schedule set --phone-auto-connect off`.
+
+Direct OpenVPN, WireGuard and Tailscale stay available under **Other methods** in the same sheet.
+
 ### Phone PWA features
 
+- **Compact home screen:** the power button, one-tap country pills (favorites plus US, GB, JP, SG, DE) and the country list. Telemetry and tools sit under **Details & tools**, which is collapsed by default on phones.
+- **Home-screen shortcuts:** long-press the installed app icon for **Toggle VPN**, **Connect US**, **Rotate Server** and **Phone Setup**. The same URLs work from iOS Shortcuts, the Action Button or a bookmark: `/?action=toggle`, `/?action=connect&country=JP`, `/?action=disconnect`, `/?action=rotate`, `/setup`. Settings lists them with copy buttons.
 - **Dark & light themes** (`System`, `Light`, `Dark`) and **multi-language i18n** applied live without reloads.
 - **Root-scoped Service Worker (`/sw.js`)** with app-shell caching and an offline banner.
 - **Interactive sheets:**
   - **Devices:** Add, rename, inspect handshake/traffic, download `.conf`/QR, or revoke WireGuard peers.
   - **History & Usage:** Today/month totals, 30-day usage bar chart, and session log.
   - **Diagnostics:** Gateway health checks and live IPv4/IPv6/DNS/WebRTC leak tests.
-  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, quiet hours, version badge (`v3.0.1` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
+  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, phone auto-connect, quiet hours, 1-tap phone shortcuts, version badge (`v3.0.1` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
 
 ### Gateway environment variables
 
@@ -198,11 +208,12 @@ export FREEVPN_TOKEN=your-secret-token
 ./us-proxy gateway-admin usage --days 30
 ./us-proxy gateway-admin schedule set --auto-rotate 60 --quiet 23:00-07:00
 ./us-proxy gateway-admin favorites add JP --provider auto
+./us-proxy gateway-admin pair --ttl 300            # one-time magic link + terminal QR
 ```
 
 ### Gateway HTTP API
 
-All `/api/*` endpoints and `/metrics` enforce `FREEVPN_TOKEN` when configured. `/healthz` is always unauthenticated.
+All `/api/*` endpoints (except `/api/pair/claim`) and `/metrics` enforce `FREEVPN_TOKEN` when configured. `/healthz` is always unauthenticated.
 
 | Endpoint | Methods | Purpose |
 | --- | --- | --- |
@@ -210,6 +221,10 @@ All `/api/*` endpoints and `/metrics` enforce `FREEVPN_TOKEN` when configured. `
 | `/metrics` | `GET` | Prometheus `0.0.4` text exposition format |
 | `/sw.js` | `GET` | Root-scoped PWA service worker |
 | `/ws` | `GET` | Quick Tunnel VLESS WebSocket upgrade |
+| `/setup` | `GET` | PWA opened straight into Phone Setup (`?pair=CODE` claims a pairing code) |
+| `/api/pair` | `POST` | Mint a one-time pairing code, `pair_url` and QR |
+| `/api/pair/claim` | `POST` | **Unauthenticated:** trade a live pairing code for the gateway token, once |
+| `/api/phone/prepare` | `POST` | Quick Tunnel import data; starts the VPN in the background if it is idle |
 | `/api/status`, `/api/providers`, `/api/countries`, `/api/servers` | `GET` | Live gateway state, providers, countries, and latency-probed relays |
 | `/api/connect`, `/api/disconnect`, `/api/rotate`, `/api/probe`, `/api/killswitch`, `/api/speedtest` | `POST` | Async tunnel lifecycle, probing, kill switch, and throughput test |
 | `/api/tunnel/config`, `/api/tunnel/singbox.json`, `/api/tunnel/sub`, `/api/ovpn/profile`, `/api/wireguard/config` | `GET` | Client provisioning payloads and QR configs |

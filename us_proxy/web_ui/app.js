@@ -8,6 +8,25 @@
   const POLL_IDLE_MS = 2500;
   const POLL_BUSY_MS = 1000;
   const TRANSITION_TIMEOUT_MS = 120000;
+  // One-tap countries next to the power button (filtered to what is available).
+  const QUICK_COUNTRIES = ["US", "GB", "JP", "SG", "DE"];
+  const QUICK_MAX = 8;
+  const PAIR_TTL = 300;
+  const STORE_LINKS = {
+    ios: "https://apps.apple.com/app/id6596777532",
+    android: "https://play.google.com/store/apps/details?id=app.hiddify.com",
+  };
+
+  // iPadOS reports itself as a Mac, so touch support tells them apart.
+  function detectPlatform() {
+    const ua = navigator.userAgent || "";
+    const plat = navigator.platform || "";
+    if (/iPhone|iPad|iPod/i.test(ua) || (plat === "MacIntel" && (navigator.maxTouchPoints || 0) > 1)) {
+      return "ios";
+    }
+    if (/Android/i.test(ua)) return "android";
+    return "desktop";
+  }
 
   // static/i18n.js loads first; fall back to raw keys if it failed to load.
   const I18N = window.FreeVPNI18n || { t: (k) => k, apply() {}, lang: () => "en", languages: [] };
@@ -56,7 +75,14 @@
     favoritesRemote: false,
     lastAnnounced: "",
     token: readStore("freevpn_token", ""),
-    quickStartDismissed: readStore("freevpn_qs_dismissed", "") === "1",
+    platform: detectPlatform(),
+    // Once any phone has linked, the "link this phone" callout stays away.
+    phoneEverLinked: readStore("freevpn_phone_linked", "") === "1",
+    desktopShowSteps: false,
+    setupStep: 1,
+    phoneWasLinked: null,
+    loaded: false,
+    pendingLaunch: null,
     tunnelOrigin: readStore("freevpn_tunnel_origin", ""),
     lastBytesIn: null,
     lastBytesOut: null,
@@ -352,6 +378,16 @@
     $("powerBtn").title = (running ? t("hero.disconnect") : t("hero.connect")) + " (c)";
     $("powerBtn").querySelector(".power-icon").hidden = busy;
     $("powerSpinner").hidden = !busy;
+    $("powerLabel").textContent = isDisconnecting
+      ? t("power.disconnecting")
+      : isConnecting
+        ? t("power.connecting")
+        : deviceBypassed
+          ? t("status.notOnVpn")
+          : running
+            ? t("power.protected", { country: code })
+            : t("power.tap");
+    $("powerLabel").className = "power-label " + visualState;
 
     $("activeFlag").textContent = flagOf(code);
     $("activeCountry").textContent = countryName;
@@ -465,29 +501,50 @@
     const tunnelOn = Boolean(st.tunnel_connected);
     const wgConnected = Boolean(st.wg_peer_connected);
     const tsRunning = Boolean(st.ts_running);
+    const linked = phoneLinked(st);
     const pillText = tunnelOn
       ? t("tele.tunnelOn")
       : wgConnected
         ? t("tele.wgOn")
         : tsRunning
           ? t("tele.tsOn")
-          : t("tele.setupPhone");
+          : t("tele.phoneNone");
     $("wgPill").textContent = pillText;
-    $("wgPill").className = "pill pill-btn" + (tunnelOn || wgConnected || tsRunning ? " ok" : "");
+    $("wgPill").className = "pill" + (linked ? " ok" : "");
 
-    $("quickStart").hidden = state.quickStartDismissed || tunnelOn || wgConnected || tsRunning;
+    if (linked && !state.phoneEverLinked) {
+      state.phoneEverLinked = true;
+      writeStore("freevpn_phone_linked", "1");
+    }
+    // One setup affordance: highlighted until a phone links, then a quiet badge.
+    const setupBtn = $("setupBtn");
+    setupBtn.textContent = linked ? t("top.phoneLinked") : t("top.setupPhone");
+    setupBtn.className = "icon-btn setup-pill " + (linked ? "linked" : "accent");
+    $("phoneCallout").hidden = linked || state.phoneEverLinked || deviceBypassed || state.platform === "desktop";
+
+    const rateText = running && state.samples.length
+      ? `↓ ${$("downRate").textContent}` + (st.ping_ms ? ` · ${t("tele.ping", { ms: st.ping_ms })}` : "")
+      : "";
+    $("detailsSub").textContent = rateText;
 
     const wgBanner = $("wgLiveBanner");
     wgBanner.textContent = wgConnected ? "WireGuard connected!" : "Waiting for WireGuard handshake...";
     wgBanner.className = "wg-live-banner" + (wgConnected ? " connected" : "");
     renderTunnelBanner();
+    renderSetupProgress();
 
     if (st.error) {
       showError(st.error);
     } else if (running) {
       showError("");
     }
-    renderFavStrip();
+    renderQuickPills();
+  }
+
+  // Quick Tunnel and WireGuard phones reach this page outside the tunnel, so
+  // the gateway reports them separately from the request IP.
+  function phoneLinked(st) {
+    return Boolean(st.phone_tunnel_active || st.tunnel_connected || st.wg_peer_connected);
   }
 
   function renderProviders() {
@@ -497,6 +554,10 @@
       { id: "all", label: total ? `${t("prov.autoAll")} ${total}` : t("prov.autoAll") },
       ...state.providers.map((p) => ({ id: p.id, label: `${p.name} ${p.server_count || 0}` })),
     ];
+    const current = items.find((i) => i.id === state.selectedProvider);
+    $("providerFilterValue").textContent = state.selectedProvider === "all"
+      ? t("hero.autoFastest")
+      : (current ? current.label.replace(/ \d+$/, "") : providerLabel(state.selectedProvider));
     container.innerHTML = "";
     items.forEach((item) => {
       const btn = document.createElement("button");
@@ -904,7 +965,7 @@
     if (!res || !res.ok || !Array.isArray(res.favorites)) {
       state.favoritesRemote = false;
       state.favoriteItems = localFavoriteItems();
-      renderFavStrip(true);
+      renderQuickPills(true);
       return;
     }
     state.favoritesRemote = true;
@@ -927,7 +988,7 @@
       writeStore("freevpn_favs_synced", "1");
     }
     writeStore("freevpn_favs", JSON.stringify([...state.favorites]));
-    renderFavStrip(true);
+    renderQuickPills(true);
     renderCountries();
   }
 
@@ -939,7 +1000,7 @@
       writeStore("freevpn_favs", JSON.stringify([...state.favorites]));
       state.favoriteItems = localFavoriteItems();
       renderCountries();
-      renderFavStrip(true);
+      renderQuickPills(true);
       return;
     }
     const targets = adding
@@ -958,40 +1019,73 @@
       if (!(err instanceof UnauthorizedError)) showError(err.message);
     }
     renderCountries();
-    renderFavStrip(true);
+    renderQuickPills(true);
   }
 
-  function renderFavStrip(force = false) {
-    const wrap = $("favStrip");
-    const list = $("favStripList");
-    if (!wrap || !list) return;
-    const items = state.favoriteItems;
+  function quickPillItems() {
+    const items = [];
+    const seen = new Set();
+    state.favoriteItems.forEach((f) => {
+      const key = f.country + "|" + (f.provider || "");
+      if (seen.has(key)) return;
+      seen.add(key);
+      items.push({ country: f.country, provider: f.provider || null, label: f.label || "", fav: true });
+    });
+    const available = state.countries.length ? new Set(state.countries.map((c) => c.code)) : null;
+    QUICK_COUNTRIES.forEach((code) => {
+      if (available && !available.has(code)) return;
+      if (items.some((i) => i.country === code && !i.provider)) return;
+      items.push({ country: code, provider: null, label: "", fav: false });
+    });
+    return items.slice(0, QUICK_MAX);
+  }
+
+  // Favorites plus a few popular countries: switching is one tap, no scrolling.
+  function renderQuickPills(force = false) {
+    const list = $("quickPills");
+    if (!list) return;
+    const items = quickPillItems();
     const st = state.status;
     const activeCode = st.running ? st.country : null;
     const key = JSON.stringify([items, activeCode, Boolean(state.action), I18N.lang(), state.countries.length]);
-    if (!force && key === state.favStripKey) return;
-    state.favStripKey = key;
-    wrap.hidden = !items.length;
+    if (!force && key === state.quickPillsKey) return;
+    state.quickPillsKey = key;
     list.innerHTML = "";
     items.forEach((f) => {
       const c = state.countries.find((x) => x.code === f.country);
-      const name = f.label || (c && c.name) || f.country;
+      const fullName = (c && c.name) || f.country;
+      const short = f.fav ? (f.label || fullName) : f.country;
       const chip = document.createElement("button");
       chip.type = "button";
       chip.setAttribute("role", "listitem");
       const active = activeCode === f.country &&
         (!f.provider || (!isAutoMode(st) && st.provider === f.provider));
-      chip.className = "fav-chip" + (active ? " active" : "");
+      chip.className = "quick-pill" + (active ? " active" : "") + (f.fav ? " fav" : "");
       chip.disabled = Boolean(state.action);
       const prov = f.provider ? `<span class="fav-prov">${escapeHtml(providerLabel(f.provider))}</span>` : "";
       chip.innerHTML = `<span class="flag" aria-hidden="true">${flagOf(f.country)}</span>` +
-        `<span class="fav-name">${escapeHtml(name)}</span>${prov}`;
-      const label = f.provider ? `${name}, ${providerLabel(f.provider)}` : name;
-      chip.setAttribute("aria-label", t("fav.connect", { label }));
+        `<span class="fav-name">${escapeHtml(short)}</span>${prov}`;
+      const label = f.provider ? `${fullName}, ${providerLabel(f.provider)}` : fullName;
+      chip.setAttribute("aria-label", f.fav ? t("fav.connect", { label }) : t("list.connectTo", { country: label }));
       if (active) chip.setAttribute("aria-current", "true");
       chip.onclick = () => connectCountry(f.country, f.provider || null);
       list.appendChild(chip);
     });
+    const all = document.createElement("button");
+    all.type = "button";
+    all.setAttribute("role", "listitem");
+    all.className = "quick-pill all";
+    all.textContent = t("quick.all");
+    all.onclick = showAllCountries;
+    list.appendChild(all);
+  }
+
+  function showAllCountries() {
+    const picker = $("countryPicker");
+    const reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    picker.scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+    // Only focus search with a keyboard; on phones it would pop the keyboard up.
+    if (state.platform === "desktop") $("searchInput").focus({ preventScroll: true });
   }
 
   function sleep(ms) {
@@ -1098,6 +1192,7 @@
       state.providers = provs.providers || [];
       state.countries = countries.countries || [];
       if (!st.error) showError("");
+      state.loaded = true;
       renderStatus();
       renderProviders();
       renderCountries();
@@ -1250,7 +1345,7 @@
       banner.textContent = "Quick Tunnel engine (sing-box) is not running on the gateway.";
       banner.className = "wg-live-banner";
     } else {
-      banner.textContent = "Ready — works anywhere, no Tailscale";
+      banner.textContent = "Ready: works anywhere, no Tailscale";
       banner.className = "wg-live-banner ready";
     }
   }
@@ -1317,10 +1412,15 @@
   }
 
   // -- setup modal ----------------------------------------------------------
+  // Default view is one OS-specific path: install Hiddify, tap Import. On a
+  // desktop it is a pairing QR that finishes the same steps on the phone.
+  // Direct OpenVPN, WireGuard and Tailscale live under "Other methods".
 
   const SETUP_PANELS = { tunnel: "panelTunnel", ovpn: "panelOvpn", wireguard: "panelWireguard" };
+  let setupTab = "tunnel";
 
   function switchSetupTab(tab) {
+    setupTab = tab;
     document.querySelectorAll(".setup-tabs .tab-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.tab === tab);
       btn.setAttribute("aria-selected", btn.dataset.tab === tab ? "true" : "false");
@@ -1333,30 +1433,215 @@
     } else loadWireGuardConfig();
   }
 
-  function openSetup(tab = "tunnel") {
-    openSheet("setupModal", { focus: "closeSetupBtn" });
-    switchSetupTab(tab);
+  function applyPlatformGuide() {
+    const plat = state.platform;
+    const desktop = plat === "desktop";
+    $("guideDesktop").hidden = !desktop || state.desktopShowSteps;
+    $("guideMobile").hidden = desktop && !state.desktopShowSteps;
+    const store = $("storeLink");
+    const alt = $("storeLinkAlt");
+    if (plat === "android") {
+      store.href = STORE_LINKS.android;
+      store.textContent = t("setup.storeAndroid");
+      alt.hidden = true;
+    } else {
+      store.href = STORE_LINKS.ios;
+      store.textContent = t("setup.storeIos");
+      // On a desktop the steps may be for either phone, so offer both stores.
+      alt.hidden = !desktop;
+      alt.href = STORE_LINKS.android;
+      alt.textContent = t("setup.storeAndroid");
+    }
+    $("step1Title").textContent = t("setup.install");
+    // Streisand is iOS-only; v2rayNG (Android) imports the copied link.
+    $("openStreisandBtn").hidden = plat === "android";
+    $("copyVlessBtn").textContent = plat === "android" ? t("setup.copyV2ray") : t("setup.copyLink");
   }
+
+  function renderSetupProgress() {
+    if ($("setupModal").hidden) return;
+    const st = state.status;
+    const linked = phoneLinked(st);
+    const code = st.country || state.selectedCountry;
+    const countryObj = state.countries.find((c) => c.code === code);
+    const name = st.country_name || (countryObj && countryObj.name) || code;
+    const busy = Boolean(st.connecting) || state.action === "connecting";
+    $("phoneProgress").hidden = linked;
+    $("phoneDone").hidden = !linked;
+    if (linked) {
+      const text = st.running
+        ? t("setup.protected", { country: name })
+        : busy
+          ? t("setup.starting", { country: name })
+          : t("setup.linkedOff");
+      $("phoneDoneText").textContent = text;
+      $("phoneDone").className = "phone-done" + (st.running ? " ok" : " pending");
+      if (state.phoneWasLinked === false) announce(text);
+    } else {
+      const waitingForScan = state.platform === "desktop" && !state.desktopShowSteps;
+      $("phoneProgressText").textContent = waitingForScan
+        ? t("setup.waitScan")
+        : state.setupStep === 2 ? t("setup.step2of2") : t("setup.step1of2");
+    }
+    state.phoneWasLinked = linked;
+  }
+
+  function openSetup(tab = null) {
+    state.setupStep = 1;
+    state.phoneWasLinked = phoneLinked(state.status);
+    openSheet("setupModal", { focus: "closeSetupBtn" });
+    applyPlatformGuide();
+    renderSetupProgress();
+    loadTunnelConfig();
+    if (!$("guideDesktop").hidden) loadPairing();
+    if (tab) {
+      $("otherMethods").open = true;
+      switchSetupTab(tab);
+    }
+  }
+
+  // Warm the gateway VPN up while the phone switches to the VPN app. Fire and
+  // forget with keepalive: the deep link navigates away immediately.
+  function preparePhone() {
+    state.setupStep = 2;
+    renderSetupProgress();
+    const headers = { "Content-Type": "application/json" };
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+    const body = state.tunnelOrigin ? { origin: state.tunnelOrigin } : {};
+    try {
+      fetch("/api/phone/prepare", {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        cache: "no-store",
+        keepalive: true,
+      }).catch(() => undefined);
+    } catch (_) {}
+  }
+
+  ["openHiddifyBtn", "openStreisandBtn", "openSingboxBtn"].forEach((id) => {
+    $(id).addEventListener("click", (e) => {
+      if ($(id).getAttribute("href") === "#") {
+        // Config still loading: retry instead of jumping to the top.
+        e.preventDefault();
+        loadTunnelConfig();
+        return;
+      }
+      preparePhone();
+    });
+  });
+
+  // -- magic pairing (desktop QR -> phone, no token typing) -----------------
+
+  const pairing = { url: "", expiresAt: 0, timer: null, loading: false };
+
+  async function loadPairing() {
+    if (pairing.loading) return;
+    pairing.loading = true;
+    const box = $("pairQrBox");
+    box.classList.remove("expired");
+    box.innerHTML = `<div class="empty-msg">${escapeHtml(t("pair.generating"))}</div>`;
+    $("pairExpiry").textContent = "";
+    try {
+      const body = { ttl: PAIR_TTL };
+      if (state.tunnelOrigin) body.origin = state.tunnelOrigin;
+      const res = await apiOptional("/api/pair", { method: "POST", body: JSON.stringify(body) });
+      if (res && res.ok) {
+        pairing.url = res.pair_url;
+        // Count down on the local clock; the server clock may be skewed.
+        pairing.expiresAt = Date.now() + (Number(res.ttl) || PAIR_TTL) * 1000;
+        box.innerHTML = res.qr_svg ||
+          `<div class="empty-msg">${escapeHtml(res.pair_url)}</div>`;
+      } else {
+        // Older gateway without pairing: point the phone at /setup instead.
+        pairing.url = (state.tunnelOrigin || window.location.origin) + "/setup";
+        pairing.expiresAt = 0;
+        box.innerHTML = `<div class="empty-msg">${escapeHtml(t("pair.unavailable"))}<br><span class="mono">${escapeHtml(pairing.url)}</span></div>`;
+      }
+    } catch (err) {
+      pairing.url = "";
+      box.innerHTML = `<div class="empty-msg">${escapeHtml(err.message)}</div>`;
+    } finally {
+      pairing.loading = false;
+      startPairCountdown();
+    }
+  }
+
+  function startPairCountdown() {
+    clearInterval(pairing.timer);
+    const tick = () => {
+      if ($("setupModal").hidden || $("guideDesktop").hidden) {
+        clearInterval(pairing.timer);
+        return;
+      }
+      if (!pairing.expiresAt) {
+        $("pairExpiry").textContent = "";
+        return;
+      }
+      const left = Math.round((pairing.expiresAt - Date.now()) / 1000);
+      if (left <= 0) {
+        $("pairExpiry").textContent = t("pair.expired");
+        $("pairQrBox").classList.add("expired");
+        clearInterval(pairing.timer);
+        return;
+      }
+      const mm = Math.floor(left / 60);
+      const ss = String(left % 60).padStart(2, "0");
+      $("pairExpiry").textContent = t("pair.expires", { time: `${mm}:${ss}` });
+    };
+    tick();
+    pairing.timer = setInterval(tick, 1000);
+  }
+
+  async function claimPairing(code) {
+    try {
+      const res = await fetch("/api/pair/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({ code }),
+      });
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (res.ok && data.ok) {
+        if (data.token) {
+          state.token = data.token;
+          writeStore("freevpn_token", data.token);
+        }
+        announce(t("pair.paired"));
+        return true;
+      }
+      showError(data.error || t("pair.invalid"));
+    } catch (_) {
+      showError(t("pair.invalid"));
+    }
+    return false;
+  }
+
+  $("copyPairBtn").onclick = () => copyText($("copyPairBtn"), pairing.url, t("pair.copy"));
+  $("regenPairBtn").onclick = loadPairing;
+  $("showPhoneStepsBtn").onclick = () => {
+    state.desktopShowSteps = true;
+    applyPlatformGuide();
+    renderSetupProgress();
+  };
+  $("phoneDoneBtn").onclick = () => closeSheet("setupModal");
+  $("otherMethods").addEventListener("toggle", () => {
+    if ($("otherMethods").open) switchSetupTab(setupTab);
+  });
 
   async function copyText(btn, text, label) {
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
-      btn.textContent = "Copied!";
+      btn.textContent = t("btn.copied") + "!";
       setTimeout(() => { btn.textContent = label; }, 1400);
     } catch (_) {}
   }
 
   $("setupBtn").onclick = () => openSetup();
-  $("footerSetupBtn").onclick = () => openSetup();
-  $("wgPill").onclick = () => openSetup();
   $("deviceNotice").onclick = () => openSetup();
-  $("quickStartBtn").onclick = () => openSetup();
-  $("dismissQuickStartBtn").onclick = () => {
-    state.quickStartDismissed = true;
-    writeStore("freevpn_qs_dismissed", "1");
-    $("quickStart").hidden = true;
-  };
+  $("phoneCallout").onclick = () => openSetup();
   document.querySelectorAll(".setup-tabs .tab-btn").forEach((btn) => {
     btn.onclick = () => switchSetupTab(btn.dataset.tab);
   });
@@ -1373,12 +1658,16 @@
     $("originEditor").hidden = true;
     loadTunnelConfig();
   };
-  $("copyVlessBtn").onclick = () =>
-    copyText($("copyVlessBtn"), state.tunnel && state.tunnel.vless_uri, "Copy Link");
+  $("copyVlessBtn").onclick = () => {
+    preparePhone();
+    const label = state.platform === "android" ? t("setup.copyV2ray") : t("setup.copyLink");
+    copyText($("copyVlessBtn"), state.tunnel && state.tunnel.vless_uri, label);
+  };
   $("toggleTunnelQrBtn").onclick = () => {
     const box = $("tunnelQrBox");
     box.hidden = !box.hidden;
     $("toggleTunnelQrBtn").textContent = box.hidden ? "Show QR Code" : "Hide QR Code";
+    $("toggleTunnelQrBtn").setAttribute("aria-expanded", box.hidden ? "false" : "true");
   };
 
   $("ovpnCountrySelect").onchange = loadOvpnProfile;
@@ -1402,6 +1691,71 @@
   $("applyEndpointBtn").onclick = () => loadWireGuardConfig($("customEndpointInput").value.trim());
   $("copyConfBtn").onclick = () => copyText($("copyConfBtn"), state.wgConfigText, "Copy Config");
 
+  // -- compact home: Details & tools collapse --------------------------------
+  // Collapsed by default on phones, open on wider screens; a tap is remembered.
+
+  (function initDetails() {
+    const details = $("detailsTools");
+    const saved = readStore("freevpn_details_open", "");
+    const wide = window.matchMedia ? window.matchMedia("(min-width: 601px)").matches : true;
+    details.open = saved ? saved === "1" : wide;
+    details.querySelector("summary").addEventListener("click", () => {
+      setTimeout(() => {
+        writeStore("freevpn_details_open", details.open ? "1" : "0");
+        if (details.open) drawSparkline();
+      }, 0);
+    });
+  })();
+
+  // -- launch URLs: magic pairing, /setup, home-screen + Shortcuts actions ---
+  //   /setup[?pair=CODE]            open Phone Setup (claim the code first)
+  //   /?action=toggle|disconnect|rotate|setup
+  //   /?action=connect&country=XX
+
+  function readLaunch() {
+    const params = new URLSearchParams(window.location.search);
+    const path = window.location.pathname.replace(/\/+$/, "") || "/";
+    return {
+      pair: (params.get("pair") || "").trim(),
+      action: (params.get("action") || "").trim().toLowerCase(),
+      country: (params.get("country") || "").trim().toUpperCase(),
+      setup: path === "/setup",
+    };
+  }
+
+  function cleanLaunchUrl(launch) {
+    if (!launch.pair && !launch.action && !launch.setup && !window.location.search) return;
+    // Drop one-time codes and actions so a reload or share never replays them.
+    try { history.replaceState(null, "", "/" + window.location.hash); } catch (_) {}
+  }
+
+  function runLaunch(launch) {
+    if (!launch) return;
+    if (!state.loaded) {
+      state.pendingLaunch = launch;
+      return;
+    }
+    state.pendingLaunch = null;
+    const st = state.status;
+    if (launch.pair || launch.setup || launch.action === "setup") {
+      openSetup();
+      return;
+    }
+    if (state.action) return;
+    if (launch.action === "toggle") {
+      window.FreeVPNApp.toggleConnection();
+    } else if (launch.action === "connect") {
+      const cc = /^[A-Z]{2}$/.test(launch.country) ? launch.country : state.selectedCountry;
+      if (st.running && st.country === cc) announce(t("hero.connectedTo", { country: cc }));
+      else connectCountry(cc);
+    } else if (launch.action === "disconnect") {
+      if (st.running) disconnect();
+    } else if (launch.action === "rotate") {
+      if (st.running) rotate();
+      else connectCountry(state.selectedCountry);
+    }
+  }
+
   $("tokenForm").onsubmit = (e) => {
     e.preventDefault();
     const value = $("tokenInput").value.trim();
@@ -1410,7 +1764,7 @@
     writeStore("freevpn_token", value);
     closeSheet("tokenModal");
     $("tokenInput").value = "";
-    loadAll();
+    loadAll().then(() => runLaunch(state.pendingLaunch));
   };
 
   // Hooks for static/sheets.js (devices, history, diagnostics, settings).
@@ -1444,7 +1798,7 @@
       renderStatus();
       renderProviders();
       renderCountries();
-      renderFavStrip(true);
+      renderQuickPills(true);
     },
   };
 
@@ -1453,5 +1807,12 @@
     else pollStatus();
   });
 
-  loadAll();
+  (async function boot() {
+    const launch = readLaunch();
+    cleanLaunchUrl(launch);
+    if (launch.pair) await claimPairing(launch.pair);
+    await loadAll();
+    const wanted = launch.pair || launch.setup || launch.action;
+    if (wanted) runLaunch(launch);
+  })();
 })();

@@ -367,7 +367,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/setup", "/setup/"):
+            # /setup (optionally ?pair=CODE) opens the PWA straight into Phone Setup.
             self._send_file("index.html")
             return
         if path in ("/style.css", "/app.js", "/manifest.json", "/icon.svg"):
@@ -504,11 +505,35 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             qr_svg = ""
         return {**payload, "download_url": url, "qr_svg": qr_svg}
 
+    def _claim_pairing_code(self) -> None:
+        """Trade a live one-time pairing code for the gateway token, exactly once."""
+        try:
+            body = self._read_json_body()
+        except (ValueError, UnicodeDecodeError):
+            self._send_json({"ok": False, "error": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
+            return
+        code = body.get("code")
+        if not isinstance(code, str) or not code.strip():
+            self._send_json({"ok": False, "error": "code is required"}, HTTPStatus.BAD_REQUEST)
+            return
+        claim = getattr(self.server.gateway, "claim_pairing_code", None)
+        if claim is None or not claim(code):
+            self._send_json(
+                {"ok": False, "error": "This pairing link is invalid or expired. Make a new one."},
+                HTTPStatus.UNAUTHORIZED,
+            )
+            return
+        self._send_json({"ok": True, "token": self.server.auth_token})
+
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         if not path.startswith("/api/"):
             self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        if path == "/api/pair/claim":
+            # Open on purpose: the one-time code is the credential.
+            self._claim_pairing_code()
             return
         if not self._authorized():
             self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)

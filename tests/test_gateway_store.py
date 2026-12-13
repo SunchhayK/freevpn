@@ -154,6 +154,7 @@ class TestScheduleStore(unittest.TestCase):
                     "auto_rotate_minutes": 0,
                     "auto_connect": {"enabled": False, "country": "US", "provider": None},
                     "quiet_hours": {"enabled": False, "start": "23:00", "end": "07:00"},
+                    "auto_connect_on_client": True,
                 },
             )
             store.update({"auto_rotate_minutes": "30"})

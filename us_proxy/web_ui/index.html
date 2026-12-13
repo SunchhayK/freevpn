@@ -31,7 +31,7 @@
         <span class="status-pill" id="statusPill"><span class="dot" aria-hidden="true"></span><span id="statusText" data-i18n="status.unprotected">Unprotected</span></span>
       </div>
       <div class="top-actions">
-        <button class="icon-btn accent" id="setupBtn" type="button" title="Connect your phone" data-i18n="top.phone" data-i18n-title="top.phoneTitle">Phone</button>
+        <button class="icon-btn accent setup-pill" id="setupBtn" type="button" title="Connect your phone" data-i18n="top.setupPhone" data-i18n-title="top.phoneTitle">Set up phone</button>
         <button class="icon-btn round" id="settingsBtn" type="button" title="Settings" aria-label="Settings" data-i18n-title="top.settings" data-i18n-aria-label="top.settings">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
@@ -50,13 +50,16 @@
     <main class="content" id="main">
       <section class="card hero-card" aria-label="VPN status">
         <div class="hero-row">
-          <button class="power-btn" id="powerBtn" type="button" aria-label="Connect or disconnect VPN" aria-pressed="false">
-            <svg class="power-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
-              <line x1="12" y1="2" x2="12" y2="12"/>
-            </svg>
-            <span class="spinner" id="powerSpinner" hidden aria-hidden="true"></span>
-          </button>
+          <div class="power-wrap">
+            <button class="power-btn" id="powerBtn" type="button" aria-label="Connect or disconnect VPN" aria-pressed="false">
+              <svg class="power-icon" viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+                <line x1="12" y1="2" x2="12" y2="12"/>
+              </svg>
+              <span class="spinner" id="powerSpinner" hidden aria-hidden="true"></span>
+            </button>
+            <span class="power-label" id="powerLabel" aria-hidden="true" data-i18n="power.tap">Tap to connect</span>
+          </div>
 
           <div class="hero-info">
             <div class="hero-title-row">
@@ -67,6 +70,8 @@
             <div class="hero-sub" id="activeSubtitle" data-i18n="hero.ready">Ready to connect</div>
           </div>
         </div>
+
+        <div class="quick-pills" id="quickPills" role="list" aria-label="Quick countries"></div>
 
         <div class="divider"></div>
 
@@ -79,6 +84,9 @@
         </div>
 
         <button class="device-notice" id="deviceNotice" type="button" hidden></button>
+        <button class="phone-callout" id="phoneCallout" type="button" hidden>
+          <span data-i18n="callout.link">Link this phone in 2 taps</span><span aria-hidden="true"> →</span>
+        </button>
 
         <div class="error-banner" id="errorBanner" role="alert" hidden>
           <span id="errorText"></span>
@@ -86,27 +94,9 @@
         </div>
       </section>
 
-      <section class="card fav-strip-card" id="favStrip" aria-labelledby="favStripTitle" hidden>
-        <h2 class="section-title" id="favStripTitle" data-i18n="list.favorites">Favorites</h2>
-        <div class="fav-strip" id="favStripList" role="list"></div>
-      </section>
-
-      <section class="card quickstart-card" id="quickStart" aria-labelledby="quickStartTitle" hidden>
-        <div class="quickstart-head">
-          <div>
-            <h2 class="quickstart-title" id="quickStartTitle" data-i18n="qs.title">Connect your phone (no Tailscale)</h2>
-            <div class="quickstart-sub" data-i18n="qs.sub">iPhone &amp; Android · works on 4G/5G and any Wi-Fi</div>
-          </div>
-          <button class="close-x" id="dismissQuickStartBtn" type="button" aria-label="Dismiss" data-i18n-aria-label="btn.dismiss">✕</button>
-        </div>
-        <ol class="quickstart-steps">
-          <li data-i18n="qs.step1">Install a free app: Hiddify, Streisand, sing-box or v2rayNG.</li>
-          <li data-i18n="qs.step2">Tap Open in app to import FreeVPN, then turn it ON once.</li>
-          <li data-i18n="qs.step3">Switch countries right here anytime.</li>
-        </ol>
-        <button class="primary-btn" id="quickStartBtn" type="button" data-i18n="qs.cta">Set up in 2 taps</button>
-      </section>
-
+      <details class="details-card" id="detailsTools">
+        <summary class="details-summary"><span data-i18n="details.title">Details &amp; tools</span><span class="details-sub" id="detailsSub"></span></summary>
+        <div class="details-body">
       <section class="card telemetry-card" aria-label="Traffic">
         <div class="telemetry-top">
           <div class="speeds">
@@ -122,7 +112,7 @@
           <span class="pill" id="totalsPill">↓ 0 B / ↑ 0 B</span>
           <span class="pill" id="pingPill" data-i18n="tele.pingNone">Ping --</span>
           <span class="pill" id="ksPill" data-i18n="tele.ksOn">Kill Switch ON</span>
-          <button class="pill pill-btn" id="wgPill" type="button" data-i18n="tele.setupPhone">Set Up Phone</button>
+          <span class="pill" id="wgPill" data-i18n="tele.phoneNone">Phone: not linked</span>
         </div>
         <div class="speedtest-line" id="speedTestLine" aria-live="polite" hidden></div>
       </section>
@@ -153,15 +143,20 @@
           <span class="tool-text"><span class="tool-name" data-i18n="tools.settings">Settings</span><span class="tool-sub" data-i18n="tools.settingsSub">Theme, language, schedule</span></span>
         </button>
       </nav>
+        </div>
+      </details>
 
-      <section class="card picker-card" aria-label="Countries">
+      <section class="card picker-card" id="countryPicker" aria-label="Countries">
         <div class="search-wrap">
           <label class="sr-only" for="searchInput" data-i18n="search.label">Search countries</label>
           <input id="searchInput" type="search" placeholder="Search country, code, or provider..." autocomplete="off" data-i18n-placeholder="search.placeholder" aria-keyshortcuts="/">
           <button class="chip-btn ping-btn" id="pingBtn" type="button" title="Measure latency to each provider" data-i18n="search.ping">Ping</button>
         </div>
 
-        <div class="provider-pills" id="providerPills" role="group" aria-label="Provider filter"></div>
+        <details class="provider-filter" id="providerFilter">
+          <summary><span class="filter-label" data-i18n="prov.filter">Provider</span><strong id="providerFilterValue">⚡ Auto</strong></summary>
+          <div class="provider-pills" id="providerPills" role="group" aria-label="Provider filter"></div>
+        </details>
 
         <div class="country-list" id="countryList">
           <div class="empty-msg" data-i18n="list.loading">Loading regions...</div>
@@ -176,7 +171,6 @@
         <span class="toggle-label" data-i18n="foot.killSwitch">Kill Switch</span>
       </label>
       <button class="version-badge" id="footerVersion" type="button" title="Settings &amp; version" hidden></button>
-      <button class="setup-link" id="footerSetupBtn" type="button" data-i18n="foot.phoneSetup">Phone Setup</button>
     </footer>
   </div>
 
@@ -187,117 +181,152 @@
         <button class="close-x" id="closeSetupBtn" type="button" aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
       </div>
       <div class="modal-body">
-        <div class="setup-tabs three" role="tablist">
-          <button class="tab-btn active" data-tab="tunnel" type="button" role="tab" aria-selected="true">Quick Tunnel<span class="tab-tag">Best</span></button>
-          <button class="tab-btn" data-tab="ovpn" type="button" role="tab" aria-selected="false">Direct OpenVPN</button>
-          <button class="tab-btn" data-tab="wireguard" type="button" role="tab" aria-selected="false">WireGuard</button>
+        <div class="phone-progress" id="phoneProgress" role="status" aria-live="polite">
+          <span class="progress-dot" aria-hidden="true"></span>
+          <span id="phoneProgressText">Step 1 of 2 · Waiting for your phone...</span>
+        </div>
+        <div class="phone-done" id="phoneDone" role="status" hidden>
+          <span class="phone-done-check" aria-hidden="true">✓</span>
+          <span class="phone-done-text" id="phoneDoneText">Phone connected!</span>
+          <button class="primary-btn small" id="phoneDoneBtn" type="button" data-i18n="setup.done">Done</button>
         </div>
 
-        <div id="panelTunnel" class="setup-panel" role="tabpanel">
-          <div class="wg-live-banner" id="tunnelLiveBanner" aria-live="polite">Ready — works anywhere, no Tailscale</div>
-
-          <div class="addr-row">
-            <span class="addr-label">Server</span>
-            <span class="addr-chip mono" id="tunnelOriginChip">—</span>
-            <button class="chip-btn" id="toggleOriginBtn" type="button">Change</button>
-          </div>
-          <div class="lan-note" id="tunnelLanNote" hidden>
-            This is a home-network address, so it only works on your Wi-Fi. Open FreeVPN through
-            your public URL (e.g. Cloudflare Tunnel) or set <code>FREEVPN_PUBLIC_URL</code> to use it on 4G/5G.
-          </div>
-          <div class="custom-endpoint" id="originEditor" hidden>
-            <label class="sr-only" for="originInput">Public URL</label>
-            <input id="originInput" type="url" placeholder="https://vpn.example.com" autocomplete="off">
-            <button class="chip-btn" id="applyOriginBtn" type="button">Update</button>
-          </div>
-
-          <div class="step-title"><span class="step-num">1</span>Install a free app <span class="muted">· no account needed</span></div>
-          <div class="app-pills">
-            <a class="app-pill" href="https://apps.apple.com/app/id6596777532" target="_blank" rel="noopener">Hiddify <small>iOS</small></a>
-            <a class="app-pill" href="https://play.google.com/store/apps/details?id=app.hiddify.com" target="_blank" rel="noopener">Hiddify <small>Android</small></a>
-            <a class="app-pill" href="https://apps.apple.com/app/id6450534064" target="_blank" rel="noopener">Streisand <small>iOS</small></a>
-            <a class="app-pill" href="https://sing-box.sagernet.org/clients/apple/" target="_blank" rel="noopener">sing-box <small>iOS</small></a>
-            <a class="app-pill" href="https://play.google.com/store/apps/details?id=io.nekohasekai.sfa" target="_blank" rel="noopener">sing-box <small>Android</small></a>
-            <a class="app-pill" href="https://github.com/2dust/v2rayNG/releases/latest" target="_blank" rel="noopener">v2rayNG <small>Android</small></a>
-          </div>
-
-          <div class="step-title"><span class="step-num">2</span>Import FreeVPN with one tap</div>
-          <div class="deep-links">
-            <a class="primary-btn" id="openHiddifyBtn" href="#">Open in Hiddify</a>
-            <a class="secondary-btn" id="openStreisandBtn" href="#">Open in Streisand</a>
-            <a class="secondary-btn" id="openSingboxBtn" href="#">Open in sing-box</a>
-          </div>
+        <!-- Desktop: one QR that pairs the phone and opens these steps there. -->
+        <section class="setup-guide" id="guideDesktop" aria-labelledby="pairTitle" hidden>
+          <h3 class="guide-title" id="pairTitle" data-i18n="pair.title">Scan with your phone camera</h3>
+          <p class="hint" data-i18n="pair.sub">Point your iPhone or Android camera at this code. Setup finishes on the phone in 2 taps, no typing.</p>
+          <div class="qr-box pair-qr" id="pairQrBox" role="img" aria-label="Pairing QR code"><div class="empty-msg">Generating QR code...</div></div>
+          <div class="pair-expiry" id="pairExpiry" aria-live="polite"></div>
           <div class="modal-actions">
-            <button class="secondary-btn" id="copyVlessBtn" type="button">Copy Link</button>
-            <button class="secondary-btn" id="toggleTunnelQrBtn" type="button" aria-expanded="false" aria-controls="tunnelQrBox">Show QR Code</button>
+            <button class="secondary-btn" id="copyPairBtn" type="button" data-i18n="pair.copy">Copy link</button>
+            <button class="secondary-btn" id="regenPairBtn" type="button" data-i18n="pair.new">New code</button>
           </div>
-          <div class="qr-box" id="tunnelQrBox" role="img" aria-label="Quick Tunnel QR code" hidden></div>
+          <button class="link-btn" id="showPhoneStepsBtn" type="button" data-i18n="pair.here">Set up this device instead</button>
+        </section>
 
-          <div class="step-title"><span class="step-num">3</span>Turn it ON once, then switch countries right here in FreeVPN anytime.</div>
-        </div>
-
-        <div id="panelOvpn" class="setup-panel" role="tabpanel" hidden>
-          <p class="hint">Connect straight to a free relay with <strong>OpenVPN Connect</strong>. No home server in the path.</p>
-          <div class="addr-row">
-            <label class="addr-label" for="ovpnCountrySelect">Country</label>
-            <select id="ovpnCountrySelect" class="select-input"></select>
+        <!-- iPhone / Android: install one app, tap one button. -->
+        <section class="setup-guide" id="guideMobile" aria-label="Phone setup steps">
+          <div class="step-title"><span class="step-num">1</span><span id="step1Title">Install Hiddify (free)</span></div>
+          <div class="store-row">
+            <a class="secondary-btn store-btn" id="storeLink" href="https://apps.apple.com/app/id6596777532" target="_blank" rel="noopener">Get Hiddify on the App Store</a>
+            <a class="secondary-btn store-btn" id="storeLinkAlt" href="https://play.google.com/store/apps/details?id=app.hiddify.com" target="_blank" rel="noopener" hidden>Get Hiddify on Google Play</a>
           </div>
-          <div class="wg-live-banner" id="ovpnLoginBanner" aria-live="polite">Preparing profile...</div>
-          <div class="modal-actions">
-            <a class="primary-btn" id="downloadOvpnBtn" href="#">Download .ovpn</a>
+          <p class="guide-note" id="step1Note" data-i18n="setup.skip">Already have Hiddify, Streisand, or sing-box? Skip to Step 2.</p>
+
+          <div class="step-title"><span class="step-num">2</span><span data-i18n="setup.step2">Import and turn it on</span></div>
+          <a class="primary-btn import-btn" id="openHiddifyBtn" href="#" data-i18n="setup.import">1-Tap Import into Hiddify</a>
+          <div class="alt-chips" id="altChips">
+            <a class="chip-btn" id="openStreisandBtn" href="#">Streisand</a>
+            <a class="chip-btn" id="openSingboxBtn" href="#">sing-box</a>
+            <button class="chip-btn" id="copyVlessBtn" type="button" data-i18n="setup.copyLink">Copy Link</button>
           </div>
-          <div class="qr-box" id="ovpnQrBox" role="img" aria-label="OpenVPN profile QR code"><div class="empty-msg">Generating QR code...</div></div>
-          <ol class="steps">
-            <li>Install the free <strong>OpenVPN Connect</strong> app (App Store / Google Play).</li>
-            <li>Tap <strong>Download .ovpn</strong> on the phone (or scan the QR), open it in OpenVPN Connect, then tap <strong>Connect</strong>.</li>
-          </ol>
-        </div>
+          <p class="guide-note" data-i18n="setup.after">Turn it ON once in the app. Then switch countries right here, anytime.</p>
+        </section>
 
-        <div id="panelWireguard" class="setup-panel" role="tabpanel" hidden>
-          <div class="wg-live-banner" id="wgLiveBanner" aria-live="polite">Waiting for WireGuard handshake...</div>
+        <details class="legacy-box other-methods" id="otherMethods">
+          <summary data-i18n="setup.other">Other methods: Direct OpenVPN, WireGuard, Tailscale</summary>
 
-          <ol class="steps">
-            <li>Install the free <strong>WireGuard</strong> app.</li>
-            <li>Use <strong>Home Wi-Fi</strong> while on LAN, or enter a port-forwarded UDP endpoint:</li>
-          </ol>
-
-          <div class="preset-row" id="endpointPresets"></div>
-
-          <div class="custom-endpoint">
-            <label class="sr-only" for="customEndpointInput">WireGuard endpoint</label>
-            <input id="customEndpointInput" type="text" placeholder="host:51820 (e.g. 192.168.18.57:51820)">
-            <button class="chip-btn" id="applyEndpointBtn" type="button">Update QR</button>
+          <div class="setup-tabs three" role="tablist">
+            <button class="tab-btn active" data-tab="tunnel" type="button" role="tab" aria-selected="true">Quick Tunnel</button>
+            <button class="tab-btn" data-tab="ovpn" type="button" role="tab" aria-selected="false">Direct OpenVPN</button>
+            <button class="tab-btn" data-tab="wireguard" type="button" role="tab" aria-selected="false">WireGuard</button>
           </div>
 
-          <div class="qr-box" id="qrBox" role="img" aria-label="WireGuard QR code">
-            <div class="empty-msg">Generating QR code...</div>
-          </div>
+          <div id="panelTunnel" class="setup-panel" role="tabpanel">
+            <div class="wg-live-banner" id="tunnelLiveBanner" aria-live="polite">Ready: works anywhere, no Tailscale</div>
 
-          <div class="modal-actions">
-            <a class="primary-btn" id="downloadConfBtn" href="/api/wireguard/config?download=1">Download .conf</a>
-            <button class="secondary-btn" id="copyConfBtn" type="button">Copy Config</button>
-          </div>
-        </div>
-
-        <details class="legacy-box" id="legacyTailscale">
-          <summary>Legacy: Tailscale Exit Node</summary>
-          <div class="wg-live-banner" id="tsLiveBanner">Checking Tailscale status...</div>
-          <ol class="steps">
-            <li>Tap <strong>Connect Tailscale</strong> and sign in.</li>
-            <li>In the <a class="inline-link" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale admin console</a>, allow <strong>freevpn-gateway</strong> as an exit node.</li>
-            <li>In the Tailscale app, pick <strong>Exit Node → freevpn-gateway</strong>.</li>
-          </ol>
-          <div class="modal-actions">
-            <button class="primary-btn" id="tsConnectBtn" type="button">Connect Tailscale</button>
-            <button class="secondary-btn" id="tsRefreshBtn" type="button">Refresh</button>
-            <button class="secondary-btn" id="tsLogoutBtn" type="button">Log out</button>
-          </div>
-          <div id="tsAuthBox" hidden>
-            <div class="modal-actions">
-              <a class="primary-btn" id="tsAuthLink" href="#" target="_blank" rel="noopener">Open Tailscale Sign-In</a>
+            <div class="addr-row">
+              <span class="addr-label">Server</span>
+              <span class="addr-chip mono" id="tunnelOriginChip">—</span>
+              <button class="chip-btn" id="toggleOriginBtn" type="button">Change</button>
             </div>
-            <div class="qr-box" id="tsQrBox"></div>
+            <div class="lan-note" id="tunnelLanNote" hidden>
+              This is a home-network address, so it only works on your Wi-Fi. Open FreeVPN through
+              your public URL (e.g. Cloudflare Tunnel) or set <code>FREEVPN_PUBLIC_URL</code> to use it on 4G/5G.
+            </div>
+            <div class="custom-endpoint" id="originEditor" hidden>
+              <label class="sr-only" for="originInput">Public URL</label>
+              <input id="originInput" type="url" placeholder="https://vpn.example.com" autocomplete="off">
+              <button class="chip-btn" id="applyOriginBtn" type="button">Update</button>
+            </div>
+
+            <div class="app-pills">
+              <a class="app-pill" href="https://apps.apple.com/app/id6596777532" target="_blank" rel="noopener">Hiddify <small>iOS</small></a>
+              <a class="app-pill" href="https://play.google.com/store/apps/details?id=app.hiddify.com" target="_blank" rel="noopener">Hiddify <small>Android</small></a>
+              <a class="app-pill" href="https://apps.apple.com/app/id6450534064" target="_blank" rel="noopener">Streisand <small>iOS</small></a>
+              <a class="app-pill" href="https://sing-box.sagernet.org/clients/apple/" target="_blank" rel="noopener">sing-box <small>iOS</small></a>
+              <a class="app-pill" href="https://play.google.com/store/apps/details?id=io.nekohasekai.sfa" target="_blank" rel="noopener">sing-box <small>Android</small></a>
+              <a class="app-pill" href="https://github.com/2dust/v2rayNG/releases/latest" target="_blank" rel="noopener">v2rayNG <small>Android</small></a>
+            </div>
+            <div class="modal-actions">
+              <button class="secondary-btn" id="toggleTunnelQrBtn" type="button" aria-expanded="false" aria-controls="tunnelQrBox">Show QR Code</button>
+            </div>
+            <div class="qr-box" id="tunnelQrBox" role="img" aria-label="Quick Tunnel QR code" hidden></div>
           </div>
+
+          <div id="panelOvpn" class="setup-panel" role="tabpanel" hidden>
+            <p class="hint">Connect straight to a free relay with <strong>OpenVPN Connect</strong>. No home server in the path.</p>
+            <div class="addr-row">
+              <label class="addr-label" for="ovpnCountrySelect">Country</label>
+              <select id="ovpnCountrySelect" class="select-input"></select>
+            </div>
+            <div class="wg-live-banner" id="ovpnLoginBanner" aria-live="polite">Preparing profile...</div>
+            <div class="modal-actions">
+              <a class="primary-btn" id="downloadOvpnBtn" href="#">Download .ovpn</a>
+            </div>
+            <div class="qr-box" id="ovpnQrBox" role="img" aria-label="OpenVPN profile QR code"><div class="empty-msg">Generating QR code...</div></div>
+            <ol class="steps">
+              <li>Install the free <strong>OpenVPN Connect</strong> app (App Store / Google Play).</li>
+              <li>Tap <strong>Download .ovpn</strong> on the phone (or scan the QR), open it in OpenVPN Connect, then tap <strong>Connect</strong>.</li>
+            </ol>
+          </div>
+
+          <div id="panelWireguard" class="setup-panel" role="tabpanel" hidden>
+            <div class="wg-live-banner" id="wgLiveBanner" aria-live="polite">Waiting for WireGuard handshake...</div>
+
+            <ol class="steps">
+              <li>Install the free <strong>WireGuard</strong> app.</li>
+              <li>Use <strong>Home Wi-Fi</strong> while on LAN, or enter a port-forwarded UDP endpoint:</li>
+            </ol>
+
+            <div class="preset-row" id="endpointPresets"></div>
+
+            <div class="custom-endpoint">
+              <label class="sr-only" for="customEndpointInput">WireGuard endpoint</label>
+              <input id="customEndpointInput" type="text" placeholder="host:51820 (e.g. 192.168.18.57:51820)">
+              <button class="chip-btn" id="applyEndpointBtn" type="button">Update QR</button>
+            </div>
+
+            <div class="qr-box" id="qrBox" role="img" aria-label="WireGuard QR code">
+              <div class="empty-msg">Generating QR code...</div>
+            </div>
+
+            <div class="modal-actions">
+              <a class="primary-btn" id="downloadConfBtn" href="/api/wireguard/config?download=1">Download .conf</a>
+              <button class="secondary-btn" id="copyConfBtn" type="button">Copy Config</button>
+            </div>
+          </div>
+
+          <details class="legacy-box" id="legacyTailscale">
+            <summary>Legacy: Tailscale Exit Node</summary>
+            <div class="wg-live-banner" id="tsLiveBanner">Checking Tailscale status...</div>
+            <ol class="steps">
+              <li>Tap <strong>Connect Tailscale</strong> and sign in.</li>
+              <li>In the <a class="inline-link" href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale admin console</a>, allow <strong>freevpn-gateway</strong> as an exit node.</li>
+              <li>In the Tailscale app, pick <strong>Exit Node → freevpn-gateway</strong>.</li>
+            </ol>
+            <div class="modal-actions">
+              <button class="primary-btn" id="tsConnectBtn" type="button">Connect Tailscale</button>
+              <button class="secondary-btn" id="tsRefreshBtn" type="button">Refresh</button>
+              <button class="secondary-btn" id="tsLogoutBtn" type="button">Log out</button>
+            </div>
+            <div id="tsAuthBox" hidden>
+              <div class="modal-actions">
+                <a class="primary-btn" id="tsAuthLink" href="#" target="_blank" rel="noopener">Open Tailscale Sign-In</a>
+              </div>
+              <div class="qr-box" id="tsQrBox"></div>
+            </div>
+          </details>
         </details>
       </div>
     </div>
@@ -413,6 +442,9 @@
             <select id="autoRotateSelect" class="select-input"></select>
           </div>
           <div class="field-row">
+            <label class="check-row"><input type="checkbox" id="phoneAutoConnectToggle"><span data-i18n="set.phoneAutoConnect">Auto-connect VPN when phone connects</span></label>
+          </div>
+          <div class="field-row">
             <label class="check-row"><input type="checkbox" id="autoConnectToggle"><span data-i18n="set.autoConnect">Auto-connect on start</span></label>
           </div>
           <div class="field-grid" id="autoConnectFields">
@@ -435,6 +467,12 @@
           </div>
           <div class="hint" id="scheduleStatus" role="status"></div>
         </form>
+
+        <section id="phoneShortcuts" aria-labelledby="phoneShortcutsTitle">
+          <h3 class="section-title" id="phoneShortcutsTitle" data-i18n="sc.title">1-Tap Phone Shortcuts</h3>
+          <p class="hint" data-i18n="sc.hint">Add FreeVPN to your Home Screen (Share → Add to Home Screen on iPhone, menu → Install app on Android) and long-press its icon for quick actions. Or paste a link below into an iOS Shortcut "Open URL" action, the Action Button, or a bookmark.</p>
+          <ul class="shortcut-urls" id="shortcutUrlList"></ul>
+        </section>
 
         <div class="modal-actions">
           <button class="secondary-btn" id="openHelpBtn" type="button" data-i18n="set.shortcuts">Keyboard shortcuts</button>

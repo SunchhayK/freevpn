@@ -20,5 +20,59 @@
       "type": "image/svg+xml",
       "purpose": "any maskable"
     }
+  ],
+  "shortcuts": [
+    {
+      "name": "Toggle VPN",
+      "short_name": "Toggle",
+      "description": "Turn the VPN on or off",
+      "url": "/?action=toggle",
+      "icons": [
+        {
+          "src": "/icon.svg",
+          "sizes": "any",
+          "type": "image/svg+xml"
+        }
+      ]
+    },
+    {
+      "name": "Connect US",
+      "short_name": "US",
+      "description": "Connect to the United States",
+      "url": "/?action=connect&country=US",
+      "icons": [
+        {
+          "src": "/icon.svg",
+          "sizes": "any",
+          "type": "image/svg+xml"
+        }
+      ]
+    },
+    {
+      "name": "Rotate Server",
+      "short_name": "Rotate",
+      "description": "Switch to a fresh server",
+      "url": "/?action=rotate",
+      "icons": [
+        {
+          "src": "/icon.svg",
+          "sizes": "any",
+          "type": "image/svg+xml"
+        }
+      ]
+    },
+    {
+      "name": "Phone Setup",
+      "short_name": "Setup",
+      "description": "Link a phone in 2 taps",
+      "url": "/setup",
+      "icons": [
+        {
+          "src": "/icon.svg",
+          "sizes": "any",
+          "type": "image/svg+xml"
+        }
+      ]
+    }
   ]
 }
