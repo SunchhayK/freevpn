@@ -13,6 +13,9 @@ Designed to run inside a Docker container with ``NET_ADMIN`` and ``/dev/net/tun`
   its outbound sockets carry ``fwmark 0x100`` and are kernel-pinned to ``tun0``.
 - Exports direct OpenVPN profiles for OpenVPN Connect and runs a watchdog that
   fails over to the next relay when the active one drops.
+- Manages multiple WireGuard devices (peers ``10.66.66.2``-``.254``), session
+  history with daily data usage, favorites, and a scheduler for timed
+  auto-rotation, quiet hours and auto-connect at boot (``gateway_store``).
 
 Standard library only.
 """
@@ -39,7 +42,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import geo, latency, qr, vpn_providers
+from . import gateway_store, geo, latency, qr, vpn_providers
 from .vpn_backend import (
     ALL_INLINE_BLOCKS,
     EGRESS_DOWN,
@@ -56,6 +59,7 @@ from .vpn_backend import (
 __all__ = [
     "LinuxGatewayError",
     "LinuxVpnGateway",
+    "UnknownDeviceError",
     "WG_INTERFACE",
     "WG_SUBNET",
     "WG_SERVER_IP",
@@ -71,6 +75,8 @@ __all__ = [
     "WATCHDOG_PROBE_INTERVAL",
     "WATCHDOG_MAX_RETRIES",
     "PREFERRED_AUTO_PROVIDERS",
+    "WG_DEFAULT_DEVICE",
+    "SCHEDULER_INTERVAL",
 ]
 
 WG_INTERFACE = "wg0"
@@ -110,6 +116,17 @@ VOLUNTEER_PROVIDERS = ("vpngate", "vpngate-mirror")
 TCP_PROBE_TIMEOUT = 1.5
 TCP_PROBE_MAX = 16
 DIRECT_OVPN_MAX_REMOTES = 6
+#: Device id of the original single iPhone peer (``client_*.key``, ``.2``).
+WG_DEFAULT_DEVICE = "default"
+WG_DEFAULT_DEVICE_NAME = "iPhone"
+#: Extra devices get ``10.66.66.3`` .. ``10.66.66.254``.
+WG_DEVICE_FIRST_HOST = 3
+WG_DEVICE_LAST_HOST = 254
+WG_DEVICE_NAME_MAX = 32
+#: A peer counts as online while its last handshake is younger than this.
+WG_ONLINE_WINDOW = 180
+#: Scheduler tick: samples tun0 data usage and fires timed auto-rotation.
+SCHEDULER_INTERVAL = 30.0
 _TRUTHY = ("1", "true", "yes", "on")
 
 CommandRunner = Callable[..., subprocess.CompletedProcess]
@@ -157,6 +174,15 @@ def _pid_alive(pid: Optional[int]) -> bool:
         return True
     except OSError:
         return False
+
+
+#: Allowed WireGuard endpoint override: host, IPv4, [IPv6], optional :port.
+#: Anything else (newlines, '=', spaces) could inject lines into the .conf.
+_WG_ENDPOINT_RE = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]{1,253})(:\d{1,5})?$")
+
+
+class UnknownDeviceError(KeyError):
+    """Raised for a WireGuard device id that does not exist (HTTP 404)."""
 
 
 def _read_sys_net_bytes(interface: str) -> Tuple[int, int]:
@@ -264,6 +290,7 @@ class LinuxVpnGateway:
         enable_tailscale: Optional[bool] = None,
         enable_watchdog: Optional[bool] = None,
         prober: Optional[Callable[..., latency.ProbeResult]] = None,
+        enable_scheduler: Optional[bool] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
@@ -271,6 +298,7 @@ class LinuxVpnGateway:
         self.tunnel_dir = self.data_dir / "tunnel"
         self.ovpn_dir = self.data_dir / "openvpn"
         self.cache_dir = self.data_dir / "cache"
+        self.store_dir = self.data_dir / "state"
         self.resolv_conf_path: Optional[Path] = (
             Path(resolv_conf_path)
             if resolv_conf_path is not None
@@ -366,6 +394,28 @@ class LinuxVpnGateway:
             "measured_ping_ms": None,
         }
         self._load_persisted_state()
+        # Multi-device WireGuard, session history, usage, schedule, favorites.
+        self._enable_scheduler = (
+            bool(enable_scheduler) if enable_scheduler is not None else runner is _default_runner
+        )
+        self._devices_lock = threading.RLock()
+        self._usage_lock = threading.RLock()
+        self._usage_last: Optional[Tuple[int, int]] = None
+        self._scheduler_thread: Optional[threading.Thread] = None
+        self._scheduler_stop = threading.Event()
+        self._history = gateway_store.HistoryStore(self.store_dir / "history.json")
+        self._usage = gateway_store.UsageStore(self.store_dir / "usage.json")
+        self._schedule = gateway_store.ScheduleStore(
+            self.store_dir / "schedule.json",
+            normalize_country=geo.normalize_country,
+            normalize_provider=self._normalize_provider,
+        )
+        self._favorites = gateway_store.FavoritesStore(
+            self.store_dir / "favorites.json",
+            normalize_country=geo.normalize_country,
+            normalize_provider=self._normalize_provider,
+            default_label=self._favorite_label,
+        )
 
     # -- persistence ---------------------------------------------------------
 
@@ -433,6 +483,9 @@ class LinuxVpnGateway:
             self._ensure_singbox()
             if self._enable_watchdog:
                 self._start_watchdog()
+            if self._enable_scheduler:
+                self._start_scheduler()
+            self._maybe_auto_connect()
             return self.status(check_egress=False)
 
     def _tailscale_enabled(self) -> bool:
@@ -801,6 +854,13 @@ class LinuxVpnGateway:
             f"PublicKey = {keys['client_pub']}\n"
             f"AllowedIPs = {WG_CLIENT_IP}/32\n"
         )
+        for dev in self._load_devices():
+            if dev["id"] != WG_DEFAULT_DEVICE and dev.get("public_key"):
+                conf_text += (
+                    "\n[Peer]\n"
+                    f"PublicKey = {dev['public_key']}\n"
+                    f"AllowedIPs = {dev['address']}/32\n"
+                )
         _write_private(wg_conf, conf_text)
 
         self._runner(["ip", "link", "del", WG_INTERFACE])
@@ -999,35 +1059,11 @@ class LinuxVpnGateway:
         """Return iPhone WireGuard .conf text, endpoint presets, and an SVG QR code."""
         with self._lock:
             keys = self._ensure_wg_keys()
-            host = (endpoint_host or "").strip()
-            if not host:
-                # Default to LAN IP on home Wi-Fi (Tailscale IPs cannot be used
-                # as WireGuard endpoints on iOS because iOS allows only one VPN).
-                host = self.wg_lan_host or self.wg_public_host or "127.0.0.1"
-            if ":" in host and not host.startswith("["):
-                endpoint = host
-            else:
-                endpoint = f"{host}:{self.wg_port}"
-
-            # Compact IPv4 WireGuard config so it fits cleanly in QR version <= 10 (L)
-            # and avoids iOS IPv6 stalls on an IPv4-only server tunnel.
-            config_text = (
-                "[Interface]\n"
-                f"PrivateKey={keys['client_priv']}\n"
-                f"Address={WG_CLIENT_IP}/32\n"
-                f"DNS={dns}\n"
-                f"MTU={WG_MTU}\n"
-                "[Peer]\n"
-                f"PublicKey={keys['server_pub']}\n"
-                f"Endpoint={endpoint}\n"
-                "AllowedIPs=0.0.0.0/0\n"
-                "PersistentKeepalive=25\n"
+            endpoint = self._wg_endpoint(endpoint_host)
+            config_text = self._wg_client_config(
+                keys["client_priv"], WG_CLIENT_IP, keys["server_pub"], endpoint, dns
             )
-            try:
-                matrix = qr.encode(config_text, level="L")
-                svg = qr.render_svg(matrix, quiet=4)
-            except qr.QrError:
-                svg = ""
+            svg = self._config_qr_svg(config_text)
 
             presets: List[Dict[str, str]] = []
             if self.wg_lan_host:
@@ -1060,10 +1096,68 @@ class LinuxVpnGateway:
                 "qr_svg": svg,
             }
 
-    def wireguard_stats(self) -> Dict[str, Any]:
-        """Inspect wg0 peer handshake and transfer counters."""
+    def _wg_endpoint(self, endpoint_host: Optional[str] = None) -> str:
+        host = (endpoint_host or "").strip()
+        if host:
+            match = _WG_ENDPOINT_RE.match(host)
+            if not match:
+                raise ValueError("endpoint must be a host name or IP address, optionally with :port")
+            return host if match.group(2) else f"{host}:{self.wg_port}"
+        # Default to LAN IP on home Wi-Fi (Tailscale IPs cannot be used
+        # as WireGuard endpoints on iOS because iOS allows only one VPN).
+        host = self.wg_lan_host or self.wg_public_host or "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            return host
+        return f"{host}:{self.wg_port}"
+
+    @staticmethod
+    def _wg_client_config(
+        private_key: str, address: str, server_pub: str, endpoint: str, dns: str = "1.1.1.1"
+    ) -> str:
+        # Compact IPv4 WireGuard config so it fits cleanly in QR version <= 10 (L)
+        # and avoids iOS IPv6 stalls on an IPv4-only server tunnel.
+        return (
+            "[Interface]\n"
+            f"PrivateKey={private_key}\n"
+            f"Address={address}/32\n"
+            f"DNS={dns}\n"
+            f"MTU={WG_MTU}\n"
+            "[Peer]\n"
+            f"PublicKey={server_pub}\n"
+            f"Endpoint={endpoint}\n"
+            "AllowedIPs=0.0.0.0/0\n"
+            "PersistentKeepalive=25\n"
+        )
+
+    @staticmethod
+    def _config_qr_svg(text: str) -> str:
+        try:
+            return qr.render_svg(qr.encode(text, level="L"), quiet=4)
+        except qr.QrError:
+            return ""
+
+    def _wg_peer_dump(self) -> Optional[Dict[str, Tuple[int, int, int]]]:
+        """``{public_key: (last_handshake, rx, tx)}`` from ``wg show dump``; None if wg0 is down."""
         res = self._runner(["wg", "show", WG_INTERFACE, "dump"])
         if res.returncode != 0:
+            return None
+        peers: Dict[str, Tuple[int, int, int]] = {}
+        lines = [ln for ln in (res.stdout or "").splitlines() if ln.strip()]
+        for line in lines[1:]:  # line 0 describes the interface itself
+            fields = line.split("\t")
+            try:
+                handshake = int(fields[4]) if len(fields) > 4 else 0
+                rx = int(fields[5]) if len(fields) > 5 else 0
+                tx = int(fields[6]) if len(fields) > 6 else 0
+            except ValueError:
+                handshake, rx, tx = 0, 0, 0
+            peers[fields[0]] = (handshake, rx, tx)
+        return peers
+
+    def wireguard_stats(self) -> Dict[str, Any]:
+        """Aggregate wg0 handshake and transfer counters across every device."""
+        peers = self._wg_peer_dump()
+        if peers is None:
             return {
                 "wg_ready": self._wg_ready,
                 "wg_peer_connected": False,
@@ -1071,29 +1165,195 @@ class LinuxVpnGateway:
                 "wg_rx_bytes": 0,
                 "wg_tx_bytes": 0,
             }
-        lines = [ln for ln in (res.stdout or "").splitlines() if ln.strip()]
-        if len(lines) < 2:
-            return {
-                "wg_ready": True,
-                "wg_peer_connected": False,
-                "wg_last_handshake": 0,
-                "wg_rx_bytes": 0,
-                "wg_tx_bytes": 0,
-            }
-        fields = lines[1].split("\t")
-        try:
-            handshake = int(fields[4]) if len(fields) > 4 else 0
-            rx = int(fields[5]) if len(fields) > 5 else 0
-            tx = int(fields[6]) if len(fields) > 6 else 0
-        except ValueError:
-            handshake, rx, tx = 0, 0, 0
-        connected = handshake > 0 and (time.time() - handshake) < 180
+        handshake = max((p[0] for p in peers.values()), default=0)
+        connected = handshake > 0 and (time.time() - handshake) < WG_ONLINE_WINDOW
         return {
             "wg_ready": True,
             "wg_peer_connected": connected,
             "wg_last_handshake": handshake,
-            "wg_rx_bytes": rx,
-            "wg_tx_bytes": tx,
+            "wg_rx_bytes": sum(p[1] for p in peers.values()),
+            "wg_tx_bytes": sum(p[2] for p in peers.values()),
+            "wg_devices_online": sum(
+                1 for p in peers.values() if p[0] > 0 and (time.time() - p[0]) < WG_ONLINE_WINDOW
+            ),
+        }
+
+    # -- WireGuard devices (multi-peer) --------------------------------------
+
+    @property
+    def devices_file(self) -> Path:
+        return self.wg_dir / "devices.json"
+
+    def _load_devices(self) -> List[Dict[str, Any]]:
+        """Stored devices, always led by the original ``default`` peer."""
+        with self._devices_lock:
+            raw = gateway_store.read_json(self.devices_file, {})
+            items = raw.get("devices") if isinstance(raw, dict) else None
+            devices: List[Dict[str, Any]] = []
+            default: Optional[Dict[str, Any]] = None
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                if item["id"] == WG_DEFAULT_DEVICE:
+                    default = dict(item)
+                elif item.get("address") and item.get("public_key") and item.get("private_key"):
+                    devices.append(dict(item))
+            if default is None:
+                key_file = self.wg_dir / "client_public.key"
+                try:
+                    created = key_file.stat().st_mtime
+                except OSError:
+                    created = time.time()
+                default = {"id": WG_DEFAULT_DEVICE, "name": WG_DEFAULT_DEVICE_NAME, "created_at": created}
+            default["address"] = WG_CLIENT_IP
+            return [default, *devices]
+
+    def _save_devices(self, devices: List[Dict[str, Any]]) -> None:
+        gateway_store.write_json_atomic(self.devices_file, {"devices": devices})
+
+    @staticmethod
+    def _clean_device_name(name: Any) -> str:
+        # Whitespace (tabs, newlines) becomes a space before other control
+        # characters are dropped, so "Mom's\tiPhone" keeps its word break.
+        raw = "".join(" " if ch.isspace() else ch for ch in str(name or ""))
+        text = " ".join("".join(ch for ch in raw if ch.isprintable()).split())
+        if not text:
+            raise ValueError("Device name is required")
+        return text[:WG_DEVICE_NAME_MAX]
+
+    def _device_view(
+        self, dev: Dict[str, Any], peers: Optional[Dict[str, Tuple[int, int, int]]]
+    ) -> Dict[str, Any]:
+        pub = str(dev.get("public_key") or "")
+        if dev["id"] == WG_DEFAULT_DEVICE:
+            try:
+                pub = self._ensure_wg_keys()["client_pub"]
+            except (OSError, LinuxGatewayError):
+                pub = ""
+        handshake, rx, tx = (peers or {}).get(pub, (0, 0, 0))
+        return {
+            "id": dev["id"],
+            "name": dev.get("name") or dev["id"],
+            "address": dev["address"],
+            "public_key": pub,
+            "created_at": dev.get("created_at"),
+            "last_handshake": handshake,
+            "rx_bytes": rx,
+            "tx_bytes": tx,
+            "online": handshake > 0 and (time.time() - handshake) < WG_ONLINE_WINDOW,
+        }
+
+    def _find_device(self, devices: List[Dict[str, Any]], device_id: Any) -> Dict[str, Any]:
+        wanted = str(device_id or "").strip()
+        for dev in devices:
+            if dev["id"] == wanted:
+                return dev
+        raise UnknownDeviceError(f"Unknown device {wanted!r}")
+
+    def list_devices(self) -> Dict[str, Any]:
+        peers = self._wg_peer_dump()
+        return {"ok": True, "devices": [self._device_view(d, peers) for d in self._load_devices()]}
+
+    def add_device(self, name: Any, *, endpoint_host: Optional[str] = None) -> Dict[str, Any]:
+        """Create a WireGuard peer on the next free ``10.66.66.x`` and apply it live."""
+        label = self._clean_device_name(name)
+        endpoint = self._wg_endpoint(endpoint_host)  # validate before creating anything
+        keys = self._ensure_wg_keys()
+        with self._devices_lock:
+            devices = self._load_devices()
+            used = {d["address"] for d in devices}
+            address = next(
+                (
+                    f"10.66.66.{n}"
+                    for n in range(WG_DEVICE_FIRST_HOST, WG_DEVICE_LAST_HOST + 1)
+                    if f"10.66.66.{n}" not in used
+                ),
+                None,
+            )
+            if address is None:
+                raise ValueError("No free WireGuard addresses left in 10.66.66.0/24")
+            ids = {d["id"] for d in devices}
+            device_id = secrets.token_hex(4)
+            while device_id in ids:
+                device_id = secrets.token_hex(4)
+            priv = self._gen_wg_key()
+            dev = {
+                "id": device_id,
+                "name": label,
+                "address": address,
+                "public_key": self._derive_wg_pub(priv),
+                "private_key": priv,
+                "created_at": time.time(),
+            }
+            if self._wg_ready:
+                res = self._runner(
+                    ["wg", "set", WG_INTERFACE, "peer", dev["public_key"], "allowed-ips", f"{address}/32"]
+                )
+                if res.returncode != 0:
+                    raise LinuxGatewayError(
+                        f"wg set failed: {(res.stderr or res.stdout or '').strip()}"
+                    )
+            try:
+                self._save_devices([*devices, dev])
+            except OSError:
+                if self._wg_ready:
+                    self._runner(["wg", "set", WG_INTERFACE, "peer", dev["public_key"], "remove"])
+                raise
+        config = self._wg_client_config(priv, address, keys["server_pub"], endpoint)
+        return {
+            "ok": True,
+            "device": self._device_view(dev, None),
+            "endpoint": endpoint,
+            "config": config,
+            "qr_svg": self._config_qr_svg(config),
+        }
+
+    def remove_device(self, device_id: Any) -> Dict[str, Any]:
+        """Delete a device and drop its peer from wg0 (the default peer stays)."""
+        with self._devices_lock:
+            devices = self._load_devices()
+            dev = self._find_device(devices, device_id)
+            if dev["id"] == WG_DEFAULT_DEVICE:
+                raise ValueError("The default device cannot be removed; rename it instead")
+            if self._wg_ready:
+                res = self._runner(["wg", "set", WG_INTERFACE, "peer", dev["public_key"], "remove"])
+                if res.returncode != 0:
+                    # Keep the record so the user can retry; the peer is still live.
+                    raise LinuxGatewayError(
+                        f"wg set failed: {(res.stderr or res.stdout or '').strip()}"
+                    )
+            self._save_devices([d for d in devices if d["id"] != dev["id"]])
+        return {"ok": True}
+
+    def rename_device(self, device_id: Any, name: Any) -> Dict[str, Any]:
+        label = self._clean_device_name(name)
+        with self._devices_lock:
+            devices = self._load_devices()
+            dev = self._find_device(devices, device_id)
+            dev["name"] = label
+            self._save_devices(devices)
+        return {"ok": True, "device": self._device_view(dev, self._wg_peer_dump())}
+
+    def render_device_config(
+        self, device_id: Any, *, endpoint_host: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """WireGuard .conf + QR for one device; ``default`` matches :meth:`render_client_config`."""
+        with self._devices_lock:
+            dev = self._find_device(self._load_devices(), device_id)
+        if dev["id"] == WG_DEFAULT_DEVICE:
+            payload = self.render_client_config(endpoint_host=endpoint_host)
+        else:
+            keys = self._ensure_wg_keys()
+            endpoint = self._wg_endpoint(endpoint_host)
+            config = self._wg_client_config(
+                dev["private_key"], dev["address"], keys["server_pub"], endpoint
+            )
+            payload = {"ok": True, "endpoint": endpoint, "config": config, "qr_svg": self._config_qr_svg(config)}
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", str(dev.get("name") or dev["id"])).strip("-").lower()
+        return {
+            **payload,
+            "device": self._device_view(dev, None),
+            "filename": f"freevpn-{slug or dev['id']}.conf",
         }
 
     # -- Quick Tunnel: sing-box VLESS over WebSocket --------------------------
@@ -1911,6 +2171,7 @@ class LinuxVpnGateway:
         index: int = 0,
         timeout: float = CONNECT_TIMEOUT,
         _from_rotate: bool = False,
+        _end_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Connect to ``country``; Auto mode (no ``provider``) picks the fastest provider.
 
@@ -1919,6 +2180,7 @@ class LinuxVpnGateway:
         round-robin across every provider in the country before giving up.
         ``_from_rotate`` (set by :meth:`rotate`) deprioritizes relays and, in
         Auto mode, providers already visited by earlier rotations.
+        ``_end_reason`` overrides how an open history session is closed.
         """
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
@@ -1941,6 +2203,10 @@ class LinuxVpnGateway:
                 self._state["country"] = target
                 self._state["country_name"] = geo.country_name(target)
                 self._state["killswitch"] = self._killswitch
+                self._end_session(
+                    _end_reason
+                    or ("watchdog" if self._wd_reconnecting else "rotate" if _from_rotate else "switch")
+                )
                 self._stop_openvpn_process()
                 if not self._wd_reconnecting:
                     # A watchdog failover keeps the kill switch armed; a user
@@ -2134,6 +2400,7 @@ class LinuxVpnGateway:
                             }
                         )
                         self._save_state()
+                        self._start_session(target, primary.provider, primary.ip or primary.hostname)
                     return self.status(check_egress=False)
 
                 self._stop_openvpn_process()
@@ -2174,6 +2441,7 @@ class LinuxVpnGateway:
                 self._state["disconnecting"] = True
                 self._state["running"] = False
                 self._state["status_detail"] = "Stopping VPN tunnel..."
+                self._end_session("disconnect")
                 self._stop_openvpn_process()
                 self._apply_firewall(vpn_running=False)
                 self._state.update(
@@ -2234,6 +2502,7 @@ class LinuxVpnGateway:
         *,
         country: Optional[str] = None,
         provider: Optional[str] = None,
+        _end_reason: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Move to the next relay; Auto mode moves to the next fastest provider.
 
@@ -2262,7 +2531,8 @@ class LinuxVpnGateway:
                 if prov is None and current_provider:
                     provs = [p for p in self._rotation_providers.get(target, []) if p != current_provider]
                     self._rotation_providers[target] = provs + [current_provider]
-        return self.connect(country=target, provider=prov, index=next_index, _from_rotate=True)
+        extra = {"_end_reason": _end_reason} if _end_reason else {}
+        return self.connect(country=target, provider=prov, index=next_index, _from_rotate=True, **extra)
 
     # -- async connect/rotate ------------------------------------------------
 
@@ -2420,6 +2690,168 @@ class LinuxVpnGateway:
             return "probe_failed"
         return self._watchdog_failover("Relay stopped passing traffic")
 
+    # -- session history + data usage ----------------------------------------
+
+    def _sample_usage(self) -> None:
+        """Credit tun0 bytes since the last sample to the open session and today."""
+        with self._usage_lock:
+            if self._history.active is None:
+                self._usage_last = None
+                return
+            rx, tx = _read_sys_net_bytes(TUN_INTERFACE)
+            last = self._usage_last
+            self._usage_last = (rx, tx)
+            if last is None or rx < last[0] or tx < last[1]:
+                # No baseline yet, or tun0 was recreated (counters went
+                # backwards): re-baseline instead of crediting the whole
+                # counter, which may hold bytes from before this session.
+                return
+            d_rx, d_tx = rx - last[0], tx - last[1]
+            if d_rx or d_tx:
+                try:
+                    self._history.add_bytes(d_rx, d_tx)
+                    self._usage.add(d_rx, d_tx)
+                except OSError:
+                    pass  # accounting is best-effort; never break status/history
+
+    def _start_session(self, country: str, provider: str, server: str) -> None:
+        # Baseline and session open under one lock so a concurrent scheduler
+        # sample cannot see "no active session" and wipe the fresh baseline.
+        with self._usage_lock:
+            self._usage_last = _read_sys_net_bytes(TUN_INTERFACE)
+            try:
+                self._history.start(country=country, provider=provider, server=server)
+            except OSError:
+                pass  # history is best-effort; never fail a working connection
+
+    def _end_session(self, reason: str) -> None:
+        """Close the open history session (no-op when none); call before tun0 goes away."""
+        with self._usage_lock:
+            if self._history.active is None:
+                return
+            self._sample_usage()
+            try:
+                self._history.end(reason)
+            except OSError:
+                pass
+            self._usage_last = None
+
+    def history(self, *, limit: int = 50) -> Dict[str, Any]:
+        """Newest-first sessions (the live one first, ``ended_at=None``) plus totals."""
+        self._sample_usage()
+        snap = self._history.snapshot(limit=max(0, min(int(limit), gateway_store.HISTORY_MAX_SESSIONS)))
+        usage = self._usage.summary(days=1)
+        snap["totals"]["usage"] = {
+            "today_rx": usage["today"]["rx"],
+            "today_tx": usage["today"]["tx"],
+            "month_rx": usage["month"]["rx"],
+            "month_tx": usage["month"]["tx"],
+        }
+        return {"ok": True, **snap}
+
+    def clear_history(self) -> Dict[str, Any]:
+        """Forget finished sessions; the live session and usage counters are kept."""
+        self._history.clear()
+        return {"ok": True}
+
+    def usage(self, *, days: int = 30) -> Dict[str, Any]:
+        self._sample_usage()
+        return {"ok": True, **self._usage.summary(days=max(1, min(int(days), 366)))}
+
+    # -- schedule: timed auto-rotate, quiet hours, boot auto-connect ----------
+
+    def get_schedule(self) -> Dict[str, Any]:
+        return {"ok": True, **self._schedule.get()}
+
+    def update_schedule(self, patch: Dict[str, Any]) -> Dict[str, Any]:
+        fields = ("auto_rotate_minutes", "auto_connect", "quiet_hours")
+        return {"ok": True, **self._schedule.update({k: patch[k] for k in fields if k in patch})}
+
+    def _start_scheduler(self) -> None:
+        if self._scheduler_thread is not None and self._scheduler_thread.is_alive():
+            return
+        self._scheduler_stop.clear()
+
+        def _loop() -> None:
+            while not self._scheduler_stop.wait(SCHEDULER_INTERVAL):
+                try:
+                    self._scheduler_tick()
+                except Exception:
+                    pass
+
+        self._scheduler_thread = threading.Thread(target=_loop, name="freevpn-scheduler", daemon=True)
+        self._scheduler_thread.start()
+
+    def stop_scheduler(self) -> None:
+        self._scheduler_stop.set()
+
+    def _scheduler_tick(self, now: Optional[float] = None) -> str:
+        """Sample usage, then rotate when the auto-rotate interval has elapsed.
+
+        Returns the action taken (for tests): ``off``, ``idle``, ``quiet``,
+        ``waiting`` or ``rotate``.
+        """
+        self._sample_usage()
+        sched = self._schedule.get()
+        minutes = int(sched.get("auto_rotate_minutes") or 0)
+        if minutes <= 0:
+            return "off"
+        now = time.time() if now is None else now
+        with self._lock:
+            busy = bool(
+                self._state.get("connecting")
+                or self._state.get("disconnecting")
+                or self._wd_reconnecting
+                or (self._async_thread is not None and self._async_thread.is_alive())
+            )
+            if self._user_disconnected or busy or not self._state.get("running"):
+                return "idle"
+            connected_at = float(self._state.get("connected_at") or now)
+        if gateway_store.in_quiet_hours(sched.get("quiet_hours") or {}, now):
+            return "quiet"
+        if now - connected_at < minutes * 60:
+            return "waiting"
+        self._run_async(
+            "freevpn-auto-rotate",
+            "Auto-rotating to a fresh server...",
+            None,
+            lambda: self.rotate(_end_reason="auto_rotate"),
+        )
+        return "rotate"
+
+    def _maybe_auto_connect(self) -> bool:
+        """Start the boot auto-connect from the schedule, unless already connected."""
+        ac = self._schedule.get().get("auto_connect") or {}
+        if not ac.get("enabled") or self._is_openvpn_running():
+            return False
+        self.connect_async(country=ac.get("country") or "US", provider=ac.get("provider"))
+        return True
+
+    # -- favorites -----------------------------------------------------------
+
+    @staticmethod
+    def _favorite_label(country: str, provider: Optional[str]) -> str:
+        name = geo.country_name(country)
+        if not provider:
+            return name
+        prov = vpn_providers.PROVIDERS.get(provider)
+        return f"{name} - {getattr(prov, 'name', provider)}"
+
+    def list_favorites(self) -> Dict[str, Any]:
+        return {"ok": True, "favorites": self._favorites.list()}
+
+    def update_favorites(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        action = str(body.get("action") or "").strip().lower()
+        if action == "add":
+            items = self._favorites.add(
+                country=body.get("country"), provider=body.get("provider"), label=body.get("label")
+            )
+        elif action == "remove":
+            items = self._favorites.remove(country=body.get("country"), provider=body.get("provider"))
+        else:
+            raise ValueError('action must be "add" or "remove"')
+        return {"ok": True, "favorites": items}
+
     def set_killswitch(self, enabled: bool) -> Dict[str, Any]:
         with self._lock:
             self._killswitch = bool(enabled)
@@ -2481,6 +2913,7 @@ class LinuxVpnGateway:
                         "connected_at": None,
                     }
                 )
+                self._end_session("dropped")
                 self._apply_firewall(vpn_running=False)
                 self._save_state()
 
