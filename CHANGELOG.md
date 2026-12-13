@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-13
+
+### Added
+
+- **Zero-app Apple Network Relay for iPhone and Mac (`relay/`, `us_proxy/mobileconfig.py`):**
+  - Bundled `freevpn-relay` (Go stdlib-only HTTP/2 + HTTP/1.1 `CONNECT` TLS server, built in `Dockerfile`) with per-request constant-time auth (`X-FreeVPN-Relay-Key` or `Proxy-Authorization: Basic`), `SO_MARK 0x100` outbound socket + DNS pinning to `tun0` under the existing kill switch, private/loopback/CGNAT SSRF blocking, automatic TLS cert hot-reload, and loopback activity reporting (`POST /api/relay/event`) that triggers `auto_connect_on_client`.
+  - Added deterministic-UUID Apple `com.apple.relay.managed` `.mobileconfig` generation (`GET /api/relay/apple.mobileconfig`) and status (`GET /api/relay/config`), configured via `FREEVPN_RELAY_HOST` / `FREEVPN_RELAY_*` and compatible with Tailscale Funnel `--tcp=443` behind CGNAT with no VPS.
+  - Updated Phone Setup UI so iPhone/iPad shows **Install FreeVPN Profile (No App)** first when enabled (keeping Hiddify right below as a fallback) and macOS shows **Use on this Mac (No App)** alongside the phone pairing QR.
+
 ## [3.1.1] - 2026-12-13
 
 ### Fixed
