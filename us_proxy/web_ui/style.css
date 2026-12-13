@@ -1808,6 +1808,25 @@ select.select-input {
   font-variant-numeric: tabular-nums;
 }
 
+.version-badge {
+  appearance: none;
+  border: 1px solid var(--hairline);
+  background: var(--card-elev);
+  color: var(--text-muted);
+  font: 600 11px/1 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  padding: 5px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.version-badge:hover {
+  color: var(--text);
+  border-color: var(--text-muted);
+}
+
 /* Keyboard shortcuts */
 .shortcut-list { margin: 4px 0 0; display: flex; flex-direction: column; gap: 6px; }
 .shortcut-list > div {
