@@ -8,6 +8,7 @@ schedules and favorites can be managed from a terminal::
     us-proxy gateway-admin devices add "Pixel 8" --qr
     us-proxy gateway-admin history --limit 20
     us-proxy gateway-admin schedule set --auto-rotate 60 --quiet 23:00-07:00
+    us-proxy gateway-admin pair --origin https://vpn.example.com
 
 ``--url`` defaults to ``$FREEVPN_URL`` (else ``http://127.0.0.1:8787``) and
 ``--token`` to ``$FREEVPN_TOKEN``.
@@ -222,6 +223,12 @@ def _schedule_text(data: Dict[str, Any]) -> str:
             + (f"on ({ac['country']}, {ac.get('provider') or 'auto'})" if ac["enabled"] else "off"),
             "Quiet hours:  " + (f"{qh['start']}-{qh['end']}" if qh["enabled"] else "off"),
         ]
+        # Older gateways do not report phone auto-connect.
+        + (
+            ["Phone auto-connect: " + ("on" if data["auto_connect_on_client"] else "off")]
+            if "auto_connect_on_client" in data
+            else []
+        )
     )
 
 
@@ -243,6 +250,8 @@ def _schedule_set(args: argparse.Namespace) -> Any:
         ac["provider"] = args.provider
     if ac:
         patch["auto_connect"] = ac
+    if getattr(args, "phone_auto_connect", None) is not None:
+        patch["auto_connect_on_client"] = args.phone_auto_connect == "on"
     if args.quiet is not None:
         if args.quiet == "off":
             patch["quiet_hours"] = {"enabled": False}
@@ -275,6 +284,42 @@ def _favorites_change(args: argparse.Namespace) -> Any:
         body["label"] = args.label
     data = _call(args, "/api/favorites", body=body)
     _emit(args, data, _favorites_text(data))
+
+
+# -- phone pairing -----------------------------------------------------------
+
+
+def _is_loopback_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host in ("localhost", "::1") or host.startswith("127.")
+
+
+def _pair(args: argparse.Namespace) -> Any:
+    body: Dict[str, Any] = {"ttl": args.ttl}
+    if args.origin:
+        body["origin"] = args.origin.rstrip("/")
+    data = _call(args, "/api/pair", body=body)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return
+    minutes, seconds = divmod(int(data.get("ttl") or 0), 60)
+    expires = f"{minutes}m{seconds:02d}s" if seconds else f"{minutes} min"
+    print("Scan with your phone camera to finish setup (no typing):")
+    if not args.no_qr:
+        from .. import qr
+
+        try:
+            print(qr.render_ansi(qr.encode(data["pair_url"], level="M")))
+        except qr.QrError:
+            print("(QR unavailable for this link; open it on the phone instead)", file=sys.stderr)
+    print(data["pair_url"])
+    print(f"One-time link, expires in {expires}.")
+    if _is_loopback_url(data["pair_url"]):
+        print(
+            "Warning: this link points at localhost, so a phone cannot open it. "
+            "Pass --origin https://your-public-url (or set FREEVPN_PUBLIC_URL on the gateway).",
+            file=sys.stderr,
+        )
 
 
 # -- argparse ----------------------------------------------------------------
@@ -367,7 +412,28 @@ def register(subparsers: "argparse._SubParsersAction") -> None:
     sset.add_argument("--country", default="", help="auto-connect country code")
     sset.add_argument("--provider", default="", help="auto-connect provider (or 'auto')")
     sset.add_argument("--quiet", metavar="HH:MM-HH:MM|off", help="quiet hours that pause auto-rotate")
+    sset.add_argument(
+        "--phone-auto-connect",
+        choices=("on", "off"),
+        help="start the VPN when a phone turns on its Quick Tunnel",
+    )
     sset.set_defaults(func=_run(_schedule_set))
+
+    # pairing
+    pair = sub.add_parser(
+        "pair",
+        help="print a one-time magic link + QR that sets up a phone with no typing",
+        description="Create a short-lived, single-use pairing link. Opening it on a phone "
+        "unlocks the FreeVPN app (no token typing) and opens Phone Setup.",
+    )
+    pair.add_argument(
+        "--ttl", type=int, default=300, metavar="SECONDS",
+        help="link lifetime in seconds, 30-1800 (default: %(default)s)",
+    )
+    pair.add_argument("--origin", default="", help="public URL the phone opens (default: gateway's own)")
+    pair.add_argument("--no-qr", action="store_true", help="print only the link, no terminal QR")
+    pair.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print raw JSON")
+    pair.set_defaults(func=_run(_pair))
 
     # favorites
     favs = sub.add_parser("favorites", help="list, add or remove favorite countries/providers")

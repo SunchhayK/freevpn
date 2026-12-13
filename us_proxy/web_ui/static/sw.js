@@ -43,8 +43,9 @@ function isShellRequest(url) {
   if (path.startsWith("/api/") || path === "/ws" || path === "/healthz" || path === "/sw.js") {
     return false;
   }
-  return path === "/" || path === "/index.html" || path.startsWith("/static/") ||
-    SHELL.includes(path);
+  // /setup is the same app shell (index.html) opened into Phone Setup.
+  return path === "/" || path === "/index.html" || path === "/setup" ||
+    path.startsWith("/static/") || SHELL.includes(path);
 }
 
 self.addEventListener("fetch", (event) => {
@@ -58,7 +59,7 @@ self.addEventListener("fetch", (event) => {
       .then((res) => {
         if (res && res.ok && res.type === "basic") {
           const copy = res.clone();
-          const key = url.pathname === "/index.html" ? "/" : url.pathname;
+          const key = url.pathname === "/index.html" || url.pathname === "/setup" ? "/" : url.pathname;
           caches.open(CACHE).then((cache) => cache.put(key, copy)).catch(() => undefined);
         }
         return res;

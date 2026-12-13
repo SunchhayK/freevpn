@@ -295,6 +295,8 @@ def _default_schedule() -> Dict[str, Any]:
         "auto_rotate_minutes": 0,
         "auto_connect": {"enabled": False, "country": "US", "provider": None},
         "quiet_hours": {"enabled": False, "start": "23:00", "end": "07:00"},
+        # Start the gateway VPN when a phone arrives on the Quick Tunnel.
+        "auto_connect_on_client": True,
     }
 
 
@@ -339,7 +341,7 @@ def in_quiet_hours(quiet: Dict[str, Any], when: Optional[float] = None) -> bool:
 
 
 class ScheduleStore(_JsonDocument):
-    """Auto-rotate interval, boot auto-connect and quiet hours."""
+    """Auto-rotate interval, boot auto-connect, phone auto-connect and quiet hours."""
 
     def __init__(
         self,
@@ -384,6 +386,10 @@ class ScheduleStore(_JsonDocument):
                 out["auto_connect"]["country"] = self._norm_country(ac["country"])
             if "provider" in ac:
                 out["auto_connect"]["provider"] = self._norm_provider(ac["provider"])
+        if "auto_connect_on_client" in patch:
+            out["auto_connect_on_client"] = _parse_bool(
+                patch["auto_connect_on_client"], "auto_connect_on_client"
+            )
         qh = patch.get("quiet_hours")
         if qh is not None:
             if not isinstance(qh, dict):

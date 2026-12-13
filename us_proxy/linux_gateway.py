@@ -105,6 +105,17 @@ TUNNEL_OUT_CHAIN = "FREEVPN_OUT"
 TUNNEL_OUT6_CHAIN = "FREEVPN_OUT6"
 #: A tunnel client counts as connected for this long after its last byte.
 TUNNEL_ACTIVITY_WINDOW = 120.0
+#: No phone auto-connect this soon after an explicit user disconnect.
+PHONE_AUTOCONNECT_COOLDOWN = 60.0
+#: A disconnect made while a phone was on the tunnel holds the VPN off for
+#: that phone this long, so a phone waking from sleep does not undo it.
+PHONE_AUTOCONNECT_HOLD = 30 * 60.0
+#: One-time pairing codes (``POST /api/pair``): default, min and max lifetime.
+PAIR_TTL_DEFAULT = 300
+PAIR_TTL_MIN = 30
+PAIR_TTL_MAX = 1800
+#: Upper bound on live pairing codes; the oldest is evicted past it.
+PAIR_MAX_ACTIVE = 32
 TUNNEL_EARLY_DATA = 2048
 
 WATCHDOG_INTERVAL = 15.0
@@ -291,6 +302,7 @@ class LinuxVpnGateway:
         enable_watchdog: Optional[bool] = None,
         prober: Optional[Callable[..., latency.ProbeResult]] = None,
         enable_scheduler: Optional[bool] = None,
+        enable_phone_auto_connect: Optional[bool] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
@@ -329,6 +341,21 @@ class LinuxVpnGateway:
         self._tunnel_last_activity = 0.0
         self._tunnel_rx_bytes = 0
         self._tunnel_tx_bytes = 0
+        # Phone auto-connect: start the VPN when a phone arrives on the Quick
+        # Tunnel. Off by default under a fake runner so tests stay offline.
+        self._enable_phone_auto_connect = (
+            bool(enable_phone_auto_connect)
+            if enable_phone_auto_connect is not None
+            else runner is _default_runner
+        )
+        self._last_user_disconnect_at = 0.0
+        self._disconnect_with_phone = False
+        self._phone_ac_pending = False
+        self._phone_ac_thread: Optional[threading.Thread] = None
+        self._phone_auto_connected_at: Optional[float] = None
+        # One-time pairing codes: code -> expiry (unix time).
+        self._pair_lock = threading.Lock()
+        self._pair_codes: Dict[str, float] = {}
         # Async connect/rotate + watchdog bookkeeping.
         self._async_thread: Optional[threading.Thread] = None
         self._watchdog_thread: Optional[threading.Thread] = None
@@ -1485,10 +1512,159 @@ class LinuxVpnGateway:
         return self._singbox_proc is not None and self._singbox_proc.poll() is None
 
     def record_tunnel_connect(self) -> None:
+        now = time.time()
         with self._tunnel_lock:
+            # A connect after the tunnel went quiet is a phone (re)arriving.
+            arrival = self._tunnel_active_conns == 0 and (
+                not self._tunnel_last_activity
+                or now - self._tunnel_last_activity >= TUNNEL_ACTIVITY_WINDOW
+            )
             self._tunnel_active_conns += 1
             self._tunnel_total_conns += 1
-            self._tunnel_last_activity = time.time()
+            self._tunnel_last_activity = now
+        if arrival:
+            self._on_phone_arrival(now)
+
+    def _phone_connected(self, now: Optional[float] = None) -> bool:
+        now = time.time() if now is None else now
+        with self._tunnel_lock:
+            last = self._tunnel_last_activity
+            return self._tunnel_active_conns > 0 or (
+                bool(last) and now - last < TUNNEL_ACTIVITY_WINDOW
+            )
+
+    def _mark_user_disconnect(self) -> None:
+        """Remember an explicit disconnect so phone auto-connect backs off."""
+        self._last_user_disconnect_at = time.time()
+        self._disconnect_with_phone = self._phone_connected(self._last_user_disconnect_at)
+
+    def _auto_connect_on_client_enabled(self) -> bool:
+        return bool(self._schedule.get().get("auto_connect_on_client", True))
+
+    def _on_phone_arrival(self, now: float) -> bool:
+        """Start the gateway VPN for a phone that just turned its tunnel on.
+
+        Never blocks the ``/ws`` handshake: the decision is cheap and the
+        connect runs on a background thread. Returns True when one started.
+        """
+        if not self._enable_phone_auto_connect or not self._auto_connect_on_client_enabled():
+            return False
+        if self._last_user_disconnect_at:
+            hold = PHONE_AUTOCONNECT_HOLD if self._disconnect_with_phone else PHONE_AUTOCONNECT_COOLDOWN
+            if now - self._last_user_disconnect_at < hold:
+                return False
+        with self._tunnel_lock:
+            if self._phone_ac_pending:
+                return False
+            self._phone_ac_pending = True
+        thread = threading.Thread(target=self._phone_auto_connect, name="freevpn-phone-arrival", daemon=True)
+        self._phone_ac_thread = thread
+        thread.start()
+        return True
+
+    def _vpn_idle(self) -> bool:
+        """True when no tunnel is up and no connect/disconnect is in flight."""
+        with self._lock:
+            return not (
+                self._state.get("running")
+                or self._state.get("connecting")
+                or self._state.get("disconnecting")
+                or self._wd_reconnecting
+                or (self._async_thread is not None and self._async_thread.is_alive())
+                or self._is_openvpn_running()
+            )
+
+    def _phone_auto_connect(self) -> None:
+        try:
+            if not self._vpn_idle():
+                return
+            with self._lock:
+                country = self._state.get("country") or "US"
+                provider = self._requested_provider
+            self._phone_auto_connected_at = time.time()
+            target = geo.normalize_country(country)
+            self._run_async(
+                "freevpn-phone-connect",
+                f"Phone connected. Starting {geo.country_name(target)} VPN...",
+                target,
+                lambda: self.connect(country=target, provider=provider),
+            )
+        finally:
+            with self._tunnel_lock:
+                self._phone_ac_pending = False
+
+    def prepare_phone(
+        self,
+        public_origin: str = "",
+        *,
+        connect: Optional[bool] = None,
+        country: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Quick Tunnel import data, and warm up the VPN while the phone imports it.
+
+        ``connect`` defaults to the ``auto_connect_on_client`` setting. The
+        connect is explicit (the user tapped Import), so the post-disconnect
+        cooldown does not apply.
+        """
+        cfg = self.render_tunnel_client_config(public_origin=public_origin)
+        want = self._auto_connect_on_client_enabled() if connect is None else bool(connect)
+        if not want:
+            vpn = "skipped"
+        elif not self._vpn_idle():
+            vpn = "running" if self._is_openvpn_running() and self._state.get("running") else "busy"
+        else:
+            with self._lock:
+                target = geo.normalize_country(country or self._state.get("country") or "US")
+                provider = self._requested_provider
+            self.connect_async(country=target, provider=provider)
+            vpn = "starting"
+        return {**cfg, "vpn": vpn, "status": self.status(check_egress=False)}
+
+    # -- one-time pairing codes ----------------------------------------------
+
+    def _prune_pairing_codes(self, now: float) -> None:
+        for code in [c for c, exp in self._pair_codes.items() if exp <= now]:
+            del self._pair_codes[code]
+
+    def create_pairing_code(self, ttl: Any = None) -> Dict[str, Any]:
+        """Mint a short-lived, single-use code that unlocks the PWA on a phone."""
+        if ttl is None or ttl == "":
+            seconds = PAIR_TTL_DEFAULT
+        else:
+            if isinstance(ttl, bool):
+                raise ValueError("ttl must be a whole number of seconds")
+            try:
+                seconds = int(ttl)
+            except (TypeError, ValueError):
+                raise ValueError("ttl must be a whole number of seconds") from None
+        seconds = max(PAIR_TTL_MIN, min(PAIR_TTL_MAX, seconds))
+        now = time.time()
+        code = secrets.token_urlsafe(24)
+        with self._pair_lock:
+            self._prune_pairing_codes(now)
+            while len(self._pair_codes) >= PAIR_MAX_ACTIVE:
+                oldest = min(self._pair_codes, key=self._pair_codes.__getitem__)
+                del self._pair_codes[oldest]
+            self._pair_codes[code] = now + seconds
+        return {"code": code, "ttl": seconds, "expires_at": int(now + seconds)}
+
+    def claim_pairing_code(self, code: Any) -> bool:
+        """Consume ``code``: True once for a live code, False otherwise."""
+        candidate = str(code or "").strip()
+        if not candidate or len(candidate) > 128:
+            return False
+        raw = candidate.encode("utf-8")
+        with self._pair_lock:
+            self._prune_pairing_codes(time.time())
+            match = None
+            # Compare against every live code in constant time per code.
+            for live in list(self._pair_codes):
+                if hmac.compare_digest(live.encode("utf-8"), raw):
+                    match = live
+            if match is None:
+                return False
+            del self._pair_codes[match]
+            return True
 
     def record_tunnel_activity(self, rx_bytes: int, tx_bytes: int) -> None:
         with self._tunnel_lock:
@@ -2436,6 +2612,7 @@ class LinuxVpnGateway:
         with self._op_lock:
             with self._lock:
                 self._user_disconnected = True
+                self._mark_user_disconnect()
                 self._wd_retries = 0
                 self._wd_probe_failures = 0
                 self._state["disconnecting"] = True
@@ -2473,6 +2650,7 @@ class LinuxVpnGateway:
         """
         with self._lock:
             self._user_disconnected = True
+            self._mark_user_disconnect()
             self._apply_firewall(vpn_running=False)
             self._state.update(
                 {
@@ -2764,7 +2942,7 @@ class LinuxVpnGateway:
         return {"ok": True, **self._schedule.get()}
 
     def update_schedule(self, patch: Dict[str, Any]) -> Dict[str, Any]:
-        fields = ("auto_rotate_minutes", "auto_connect", "quiet_hours")
+        fields = ("auto_rotate_minutes", "auto_connect", "quiet_hours", "auto_connect_on_client")
         return {"ok": True, **self._schedule.update({k: patch[k] for k in fields if k in patch})}
 
     def _start_scheduler(self) -> None:
@@ -2963,5 +3141,7 @@ class LinuxVpnGateway:
                 "ts_hostname": ts.get("ts_hostname", self.ts_hostname),
                 "ts_exit_node": ts.get("ts_exit_node", False),
                 "reconnecting": self._wd_reconnecting,
+                "auto_connect_on_client": self._auto_connect_on_client_enabled(),
+                "phone_auto_connected_at": self._phone_auto_connected_at,
                 **self.tunnel_stats(),
             }

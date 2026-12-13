@@ -690,6 +690,10 @@
     const ac = sched.auto_connect || {};
     const qh = sched.quiet_hours || {};
     $("autoConnectToggle").checked = Boolean(ac.enabled);
+    // Older gateways have no phone auto-connect; hide the toggle there.
+    const phoneAc = $("phoneAutoConnectToggle");
+    phoneAc.closest(".field-row").hidden = !("auto_connect_on_client" in sched);
+    phoneAc.checked = sched.auto_connect_on_client !== false;
     $("quietToggle").checked = Boolean(qh.enabled);
     $("quietStart").value = qh.start || "23:00";
     $("quietEnd").value = qh.end || "07:00";
@@ -731,6 +735,9 @@
         end: $("quietEnd").value || "07:00",
       },
     };
+    if (cache.schedule && "auto_connect_on_client" in cache.schedule) {
+      body.auto_connect_on_client = $("phoneAutoConnectToggle").checked;
+    }
     try {
       const res = await post("/api/schedule", body);
       if (!res || !res.ok) throw new Error((res && res.error) || t("err.unavailable"));
@@ -779,9 +786,37 @@
     applyVersion(version);
   }
 
+  // ---------------------------------------------------------------- 1-tap phone shortcuts
+
+  // Same URLs as the manifest shortcuts; they reuse the token saved on this
+  // device, so they work from the Home Screen app, iOS Shortcuts or a bookmark.
+  const PHONE_SHORTCUTS = [
+    ["sc.toggle", "/?action=toggle"],
+    ["sc.connectUs", "/?action=connect&country=US"],
+    ["sc.rotate", "/?action=rotate"],
+    ["sc.disconnect", "/?action=disconnect"],
+    ["sc.setup", "/setup"],
+  ];
+
+  function renderShortcuts() {
+    const list = $("shortcutUrlList");
+    list.innerHTML = "";
+    PHONE_SHORTCUTS.forEach(([key, path]) => {
+      const url = window.location.origin + path;
+      const li = el("li", "shortcut-url");
+      const main = el("div", "item-main");
+      main.append(el("div", "item-title", t(key)), el("div", "item-sub mono", url));
+      const copy = chip(t("btn.copy"), () => A.copyText(copy, url, t("btn.copy")));
+      copy.setAttribute("aria-label", t("btn.copy") + ": " + t(key));
+      li.append(main, copy);
+      list.appendChild(li);
+    });
+  }
+
   function openSettings() {
     syncThemeRadios();
     fillLanguages();
+    renderShortcuts();
     A.openSheet("settingsSheet");
     loadSchedule();
     loadVersion();
@@ -811,6 +846,7 @@
       $("autoConnectProvider").value = keep.provider;
     }
     if ($("appVersion").dataset.version) loadVersion();
+    if (!$("settingsSheet").hidden) renderShortcuts();
     $("offlineText").textContent = t("net.offline");
   });
 
