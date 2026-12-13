@@ -65,21 +65,24 @@ final class FreeVPNAppDelegate: NSObject, NSApplicationDelegate {
 
 struct FreeVPNMenuApp: App {
     @NSApplicationDelegateAdaptor(FreeVPNAppDelegate.self) private var appDelegate
-    @StateObject private var store = VPNStore()
+    /// Owns the store plus the global shortcut, notifications, diagnostics and
+    /// the Settings window.
+    @StateObject private var controller = AppController()
 
     var body: some Scene {
         MenuBarExtra {
-            FreeVPNPopoverView(store: store)
+            FreeVPNPopoverView(store: controller.store)
                 .onAppear {
-                    store.startPolling()
+                    controller.start()
                 }
         } label: {
-            MenuBarStatusLabel(store: store)
+            MenuBarStatusLabel(store: controller.store)
                 .onAppear {
+                    let controller = controller
                     appDelegate.onLaunch = {
-                        store.startPolling()
+                        controller.start()
                     }
-                    store.startPolling()
+                    controller.start()
                 }
         }
         .menuBarExtraStyle(.window)
