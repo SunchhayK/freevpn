@@ -1,0 +1,25 @@
+# Local overrides for docker-compose.yml.
+#
+#   cp docker-compose.override.example.yml docker-compose.override.yml
+#
+# `docker compose` merges docker-compose.override.yml automatically. Keep
+# real hosts and tokens in .env or this override, never in docker-compose.yml.
+services:
+  freevpn-gateway:
+    environment:
+      # WireGuard QR endpoints shown in the phone PWA.
+      FREEVPN_WG_LAN: "192.168.1.10"
+      FREEVPN_WG_PUBLIC: "203.0.113.10"
+      # Public origin the Quick Tunnel links use (e.g. a Cloudflare Tunnel host).
+      FREEVPN_PUBLIC_URL: "https://vpn.example.com"
+      # Bearer token for /api/* (empty disables the check; set one on any
+      # gateway reachable beyond your LAN).
+      # FREEVPN_TOKEN: "change-me"
+      # FREEVPN_ENABLE_TAILSCALE: "1"
+    # Publish the web UI on loopback only, e.g. behind a reverse proxy.
+    # ports: !override
+    #   - "51820:51820/udp"
+    #   - "127.0.0.1:8787:8787/tcp"
+    # Mount the source for live edits without rebuilding (restart to reload).
+    # volumes:
+    #   - ./us_proxy:/app/us_proxy:ro

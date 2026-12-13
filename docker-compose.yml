@@ -26,6 +26,23 @@ services:
       FREEVPN_ENABLE_TAILSCALE: "${FREEVPN_ENABLE_TAILSCALE:-0}"
     volumes:
       - freevpn_data:/data
+    # Same probe as the Dockerfile HEALTHCHECK, kept here so `docker compose ps`
+    # shows health even if the image is built from an older Dockerfile.
+    healthcheck:
+      test:
+        - "CMD"
+        - "python3"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/healthz', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   freevpn_data:
