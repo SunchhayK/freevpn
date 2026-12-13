@@ -1,567 +1,337 @@
-# us-proxy
+# FreeVPN (`us-proxy`)
 
-A local HTTP forward proxy that routes your traffic through a free egress in
-the country you pick (the United States by default). Point any browser, CLI
-tool or the macOS system proxy at `http://127.0.0.1:8080` and sites see an IP
-address in that country.
+A zero-dependency, account-free VPN and proxy suite built on Python 3.11+ standard library and native SwiftUI. Route traffic through free public relays in any supported country across four surfaces:
 
-Everything is standard-library Python 3.11+ — no pip installs — with optional
-external binaries (`tor`, `openvpn`) for the backends that need them.
+- **macOS menu bar app (`FreeVPN.app`):** Native SwiftUI app with one-click OpenVPN switching, `pf` kill switch, live telemetry sparklines, global hotkey, Preferences window, offline detection with auto-reconnect, connection history, and built-in diagnostics.
+- **Home gateway & Phone PWA (`freevpn-gateway`):** Dockerized Linux OpenVPN + WireGuard + `sing-box` Quick Tunnel gateway with a mobile-first PWA (dark/light themes, multi-language i18n, offline service worker, multi-device QR provisioning, 30-day usage charts, schedules, and leak testing).
+- **Local HTTP & SOCKS5 forward proxy (`us-proxy start`):** Asyncio proxy with automatic upstream failover (Tor, validated public proxy pool, or direct), split-tunnel routing rules, PAC generation, HTTP Basic/SOCKS5 authentication, and live stats.
+- **Full CLI toolkit (`us-proxy`):** Layered TOML configuration, named profiles, shell completions (`bash`/`zsh`/`fish`), provider caching with circuit breakers, Beta-Bernoulli relay reputation scoring, `doctor`, `leaktest`, Prometheus/JSON `metrics`, and remote `gateway-admin`.
 
-## How it works
-
-`us-proxy` binds a small asyncio proxy on `127.0.0.1:8080`. It handles plain
-HTTP requests and HTTPS `CONNECT` tunnels. For each connection it picks an
-upstream egress according to the mode:
-
-| Mode | Upstream |
-| --- | --- |
-| `auto` (default) | Tor first (guaranteed exit in the selected country); falls back to the validated live proxy pool |
-| `pool` | Live, validated public HTTP proxies for the selected country with automatic failover |
-| `tor` | A local Tor daemon pinned to the selected country's exit nodes (`ExitNodes {us}` by default) |
-| `direct` | No upstream; useful for testing the proxy itself |
-
-Failover happens **before** the `200 Connection Established` is sent to the
-client, so a dead public proxy never leaves you with a half-open tunnel. The
-next candidate is tried transparently.
-
-There is also a VPNGate client for the non-proxy path: it downloads free
-public VPNGate profiles, filters for the chosen country's servers, and exports
-an `.ovpn` you can import into OpenVPN, Tunnelblick or Viscosity. `vpngate
-share` serves that profile over your LAN, with a QR code, so an iPhone or a
-Windows PC can import it without a cable.
-
-## Choosing an egress country
-
-Every mode defaults to `US` but accepts a country as either an ISO alpha-2 code
-or a name/alias (`SG`, `singapore`, `uk`, `United Kingdom`, ...):
-
-```bash
-./us-proxy countries                 # the selectable countries and their aliases
-./us-proxy countries --live          # also list the countries VPNGate has relays in
-./us-proxy vpn countries             # same live list, as a VPNGate-tunnel helper
-
-./us-proxy vpn start --country SG    # system-wide tunnel through Singapore
-./us-proxy vpn start -c singapore    # names and aliases work too
-./us-proxy start --country SG        # local proxy (+ pool/Tor) egressing in SG
-./us-proxy start --daemon -c SG
-./us-proxy tor start --country SG    # tor --ExitNodes {sg} --StrictNodes 1
-./us-proxy pool list --country SG    # scrape the SG public proxy lists
-./us-proxy vpngate list --country SG # SG VPNGate OpenVPN relays
-./us-proxy vpngate export --country SG --index 0 --output sg.ovpn
-./us-proxy test --country SG         # verify the running proxy's egress country
-```
-
-`--country` / `-c` is accepted by `start`, `test`, `pool list`, `pool refresh`,
-`vpngate list`, `vpngate export`, `vpn list`, `vpn start`, `vpn status`, `vpn
-rotate` and `tor start`. An unrecognised value stops the command with a hint
-instead of silently falling back. `vpn status` and `vpn rotate` read the
-country from the last tunnel start, so a running SG tunnel is remembered.
-
-## Requirements
-
-- Python 3.11+
-- Optional: `tor` (`brew install tor`) for `--mode tor` / `auto`
-- Optional: `openvpn` (`brew install openvpn`) to use exported profiles or the `vpn` commands
-
-Everything portable — the local proxy, the pool, Tor, VPNGate listing and
-profile export/share — runs on macOS, Linux and Windows. Two features are
-macOS-only, and only they need macOS:
-
-- `us-proxy mac ...` (system proxy control, via `networksetup`)
-- `us-proxy vpn ...` (system-wide OpenVPN tunnel with DNS and a `pf` kill
-  switch, via two admin prompts on `vpn start` and one on `vpn stop`)
-
-On Windows, run the CLI as `py -3 us-proxy <command>` or use the bundled
-`us-proxy.cmd`; on any platform `python3 -m us_proxy <command>` works too. See
-[Phones and Windows](#phones-and-windows) to put the free tunnel on an iPhone
-or a Windows PC.
+No accounts, no commercial VPN subscriptions, and no third-party Python runtime dependencies.
 
 ## Quick start
 
-```bash
-# Start the proxy in the foreground on 127.0.0.1:8080
-./us-proxy start
+### macOS system-wide VPN + menu bar app
 
-# Verify the egress is in the United States
-curl -x http://127.0.0.1:8080 https://ipinfo.io
+```bash
+# Optional one-time setup for passwordless connect/disconnect/kill-switch
+./us-proxy vpn helper install
+
+# Launch the native macOS menu bar app (or build macos/build/FreeVPN.app)
+./us-proxy-menu
+./macos/build-app.sh
+
+# Or drive the system-wide tunnel from the terminal
+./us-proxy vpn start                 # lowest-latency US relay across all providers
+./us-proxy vpn start -c SG           # Singapore (accepts ISO codes or names)
+./us-proxy vpn status                # tunnel state, bytes, egress IP, kill switch
+./us-proxy vpn rotate                # switch to the next fastest provider/relay
+./us-proxy vpn stop                  # disconnect and restore DNS + pf firewall
 ```
 
-Run it in the background instead:
+### Home gateway for iPhone & Android (Docker)
 
 ```bash
+docker compose up -d --build
+```
+
+Open `http://<server-lan-ip>:8787` (or your HTTPS reverse-proxy/Cloudflare Tunnel URL) on your phone, add it to the home screen, and tap **Phone Setup**.
+
+### Local HTTP & SOCKS5 proxy
+
+```bash
+# Start HTTP proxy on 127.0.0.1:8080 (+ optional SOCKS5, rules, and auth)
+./us-proxy start --socks-port 1080 --rules rules.txt --auth user:pass
+
+# Verify egress
+curl -x http://user:pass@127.0.0.1:8080 https://ipinfo.io
+curl --socks5-hostname user:pass@127.0.0.1:1080 https://ipinfo.io
+
+# Background mode
 ./us-proxy start --daemon
-./us-proxy status      # proxy state, direct IP, proxied IP, macOS proxy state
-./us-proxy test        # one-shot connectivity check through the proxy
+./us-proxy status
+./us-proxy proxy-stats
 ./us-proxy stop
 ```
 
-### Checking what the world sees
+## Requirements
+
+- **Python 3.11+** (standard library only at runtime; no `pip install` needed)
+- **macOS 13+ / Swift 6** (optional, only for building `FreeVPN.app`)
+- **OpenVPN** (`brew install openvpn`) for `us-proxy vpn ...`
+- **Tor** (`brew install tor`) for `--mode tor` / `auto`
+- **Docker** (Linux host with `/dev/net/tun` and `NET_ADMIN`) for `freevpn-gateway`
+
+Everything portable (HTTP/SOCKS5 proxy, routing, pool, Tor, VPNGate export/share, `doctor`, `leaktest`, `config`, `profile`, `completion`, `gateway-admin`) runs on macOS, Linux, and Windows (`py -3 us-proxy <cmd>`, `us-proxy.cmd`, or `python3 -m us_proxy <cmd>`). Only `us-proxy mac ...` and `us-proxy vpn ...` require macOS.
+
+## Choosing an egress country & provider
+
+Every command defaults to `US` and accepts ISO alpha-2 codes or common names/aliases (`SG`, `singapore`, `uk`, `United Kingdom`, `DE`, `JP`, etc.):
 
 ```bash
-# Without the proxy
-curl https://ipinfo.io
-
-# Through the proxy
-curl -x http://127.0.0.1:8080 https://ipinfo.io
-
-# Or let us-proxy do the comparison
-./us-proxy status
+./us-proxy countries                      # selectable codes and aliases
+./us-proxy vpn providers                  # active OpenVPN providers and counts
+./us-proxy vpn countries --probe          # live countries with measured RTT
+./us-proxy vpn list -c JP --probe         # relays ranked by measured latency
+./us-proxy vpn start -c JP                # auto-picks the fastest provider
+./us-proxy vpn start -c JP --provider riseup
 ```
 
-`./us-proxy status` prints the local proxy state (running/stopped, PID, port,
-mode), your direct public IP, the proxied public IP (when running), whether the
-egress is in the US, and the current macOS system proxy setting.
+OpenVPN relays are aggregated across four no-account providers: `vpngate`, `vpngate-mirror`, `riseup`, and `coopvpn`. In `auto` mode, FreeVPN probes TCP/UDP relays in parallel (using real OpenVPN `P_CONTROL_HARD_RESET_CLIENT_V2` handshakes for UDP), combines measured latency with persisted relay reputation, and rotates across providers rather than retrying the same one.
 
-## Routing traffic through it
+## Local proxy, SOCKS5 & split-tunnel routing
 
-### Option 1: one-click macOS system proxy
+`us-proxy start` runs an asyncio server handling plain HTTP, HTTPS `CONNECT`, and optional SOCKS5 (`--socks-port`):
+
+| Mode | Upstream |
+| --- | --- |
+| `auto` (default) | Local Tor daemon pinned to `{country}` first; falls back to the validated public proxy pool |
+| `pool` | Live validated public HTTP proxies with exponential backoff and disk-cached pool state |
+| `tor` | Local Tor daemon (`--ExitNodes {cc} --StrictNodes 1`) |
+| `direct` | Direct egress without an upstream (useful for testing routing or PAC rules) |
+
+Failover happens before `200 Connection Established` is returned to the client, so dead proxies never leave half-open tunnels.
+
+### Split-tunnel rules & PAC files
+
+Write one rule per line (`direct`, `proxy`, or `block`) matching domains, wildcards, exact hosts, IPs, CIDRs, or `host:port` targets:
+
+```text
+# Bypass internal hosts and corporate domains
+direct *.corp.local
+direct 10.0.0.0/8
+
+# Block tracking hosts
+block *.doubleclick.net
+
+# Force everything else through the proxy
+proxy *
+```
+
+Private, loopback, and link-local destinations bypass the proxy automatically unless `--no-builtin` is used. Inspect rules or export a browser PAC script:
 
 ```bash
-./us-proxy mac on                 # auto-detect the active network service
-./us-proxy mac on --port 8080     # explicit port
-./us-proxy mac on --service "Wi-Fi"
-./us-proxy mac status
-./us-proxy mac off
+./us-proxy route check github.com 192.168.1.1 ads.doubleclick.net --rules rules.txt
+./us-proxy route pac --rules rules.txt --output proxy.pac
 ```
 
-`mac on` sets both the HTTP and HTTPS web proxies for the active service. It
-affects apps that honour the system proxy (Safari, Chrome, many native apps);
-it does not transparently capture every socket.
+When the proxy is running, loopback clients can also fetch the live PAC file at `http://127.0.0.1:8080/pac` and JSON counters at `http://127.0.0.1:8080/stats` (or via `./us-proxy proxy-stats`).
 
-### Option 2: browser proxy settings
+### Authentication & routing clients
 
-Chrome / Chromium (uses the system proxy on macOS by default, or launch a
-dedicated profile):
+- Pass `--auth USER:PASS` (or set `US_PROXY_AUTH=USER:PASS`) to require HTTP `Proxy-Authorization` Basic auth and SOCKS5 username/password auth.
+- **macOS system proxy:** `./us-proxy mac on`, `./us-proxy mac status`, `./us-proxy mac off`.
+- **Shell / CLI:** Export `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` pointing at `http://127.0.0.1:8080` (or `socks5h://127.0.0.1:1080`).
 
-```bash
-open -a "Google Chrome" --args \
-  --proxy-server="http://127.0.0.1:8080" \
-  --user-data-dir=/tmp/us-proxy-profile
-```
+## macOS VPN tunnel & menu bar app
 
-Firefox: Settings → Network Settings → Manual proxy configuration, then set
-both HTTP and HTTPS proxies to `127.0.0.1` port `8080`.
+### Privileged helper (`v4`)
 
-Safari: Safari → Settings → Advanced → Proxies, or simply use
-`./us-proxy mac on`.
+OpenVPN needs root to create `utun` interfaces and manage the `pf` kill switch. Running `./us-proxy vpn helper install` once (or clicking **Enable One-Click** in `FreeVPN.app`) installs `/usr/local/libexec/us-proxy-helper` and a single-command `/etc/sudoers.d/us-proxy` rule so connect, disconnect, rotate, DNS switching, and firewall toggles need no further admin prompts.
 
-### Option 3: terminal and CLI tools
+Helper `v4` validates usernames, confines state directories inside `~/.us-proxy`, enforces symlink checks on PID/log/socket files, verifies `utun` interfaces and IPv4 relay literals, and sanitizes OpenVPN configs (blocking `--`-prefixed dangerous directives, lines over 256 bytes, `http-proxy` credential file reads, and inline block escapes).
 
-Most tools honour the standard proxy environment variables:
+### Tunnel safety, history & watchdog
 
-```bash
-export HTTP_PROXY=http://127.0.0.1:8080
-export HTTPS_PROXY=http://127.0.0.1:8080
-export ALL_PROXY=http://127.0.0.1:8080
-export NO_PROXY=localhost,127.0.0.1
+- **Kill switch (`pf` anchor `com.usproxy`):** Blocks outbound IPv4 and IPv6 traffic outside `lo`, `utun`, DHCP, LAN, link-local, and active relays. Rules stay armed if OpenVPN crashes unexpectedly and are removed cleanly by `us-proxy vpn stop`.
+- **In-tunnel DNS:** Switches the active macOS network service to `1.1.1.1` / `9.9.9.9` after confirming resolution through the tunnel, and restores previous resolvers on stop.
+- **Session history, favorites & watchdog:**
+  ```bash
+  ./us-proxy vpn-history --limit 20         # sessions, durations, RX/TX totals
+  ./us-proxy vpn-favorites add SG riseup    # save ordered shortcuts
+  ./us-proxy vpn-watch --interval 15        # auto-rotate if the tunnel drops
+  ```
+- **Manual firewall recovery:** If a stop is ever interrupted, run `sudo pfctl -a com.usproxy -F rules` or `./us-proxy vpn stop`.
 
-curl -x http://127.0.0.1:8080 https://ipinfo.io
-git -c http.proxy=http://127.0.0.1:8080 clone https://github.com/...
-```
+### Native macOS app (`FreeVPN.app`)
 
-Unset them (or open a new shell) to go back to your normal route.
+Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
-## Modes explained
+- One-click power toggle, live speed sparkline, latency-sorted country & provider picker, and favorites strip.
+- Menu bar live status modes (icon, country code, and optional real-time down/up speed) plus footer version and helper status (`FreeVPN v3.0.1`, `Helper v4`).
+- **Preferences window** with five tabs: **General** (Launch at Login, default country/provider, menu bar display, About), **Connection** (macOS notifications, auto-reconnect with exponential backoff on drops or network recovery via `NWPathMonitor`), **Shortcut** (custom global hotkey recorder), **History** (session log and totals), and **Diagnostics** (live `us-proxy doctor --json` checks).
 
-### `auto`
+## Home gateway & Phone PWA (Docker)
 
-Tries the local Tor daemon first, since a pinned Tor exit gives a reliable
-address in the selected country. If Tor is not running, it uses the live
-validated proxy pool for that country. Use this when you just want an IP in the
-chosen country with as little setup as possible.
+`docker compose up -d --build` builds and starts `freevpn-gateway` on TCP `8787` (PWA, API, Quick Tunnel WebSocket `/ws`) and UDP `51820` (WireGuard), with a built-in Docker `HEALTHCHECK` against `/healthz`.
 
-### `pool`
+### Three ways to connect a phone
 
-Scrapes free public HTTP proxy lists for the selected country, validates every
-candidate with a short `CONNECT` probe, keeps the fastest responders, and
-rotates through them with automatic failover. Public proxies are volatile, so
-expect some churn:
-
-```bash
-./us-proxy start --mode pool --pool-size 5
-./us-proxy pool refresh --limit 10
-./us-proxy pool list
-./us-proxy pool list --country SG       # scrape and validate SG proxies
-```
-
-### `tor`
-
-Starts/stops a Tor daemon restricted to the selected country's exit nodes and
-proxies through its SOCKS port:
-
-```bash
-./us-proxy tor start      # launches tor --ExitNodes {us} --StrictNodes 1
-./us-proxy tor status
-./us-proxy start --mode tor
-./us-proxy tor stop
-./us-proxy tor start --country SG       # tor --ExitNodes {sg} --StrictNodes 1
-```
-
-Tor is slower than direct connections but does not depend on flaky public
-proxies. `auto` uses it when available.
-
-### `vpngate`
-
-Free public OpenVPN profiles published by VPNGate, filtered to the selected
-country:
-
-```bash
-./us-proxy vpngate list --limit 10
-./us-proxy vpngate list --country SG          # SG relays only
-./us-proxy vpngate export --index 0 --output us-vpn.ovpn
-./us-proxy vpngate export --country SG --output sg-vpn.ovpn
-```
-
-Import the resulting `.ovpn` into OpenVPN, Tunnelblick or Viscosity. This is
-the system-wide option (all traffic), not a proxy, and you must start/stop the
-VPN yourself.
-
-VPNGate profiles ship `auth-user-pass` commented out, and every relay accepts
-the same public `vpn`/`vpn` login. Add `--embed-credentials` to bake it in, so
-the importing client never prompts:
-
-```bash
-./us-proxy vpngate export --embed-credentials --output us-vpn.ovpn
-```
-
-To hand the profile to a phone or another computer without a cable or cloud
-drive, `vpngate share` writes the profile (credentials embedded) and serves it
-over your LAN, printing a URL and a scannable QR code:
-
-```bash
-./us-proxy vpngate share            # serve US profile on all interfaces
-./us-proxy vpngate share --once     # stop after the first download
-./us-proxy vpngate share --index 2 --country SG
-./us-proxy vpngate share --timeout 120 --port 8099
-```
-
-The server answers only that one file (`/` and the profile's own name at the
-root), is unauthenticated, and is meant for a trusted local network while the
-import takes seconds. Steps for each client are in
-[Phones and Windows](#phones-and-windows).
-
-### `vpn`
-
-`./us-proxy vpn start` picks the best free OpenVPN relays for the selected
-country across four ungated, no-account providers (`vpngate`, `vpngate-mirror`,
-`riseup`, and `coopvpn`), writes a sanitized profile to `~/.us-proxy/openvpn/`,
-starts OpenVPN with an admin prompt, and verifies the egress before reporting
-success.
-
-```bash
-./us-proxy vpn helper install                 # one-time admin prompt -> passwordless VPN
-./us-proxy vpn helper status                  # check helper & sudoers status
-./us-proxy vpn helper uninstall               # remove root helper & sudoers rule
-./us-proxy vpn providers                      # list providers and live counts
-./us-proxy vpn countries [--provider ID]      # countries with active relays
-./us-proxy vpn list [--country CC] [--provider ID]
-./us-proxy vpn start [--country CC] [--provider ID] [--server-id ID] [--switch]
-./us-proxy vpn status [--no-egress]           # pid, connected relay, bytes, egress
-./us-proxy vpn speedtest                      # latency + Cloudflare 1 MB throughput
-./us-proxy vpn rotate [--country CC] [--provider ID]
-./us-proxy vpn stop
-```
-
-Run `./us-proxy vpn helper install` once (or click **Enable One-Click**
-in the menu bar app) to install `/usr/local/libexec/us-proxy-helper` and a
-single-command `/etc/sudoers.d/us-proxy` entry. After that one-time setup,
-connecting, disconnecting, switching countries, rotating servers, DNS switching,
-and toggling the `pf` kill switch require zero administrator password prompts.
-
-Every `vpn` subcommand also accepts `--json` for machine-readable output (e.g.
-`./us-proxy vpn countries --json`, `./us-proxy vpn list --country DE --json`,
-`./us-proxy vpn status --no-egress --json`).
-
-#### macOS menu bar app
-
-A native SwiftUI menu bar app wraps the `--json` CLI for one-click country and
-server switching:
-
-```bash
-./us-proxy-menu          # launch the menu bar app (builds if needed)
-./macos/build-app.sh     # build macos/build/FreeVPN.app
-```
-
-`vpn start` first stops the local HTTP proxy and turns the macOS system proxy
-off, so the machine is never left pointing at a proxy that is gone. After that:
-
-- **Two admin prompts.** OpenVPN needs root to create the `tun` device and the
-  `pf` kill switch needs root to change the firewall, and a stock Mac has no
-  password-less `sudo`, so `vpn start` shows the macOS administrator dialog
-  twice — once to launch the tunnel, once to install the kill switch — and `vpn
-  stop` shows it once, to remove it. A start that fails after the kill switch
-  went in asks one more time, to take it back out. `vpn status`, `vpn list` and
-  `vpn rotate`'s listing never need it.
-- **Recovery is OpenVPN's own.** The merged profile lists every candidate
-  remote with its own port and protocol, and `ping-restart 60` makes OpenVPN
-  reconnect by itself when a relay disappears. No babysitting.
-- **DNS resolves inside the tunnel.** Once `vpn start` has confirmed the
-  resolver answers through the tunnel, it points the active network service at
-  `1.1.1.1`, falling back to `9.9.9.9` if the first does not answer or cannot be
-  set, so name lookups leave through the relay instead of your ISP. The previous
-  resolvers are recorded and put back by `vpn stop`. If no candidate answers
-  through the tunnel, the start is rolled back rather than left with unusable
-  DNS.
-- **The tunnel outlives the command, and the kill switch guards it.** OpenVPN
-  runs as the launchd job `com.usproxy.vpn` (see `launchctl list | grep
-  usproxy`), so it is not killed when `./us-proxy vpn start` returns. `vpn start`
-  verifies the egress before it reports success; when it is not the selected
-  country the tunnel is stopped and reported as rolled back instead of left
-  running. Once the egress checks out, `vpn start` installs a `pf` kill switch
-  (anchor `com.usproxy`) that refuses **outbound** traffic which is not the
-  tunnel: only loopback, the tunnel device, DHCP, the LAN,
-  link-local/multicast and the configured relays may leave, and everything else
-  in IPv4 and IPv6 is refused immediately rather than left to hang. It is not
-  an inbound firewall — it filters what leaves the Mac, not what arrives. The
-  installed anchor's loaded rule count is verified, and zero rules counts as a
-  failure that rolls the tunnel back.
-- **The block ends when `vpn stop` runs, not when the tunnel dies.** An OpenVPN
-  crash, a `killall`, or an interrupted stop leaves the anchor loaded and the
-  host offline; that is the kill switch doing its job, and `vpn stop` removes
-  the rules. Nothing here supervises the tunnel, so nothing else takes them off.
-  `vpn status` keeps reporting `Kill switch : ON` even when the tunnel process
-  is gone, so the cause is visible instead of looking like a broken network.
-- **Manual recovery if a stop is interrupted.** `sudo pfctl -a com.usproxy -F
-  rules` removes the block immediately, `sudo pfctl -d` turns `pf` off
-  entirely, and `sudo pfctl -f /etc/pf.conf` reloads the configuration. The rules
-  are removed by `vpn stop` and by nothing else, so run it — even after a
-  crash — as soon as you no longer need the tunnel.
-- **`vpn start --no-killswitch` skips only the firewall.** The tunnel still
-  comes up and DNS still resolves inside it; only the packet filter rules are
-  left uninstalled.
-- **No Windscribe, no account.** VPNGate relays are free and public and use the
-  shared `vpn`/`vpn` login. Nothing here contacts a commercial VPN provider,
-  needs a subscription or a sign-in.
-- **It is a tunnel, not a proxy.** While it runs, all traffic takes the selected
-  country's route; the HTTP proxy and `mac on` are the lighter, per-app
-  alternatives. Stop it with `./us-proxy vpn stop`.
-
-## Phones and Windows
-
-The iPhone cannot run the Python proxy (no background Python, no system proxy
-API), and Windows support here covers the tunnel only, not the macOS-only
-`mac`/`vpn` helpers. Both clients take the same artifact: a `.ovpn` profile
-with the shared `vpn`/`vpn` login embedded, imported into an OpenVPN client.
-
-### Serve a profile
-
-Run this on the Mac, on a network the phone or PC can reach (same Wi-Fi):
-
-```bash
-./us-proxy vpngate share
-```
-
-It writes an embedded-credentials profile to
-`~/.us-proxy/share/<country>-vpn.ovpn`, prints the URL and a QR code, and
-serves that one file until you press Ctrl-C. Use `--once` to stop after the
-first download, or `--timeout 120` to stop after two minutes.
-
-The command fetches the live VPNGate server list before it writes the profile
-and binds the port, so give it 10-30 seconds: wait until the URL and QR code
-appear before opening the URL on the phone, or the request looks like a
-timeout.
-
-If the phone or PC still times out, check, in order:
-
-- It is on the same Wi-Fi as the Mac, not cellular and not a guest SSID.
-- The router is not isolating clients (guest networks often do block
-  device-to-device traffic).
-- No VPN is active on the phone, which can capture the route to `192.168.x.x`.
-- The macOS firewall allows the Python interpreter's incoming connections
-  (System Settings → Network → Firewall → Options). The prompt appears the
-  first time; allowing it once is enough.
-
-To confirm the server itself is up, open the printed URL in a browser *on the
-Mac* — it should download the profile.
-
-### If the LAN path will not work
-
-A `192.168.x.x` URL is only reachable from the same network. If the phone is on
-cellular, a guest Wi-Fi, or a hotspot or router that isolates clients from each
-other, the packets never arrive and the browser or OpenVPN Connect just times
-out. Two fallbacks avoid the network path entirely.
-
-AirDrop (iPhone), from the Mac:
-
-```bash
-./us-proxy vpngate export --embed-credentials --output us-vpn.ovpn
-```
-
-Right-click `us-vpn.ovpn` in Finder → Share → AirDrop → your iPhone. Tapping it
-opens OpenVPN Connect's import.
-
-Tailscale, if the Mac and phone are both on your tailnet:
-
-```bash
-./us-proxy vpngate share --host "$(tailscale ip -4)"
-```
-
-`--host` both binds and advertises that address, so the printed URL and QR code
-use the `100.x.y.z` tailnet address, which works from any network.
-
-### iPhone / iPad
-
-1. Install **OpenVPN Connect** from the App Store.
-2. On the Mac, open the QR code the `share` command printed, or type the URL it
-   printed, into the iPhone camera / Safari.
-3. OpenVPN Connect offers to import the profile. Accept it.
-4. Tap the profile, then toggle **Connect**. The first connect uses the
-   embedded `vpn`/`vpn` login, so there is nothing to type.
-
-### Windows
-
-1. Install the **OpenVPN GUI** client (openvpn.net).
-2. Open the URL `share` printed in a browser — the profile downloads as
-   `us-vpn.ovpn`.
-3. Put it in `C:\Users\<you>\OpenVPN\config\`.
-4. Right-click the OpenVPN GUI tray icon, pick the profile, and **Connect**.
-
-Windows users can also run the CLI directly:
-
-```powershell
-py -3 us-proxy vpngate export --embed-credentials --output us-vpn.ovpn
-```
-
-`us-proxy start`, `vpngate`, `pool` and `tor` work on Windows; `mac` and
-`vpn start`/`stop`/`rotate` print that they are macOS-only.
-
-## Home gateway for phones (Docker, no Tailscale)
-
-`docker compose up -d --build` runs `freevpn-gateway`: a Linux container that
-holds the OpenVPN connection to the selected country and serves a phone web app
-on port `8787`. Open `http://<server-lan-ip>:8787` (or your Cloudflare Tunnel
-URL) on the phone, add it to the home screen, then tap **Phone Setup**. You
-can connect a phone three ways:
-
-| Option | Works from | Phone app | Notes |
+| Method | Works on | Client app | Notes |
 | --- | --- | --- | --- |
-| **Quick Tunnel** (recommended) | 4G/5G and any Wi-Fi | Hiddify, Streisand, sing-box, v2rayNG | VLESS over WebSocket on `/ws`, same port as the web app. Import with one tap, then switch countries in FreeVPN. |
-| **Direct OpenVPN** | Anywhere | OpenVPN Connect | Download a `.ovpn` for any country. Connects straight to the relay, not through the home server. Riseup/CoopVPN profiles need no login; VPNGate uses `vpn` / `vpn`. |
-| **WireGuard** | Home Wi-Fi or a forwarded UDP `51820` | WireGuard | The original LAN setup. |
+| **Quick Tunnel** (recommended) | 4G/5G and any Wi-Fi (works behind Cloudflare Tunnel) | Hiddify, Streisand, sing-box, v2rayNG | Local `sing-box` VLESS-over-WebSocket spliced on `/ws` with `fwmark 0x100` kill switch; one-tap import links & QR codes. |
+| **Direct OpenVPN** | Anywhere | OpenVPN Connect | Direct `.ovpn` profile bypassing the home server (cert-only for Riseup/CoopVPN; `vpn`/`vpn` for VPNGate). |
+| **WireGuard** | Home Wi-Fi or forwarded UDP `51820` | WireGuard | Multi-device peer management with per-device QR codes and `.conf` downloads. |
 
-Quick Tunnel works through Cloudflare Tunnel because it is ordinary HTTPS/WebSocket
-traffic. Set `FREEVPN_PUBLIC_URL=https://vpn.example.com` so the generated links
-use your public address even when you open the app over the LAN. Phone traffic
-on the Quick Tunnel only leaves the gateway through the VPN: if the relay drops
-while the kill switch is on, it is blocked, and the gateway reconnects to
-another relay in the same country by itself.
+Tailscale exit node remains available as an opt-in legacy mode (`FREEVPN_ENABLE_TAILSCALE=1`).
 
-Environment variables (all optional; set them under `environment:` in `docker-compose.yml`):
+### Phone PWA features
 
-- `FREEVPN_PUBLIC_URL`: public `https://` origin used in phone links and QR codes.
-- `FREEVPN_TOKEN`: require a token for the web app and API (the app asks for it once).
-- `FREEVPN_WG_LAN` / `FREEVPN_WG_PUBLIC`: WireGuard endpoints shown in the QR presets.
-- `FREEVPN_ENABLE_TAILSCALE=1`: start the legacy Tailscale exit node at boot.
-  It also starts when it finds an earlier Tailscale login in `/data/tailscale`.
+- **Dark & light themes** (`System`, `Light`, `Dark`) and **multi-language i18n** applied live without reloads.
+- **Root-scoped Service Worker (`/sw.js`)** with app-shell caching and an offline banner.
+- **Interactive sheets:**
+  - **Devices:** Add, rename, inspect handshake/traffic, download `.conf`/QR, or revoke WireGuard peers.
+  - **History & Usage:** Today/month totals, 30-day usage bar chart, and session log.
+  - **Diagnostics:** Gateway health checks and live IPv4/IPv6/DNS/WebRTC leak tests.
+  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, quiet hours, version badge (`v3.0.1` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
+
+### Gateway environment variables
+
+Configure in `docker-compose.yml` or `docker-compose.override.yml` (see [docker-compose.override.example.yml](docker-compose.override.example.yml)):
+
+- `FREEVPN_PUBLIC_URL`: Public `https://` origin used for phone deep links and QR codes.
+- `FREEVPN_TOKEN`: Bearer token protecting `/api/*` and `/metrics` (the PWA prompts once; `/healthz` stays unauthenticated for container probes).
+- `FREEVPN_WG_LAN` / `FREEVPN_WG_PUBLIC`: WireGuard endpoint presets shown in the setup sheet.
+- `FREEVPN_ENABLE_TAILSCALE=1`: Start `tailscaled` at boot.
+
+### Remote administration (`gateway-admin`)
+
+Manage a running gateway from any terminal using the same bearer token:
+
+```bash
+export FREEVPN_URL=https://vpn.example.com
+export FREEVPN_TOKEN=your-secret-token
+
+./us-proxy gateway-admin devices list
+./us-proxy gateway-admin devices add "Pixel 9" --qr -o pixel9.conf  # saved mode 0600
+./us-proxy gateway-admin history --limit 20
+./us-proxy gateway-admin usage --days 30
+./us-proxy gateway-admin schedule set --auto-rotate 60 --quiet 23:00-07:00
+./us-proxy gateway-admin favorites add JP --provider auto
+```
+
+### Gateway HTTP API
+
+All `/api/*` endpoints and `/metrics` enforce `FREEVPN_TOKEN` when configured. `/healthz` is always unauthenticated.
+
+| Endpoint | Methods | Purpose |
+| --- | --- | --- |
+| `/healthz` | `GET` | Liveness check (`{"ok": true, "service": "freevpn-gateway", "version": "..."}`) |
+| `/metrics` | `GET` | Prometheus `0.0.4` text exposition format |
+| `/sw.js` | `GET` | Root-scoped PWA service worker |
+| `/ws` | `GET` | Quick Tunnel VLESS WebSocket upgrade |
+| `/api/status`, `/api/providers`, `/api/countries`, `/api/servers` | `GET` | Live gateway state, providers, countries, and latency-probed relays |
+| `/api/connect`, `/api/disconnect`, `/api/rotate`, `/api/probe`, `/api/killswitch`, `/api/speedtest` | `POST` | Async tunnel lifecycle, probing, kill switch, and throughput test |
+| `/api/tunnel/config`, `/api/tunnel/singbox.json`, `/api/tunnel/sub`, `/api/ovpn/profile`, `/api/wireguard/config` | `GET` | Client provisioning payloads and QR configs |
+| `/api/devices`, `/api/devices/config` | `GET` | List WireGuard peers and fetch per-device `.conf`/QR |
+| `/api/devices`, `/api/devices/rename`, `/api/devices/remove` | `POST` | Add, rename, and revoke WireGuard peers |
+| `/api/history`, `/api/usage`, `/api/schedule`, `/api/favorites` | `GET` | Session history, 30-day usage, scheduler config, and favorites |
+| `/api/history/clear`, `/api/schedule`, `/api/favorites` | `POST` | Clear history, update schedule/quiet hours, and update favorites |
+| `/api/diagnostics`, `/api/leaktest`, `/api/metrics`, `/api/version` | `GET` / `POST` | Gateway health checks, leak tests, metrics (JSON or `?format=prometheus`), and version info |
+| `/api/reputation`, `/api/reputation/forget`, `/api/cache` | `GET` / `POST` | Relay reputation scores and provider cache/circuit-breaker status |
+
+## Provider caching & relay reputation
+
+Provider fetches (`us_proxy/provider_cache.py`) use conditional HTTP requests (`ETag` / `Last-Modified` / `304 Not Modified`), atomic disk snapshots, stale-while-revalidate background refreshes, transient retries with jittered backoff, and per-provider circuit breakers.
+
+Connect outcomes, drops, RTTs, and throughput samples are stored in `~/.us-proxy/reputation.json` (or `/data` on the gateway) and scored with a time-decayed Beta-Bernoulli posterior (`us_proxy/scoring.py`):
+
+```bash
+./us-proxy reputation list --limit 15
+./us-proxy reputation show riseup:198.51.100.10
+./us-proxy reputation forget --provider vpngate
+./us-proxy cache status
+./us-proxy cache clear
+```
+
+## Diagnostics, leak testing & observability
+
+```bash
+./us-proxy doctor                       # full host check (binaries, helper, DNS, HTTPS, clock, VPN)
+./us-proxy doctor --offline --json      # skip network checks; machine-readable output
+./us-proxy leaktest -c US               # IPv4/IPv6 trace, DNS resolver whoami + geolocation, WebRTC check
+./us-proxy geo-check                    # majority-vote geolocation consensus + ASN across providers
+./us-proxy metrics --format prometheus  # Prometheus exposition output
+```
+
+Global logging flags work on every command: `--log-level debug|info|warning|error|critical`, `--log-format text|json`, `-v` / `-vv`, `-q`, and `--no-color` (also respects `NO_COLOR` and `FORCE_COLOR`).
+
+## Configuration, profiles & shell completions
+
+Unset CLI options resolve in strict precedence order: **CLI flags -> `US_PROXY_*` env vars -> `--profile NAME` -> `default_profile` -> `~/.config/us-proxy/config.toml` -> defaults**. Typos print did-you-mean suggestions.
+
+```bash
+./us-proxy config init                                      # write a starter TOML config
+./us-proxy config set country SG
+./us-proxy config show
+./us-proxy profile create work --country JP --mode tor      # create a named profile
+./us-proxy profile use work                                 # set default_profile
+./us-proxy --profile work start
+
+# Dynamic shell completions (reflects built-in and extension commands)
+./us-proxy completion zsh  > ~/.zsh/completions/_us-proxy
+./us-proxy completion bash > ~/.local/share/bash-completion/completions/us-proxy
+./us-proxy completion fish > ~/.config/fish/completions/us-proxy.fish
+```
+
+## Sharing `.ovpn` profiles over LAN (no Docker)
+
+For quick one-off sharing to an iPhone or Windows PC on the same Wi-Fi without running the gateway container:
+
+```bash
+./us-proxy vpngate share --country US --once      # serves embedded-cred .ovpn + terminal QR
+./us-proxy vpngate export -c SG --embed-credentials -o sg.ovpn
+```
 
 ## CLI command reference
 
 | Command | Description |
 | --- | --- |
-| `us-proxy start` | Start the local proxy (default `127.0.0.1:8080`, mode `auto`) |
-| `us-proxy start --daemon` | Run the proxy in the background |
-| `us-proxy start --host H --port P --mode M --pool-size N` | Custom bind address, port, mode and pool size |
-| `us-proxy countries [--live]` | List the selectable egress countries (`--live` also queries VPNGate) |
-| `us-proxy stop [--timeout S]` | Stop the background proxy (SIGTERM, then SIGKILL) |
-| `us-proxy status` | Proxy state, direct IP, proxied IP, egress check, macOS proxy state |
-| `us-proxy test [--proxy URL]` | Measure a request through the proxy and report IP, country, latency |
-| `us-proxy pool list [--limit N]` | Scrape, validate and list proxies with latency |
-| `us-proxy pool refresh [--limit N]` | Refresh the pool and print the verified proxies |
-| `us-proxy start [--host H] [--port P] [--socks-port S] [--mode M] [--rules FILE] [--auth U:P] [--daemon]` | Start the local HTTP/SOCKS5 forward proxy with optional split-tunnel rules and auth |
-| `us-proxy route check\|pac ...` | Explain split-tunnel routing decisions or generate a PAC file |
-| `us-proxy proxy-stats [--host H] [--port P] [--json]` | Show live traffic, connection, and upstream counters from the local proxy |
-| `us-proxy geo-check [--ip IP] [--country C] [--json]` | Run multi-provider geolocation consensus with ASN and agreement score |
-| `us-proxy doctor [--json] [--offline] [--strict]` | Run environment, binary, helper, firewall, DNS, and HTTPS health checks |
-| `us-proxy leaktest [--country C] [--proxy URL] [--json]` | Run IPv4, IPv6, DNS, and WebRTC leak checks |
-| `us-proxy metrics [--format prometheus\|json]` | Output process and proxy/gateway metrics |
-| `us-proxy config path\|init\|show\|get\|set\|unset\|edit` | Manage layered TOML configuration (`~/.config/us-proxy/config.toml`) |
-| `us-proxy profile list\|show\|create\|delete\|use` | Manage named configuration profiles (`--profile NAME`) |
-| `us-proxy completion bash\|zsh\|fish` | Generate shell completion scripts dynamically from the CLI |
-| `us-proxy reputation list\|show\|forget [--json]` | Inspect or reset persisted relay reputation scores |
-| `us-proxy cache status\|clear [--json]` | Inspect or clear provider disk cache and circuit breakers |
-| `us-proxy vpn-history [--limit N] [--clear] [--json]` | Inspect or clear macOS OpenVPN session history |
+| `us-proxy start [--host H] [--port P] [--socks-port S] [--mode M] [--rules FILE] [--auth U:P] [--pool-size N] [--daemon] [-c CC]` | Start the local HTTP/SOCKS5 proxy with optional split-tunnel rules and auth |
+| `us-proxy stop [--timeout S]` | Stop the background proxy |
+| `us-proxy status [-c CC]` | Proxy state, direct IP, proxied IP, and macOS system proxy state |
+| `us-proxy test [--proxy URL] [-c CC]` | Measure connectivity, IP, country, and latency through the proxy |
+| `us-proxy countries [--live]` | List selectable country codes and aliases |
+| `us-proxy route check\|pac ...` | Explain split-tunnel decisions or generate a PAC file |
+| `us-proxy proxy-stats [--host H] [--port P] [--json]` | Fetch live traffic, connection, and upstream counters from the local proxy |
+| `us-proxy geo-check [--ip IP] [-c CC] [--json]` | Run multi-provider geolocation consensus with ASN and agreement score |
+| `us-proxy pool list\|refresh [--limit N] [-c CC]` | Scrape, validate, and list free public HTTP proxies |
+| `us-proxy tor start\|stop\|status [-c CC]` | Manage a local Tor daemon pinned to `{country}` exit nodes |
+| `us-proxy mac on\|off\|status [--host H] [--port P] [--service S]` | Toggle the macOS HTTP/HTTPS system proxy |
+| `us-proxy vpngate list\|export\|share\|countries ...` | Browse, export, or LAN-share VPNGate `.ovpn` profiles |
+| `us-proxy vpn providers\|countries\|list\|start\|status\|rotate\|speedtest\|stop [--json]` | Control the macOS system-wide OpenVPN tunnel and `pf` kill switch |
+| `us-proxy vpn helper install\|status\|uninstall [--json]` | Manage the one-time passwordless macOS root helper (`v4`) |
+| `us-proxy vpn-history [--limit N] [--clear] [--json]` | Inspect or clear macOS VPN session history |
 | `us-proxy vpn-favorites [list\|add\|remove] [--json]` | Manage ordered country/provider VPN shortcuts |
-| `us-proxy vpn-watch [--interval S] [--once] [--json]` | Watch the macOS OpenVPN tunnel and auto-rotate on unexpected drops |
-| `us-proxy gateway-admin [--url U] [--token T] devices\|history\|usage\|schedule\|favorites` | Manage a running Linux gateway remotely over its HTTP API |
-| `us-proxy vpngate list [--limit N]` | List top VPNGate OpenVPN servers |
-| `us-proxy vpngate export [--index I] [--output FILE] [--embed-credentials]` | Save an `.ovpn` profile (optionally with the shared login baked in) |
-| `us-proxy vpngate share [--index I] [--country C] [--once] [--timeout S]` | Serve one profile on the LAN with a QR code, for a phone or PC |
-| `us-proxy vpngate countries` | Countries VPNGate currently has OpenVPN servers in |
-| `us-proxy vpn providers [--json]` | List OpenVPN providers and their live server/country counts |
-| `us-proxy vpn helper install\|status\|uninstall [--json]` | Manage the one-time passwordless macOS root helper |
-| `us-proxy vpn list [--country C] [--provider P] [--limit N] [--json]` | List candidate OpenVPN servers |
-| `us-proxy vpn start [--country C] [--provider P] [--server-id ID] [--switch] [--servers N] [--index I] [--no-killswitch] [--json]` | Stop the local proxy, then open an OpenVPN tunnel and install the `pf` kill switch (admin prompts) |
-| `us-proxy vpn status [--no-egress] [--json]` | Tunnel state, byte counters, and egress country (no admin prompt) |
-| `us-proxy vpn speedtest [--json]` | Measure egress latency and download speed |
-| `us-proxy vpn rotate [--country C] [--provider P] [--servers N] [--index I] [--json]` | Stop the tunnel and start it on the next servers |
-| `us-proxy vpn stop [--json]` | Stop the tunnel |
-| `us-proxy vpn countries [--provider P] [--json]` | Countries with active OpenVPN servers |
-| `./us-proxy-menu` | Launch the native macOS SwiftUI menu bar app |
-| `./macos/build-app.sh` | Build `macos/build/FreeVPN.app` |
-| `us-proxy mac on [--host H] [--port P] [--service S]` | Enable the macOS HTTP/HTTPS system proxy |
-| `us-proxy mac off [--service S]` | Disable the macOS HTTP/HTTPS system proxy |
-| `us-proxy mac status [--service S]` | Show the macOS system proxy settings |
-| `us-proxy tor start [--timeout S]` | Start Tor with the selected country's exit nodes |
-| `us-proxy tor stop` | Stop the Tor daemon started by `us-proxy` |
-| `us-proxy tor status` | Show Tor PID, SOCKS address and data directory |
-| `us-proxy --help` | Full command and flag listing |
-| `us-proxy --version` | Print the version |
+| `us-proxy vpn-watch [--interval S] [--max-failures N] [--once] [--json]` | Watch the macOS OpenVPN tunnel and auto-rotate on unexpected drops |
+| `us-proxy gateway [--host H] [--port P] [--data-dir DIR]` | Run the Linux WireGuard + OpenVPN + Quick Tunnel gateway and PWA |
+| `us-proxy gateway-admin [--url U] [--token T] devices\|history\|usage\|schedule\|favorites` | Manage a running Linux gateway remotely over HTTP |
+| `us-proxy doctor [--json] [--offline] [--strict]` | Check host binaries, helper, proxy, firewall, DNS, HTTPS, and clock skew |
+| `us-proxy leaktest [-c CC] [--proxy URL] [--json] [--strict]` | Run IPv4, IPv6, DNS, and WebRTC leak checks |
+| `us-proxy metrics [--format prometheus\|json]` | Print process metrics in Prometheus text or JSON format |
+| `us-proxy reputation list\|show\|forget [--json]` | Inspect or clear persisted per-relay reputation scores |
+| `us-proxy cache status\|clear [--json]` | Inspect or clear provider disk caches and circuit breakers |
+| `us-proxy config path\|init\|show\|get\|set\|unset\|edit` | Inspect and edit layered TOML configuration |
+| `us-proxy profile list\|show\|create\|delete\|use` | Manage named configuration profiles |
+| `us-proxy completion bash\|zsh\|fish [--prog NAME]` | Generate shell completion scripts dynamically |
 
-`--country` / `-c` selects the egress country (code or name, default `US`) and is
-accepted by `start`, `test`, `pool list`, `pool refresh`, `vpngate list`,
-`vpngate export`, `vpn list`, `vpn start`, `vpn status`, `vpn rotate` and
-`tor start`. Run `./us-proxy countries` to see the codes and aliases.
+## Architecture & extension points
 
-The proxy records its PID and bind address in `~/.us-proxy/proxy.state`, which
-`stop` and `status` read. Tor keeps its state under `~/.us-proxy/tor/`. The
-`vpn` tunnel keeps its profile, credentials, PID, log and last state under
-`~/.us-proxy/openvpn/`. `vpngate share` writes the profile it serves under
-`~/.us-proxy/share/`.
+New CLI commands drop into `us_proxy/commands/` (auto-registered via `register(subparsers)`), and new gateway API endpoints drop into `us_proxy/web_routes/` (auto-registered via `GET_ROUTES` / `POST_ROUTES`), keeping `cli.py` and `web_app.py` decoupled from feature modules.
+
+State locations:
+- `~/.config/us-proxy/config.toml`: user configuration and profiles
+- `~/.us-proxy/proxy.state`, `reputation.json`, `cache/`: local proxy state, relay reputation, and conditional provider caches
+- `~/.us-proxy/openvpn/`: tunnel profile, PID, log, `sessions.json`, and `favorites.json`
+- `~/.us-proxy/tor/` and `~/.us-proxy/share/`: Tor data dir and shared `.ovpn` files
+- `/data` (inside Docker): persistent WireGuard keys/peers, Quick Tunnel key, session history, usage, schedule, and favorites
 
 ## Security and privacy
 
-- **TLS stays end-to-end.** The proxy does not terminate TLS. For HTTPS it
-  opens a raw `CONNECT` tunnel, so certificates and traffic remain between
-  your client and the destination.
-- **Public proxies are untrusted.** Operators of free `pool` proxies can see
-  the destination hostnames you connect to, and can log or tamper with plain
-  HTTP. Never send credentials or sensitive data through the pool mode without
-  TLS, and do not treat a free proxy as anonymity.
-- **Tor is stronger but not magic.** Tor hides your IP from the destination,
-  but the exit node still sees plain-HTTP contents, and global adversaries may
-  correlate traffic. It is not a guarantee of anonymity.
-- **VPNGate profiles are run by volunteers.** They are useful for region
-  testing, not for privacy-critical work.
-- **The `vpn` tunnel is system-wide and runs OpenVPN as root.** It creates a
-  `tun` device and installs a `pf` kill switch, so it needs administrator
-  prompts, and it routes every app's traffic, not just the ones that honour a
-  proxy. DNS resolves inside the tunnel, and the kill switch refuses
-  **outbound** traffic that cannot use the tunnel (it is not an inbound
-  firewall); `./us-proxy vpn stop` restores both. If the tunnel process dies on
-  its own, traffic stays blocked until `vpn stop` runs — the rules are removed
-  by that command and by nothing else — and `vpn status` reports `Kill switch :
-  ON` even then, so the cause is visible.
-- **No accounts, no telemetry.** `us-proxy` talks only to the public endpoints
-  it needs: geolocation providers, VPNGate's CSV list, the public proxy lists,
-  and the local Tor daemon.
-- **Local-only by default.** The proxy binds `127.0.0.1`. Binding `0.0.0.0`
-  exposes an unauthenticated open proxy to your network — avoid it on shared
-  or untrusted networks.
-- **`vpngate share` is an unauthenticated one-file server.** It exposes the
-  profile (with the public `vpn`/`vpn` login embedded) to anyone who can reach
-  the URL on your network, for as long as it runs. Use `--once`, `--timeout`,
-  or Ctrl-C, and only on a network you trust. The profile itself carries no
-  account or private key of yours — every VPNGate relay uses the same shared
-  certificate and login.
+- **TLS stays end-to-end.** The forward proxy opens raw `CONNECT` tunnels without TLS interception.
+- **Public proxies and volunteer relays are untrusted.** Do not send unencrypted credentials over `pool` or volunteer VPNGate relays, and do not treat free public relays as strong anonymity.
+- **Hardened root execution.** On macOS, OpenVPN runs through `us-proxy-helper` (`v4`) with strict config sanitization and path/symlink validation, guarded by the `pf` outbound kill switch. On Linux, WireGuard `.conf` endpoint overrides are validated against injection and remote CLI exports use mode `0600`.
+- **Local-only by default.** `us-proxy start` binds `127.0.0.1`. If binding `0.0.0.0`, pair it with `--auth USER:PASS` (`US_PROXY_AUTH`). On the gateway, set `FREEVPN_TOKEN` whenever exposing port `8787` beyond a trusted LAN.
+- **No accounts, no telemetry.** Traffic goes only to the free relay/geo endpoints required for operation.
 
 ## Development
 
 ```bash
-make test          # Python test suite (pytest)
-make test-swift    # macOS Swift package build & tests
+make test          # Python test suite (900+ hermetic pytest tests)
+make test-swift    # macOS Swift package build & XCTest suite (100 tests)
 make smoke         # Gateway HTTP smoke test (/healthz, /sw.js, /metrics, /api/*)
+make build-app     # Build macos/build/FreeVPN.app
+make wheel         # Build a Python wheel via pyproject.toml
 ```
 
-The test suites are hermetic: all network access is mocked and no host network
-settings are changed.
+All Python and Swift test suites are hermetic: network calls are mocked and host firewall/DNS/proxy settings are never modified. CI runs automatically via [.github/workflows/ci.yml](.github/workflows/ci.yml).
