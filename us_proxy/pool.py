@@ -4,6 +4,12 @@ Public proxy lists are volatile: each source is fetched independently so one
 dead endpoint cannot take the pool down, results are deduplicated by
 ``(ip, port)`` and then validated over an HTTP ``CONNECT`` probe with a short
 timeout.  Only proxies that answered in time are kept.
+
+Each failure puts a proxy in an exponential backoff window (it sorts behind
+healthy proxies until the window ends) and ``max_failures`` evicts it.  An
+evicted proxy is also kept out of later refreshes for an exponentially growing
+penalty.  With a cache file attached, proxies that worked and active penalties
+survive a restart.
 """
 
 from __future__ import annotations
@@ -11,10 +17,12 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import geo
@@ -35,6 +43,8 @@ __all__ = [
     "fetch_geonode",
     "dedupe",
     "check_proxy",
+    "cache_file",
+    "read_cache",
 ]
 
 PROXYSCRAPE_TEMPLATE = (
@@ -50,6 +60,30 @@ GEONODE_TEMPLATE = (
 )
 PROBE_TARGET = ("example.com", 443)
 USER_AGENT = "us-proxy/1.0 (proxy pool)"
+CACHE_VERSION = 1
+CACHE_MAX_AGE = 6 * 3600.0
+BACKOFF_BASE = 2.0
+BACKOFF_MAX = 120.0
+PENALTY_BASE = 60.0
+PENALTY_MAX = 3600.0
+CACHE_SAVE_INTERVAL = 60.0
+
+
+def cache_file(state_dir: str | Path, country: str = "US") -> Path:
+    """Per-country pool cache path inside ``state_dir``."""
+    code = geo.normalize_country(country).lower()
+    return Path(state_dir).expanduser() / f"pool-cache-{code}.json"
+
+
+def read_cache(path: str | Path) -> Dict[str, Any]:
+    """Return the parsed cache file, or ``{}`` when absent or invalid."""
+    try:
+        data = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("version") != CACHE_VERSION:
+        return {}
+    return data
 
 
 def proxyscrape_url(country: str = "US") -> str:
@@ -75,6 +109,9 @@ class Proxy:
     source: str = ""
     latency: Optional[float] = None
     failures: int = 0
+    successes: int = 0
+    # ``time.monotonic()`` deadline of the current failure backoff window.
+    backoff_until: float = 0.0
 
     @property
     def key(self) -> Tuple[str, int]:
@@ -95,7 +132,11 @@ class Proxy:
             "source": self.source,
             "latency": self.latency,
             "failures": self.failures,
+            "successes": self.successes,
         }
+
+    def in_backoff(self, now: Optional[float] = None) -> bool:
+        return self.backoff_until > (time.monotonic() if now is None else now)
 
     def __str__(self) -> str:
         return self.address
@@ -311,6 +352,8 @@ class ProxyPool:
         max_failures: int = 3,
         country: str = "US",
         verify_country: Optional[bool] = None,
+        cache_path: Optional[str | Path] = None,
+        cache_max_age: float = CACHE_MAX_AGE,
     ) -> None:
         self.max_proxies = max(1, int(max_proxies))
         self.max_candidates = max(1, int(max_candidates))
@@ -354,6 +397,17 @@ class ProxyPool:
         self._lock = asyncio.Lock()
         self._ensure_lock = asyncio.Lock()
         self.last_errors: List[str] = []
+        # ``(host, port) -> (wall-clock until, strikes)`` for evicted proxies.
+        self._penalties: Dict[Tuple[str, int], Tuple[float, int]] = {}
+        self.backoff_base = BACKOFF_BASE
+        self.backoff_max = BACKOFF_MAX
+        self.penalty_base = PENALTY_BASE
+        self.penalty_max = PENALTY_MAX
+        self.cache_max_age = cache_max_age
+        self.cache_path: Optional[Path] = None
+        self._last_save: float = 0.0
+        if cache_path is not None:
+            self.attach_cache(cache_path)
 
     # -- inspection -------------------------------------------------------
 
@@ -373,35 +427,189 @@ class ProxyPool:
         return proxy
 
     def candidates(self, limit: int = 5) -> List[Proxy]:
-        """Return up to ``limit`` live proxies for upstream failover."""
+        """Return up to ``limit`` live proxies for upstream failover.
+
+        Proxies inside a backoff window sort last, so they are only offered
+        when there are not enough healthy ones.
+        """
         return self._live()[: max(0, limit)]
 
-    def mark_failed(self, proxy: Proxy | str | Tuple[str, int]) -> None:
-        """Record one failure, evicting only after ``max_failures``."""
+    def _find(self, proxy: Proxy | str | Tuple[str, int]) -> Optional[Proxy]:
         key = _proxy_key(proxy)
         if key is None:
-            return
-        candidate = next(
-            (live for live in self._proxies if live.key == key), None
-        )
+            return None
+        return next((live for live in self._proxies if live.key == key), None)
+
+    def mark_failed(self, proxy: Proxy | str | Tuple[str, int]) -> None:
+        """Record one failure, evicting only after ``max_failures``.
+
+        Every failure opens a backoff window of ``backoff_base * 2**(n-1)``
+        seconds (capped at ``backoff_max``) during which the proxy sorts
+        behind healthy ones.  Eviction adds a refresh penalty that doubles
+        with each eviction, so a flapping proxy is re-admitted ever later.
+        """
+        candidate = self._find(proxy)
         if candidate is None:
             # Stale report (the proxy already left the pool): nothing to do.
             return
+        key = candidate.key
         candidate.failures += 1
+        delay = min(self.backoff_max, self.backoff_base * 2 ** (candidate.failures - 1))
+        candidate.backoff_until = time.monotonic() + delay
         if candidate.failures < self.max_failures:
             return
         self._dead.add(key)
         self._proxies = [live for live in self._proxies if live.key != key]
+        _, strikes = self._penalties.get(key, (0.0, 0))
+        strikes += 1
+        penalty = min(self.penalty_max, self.penalty_base * 2 ** (strikes - 1))
+        self._penalties[key] = (time.time() + penalty, strikes)
+        self._maybe_save()
+
+    def mark_success(self, proxy: Proxy | str | Tuple[str, int]) -> None:
+        """Reset the failure count and backoff of a proxy that just worked."""
+        candidate = self._find(proxy)
+        if candidate is None:
+            return
+        candidate.failures = 0
+        candidate.backoff_until = 0.0
+        candidate.successes += 1
+        self._penalties.pop(candidate.key, None)
+        self._maybe_save()
+
+    def penalized(self, proxy: Proxy | str | Tuple[str, int]) -> bool:
+        key = _proxy_key(proxy)
+        entry = self._penalties.get(key) if key is not None else None
+        return bool(entry and entry[0] > time.time())
+
+    def health(self) -> List[Dict[str, Any]]:
+        """Per-proxy health rows (live proxies, best first)."""
+        now = time.monotonic()
+        rows = []
+        for proxy in self._live():
+            row = proxy.to_dict()
+            row["backoff"] = round(max(0.0, proxy.backoff_until - now), 1)
+            rows.append(row)
+        return rows
 
     def _live(self) -> List[Proxy]:
+        now = time.monotonic()
         live = [proxy for proxy in self._proxies if proxy.key not in self._dead]
         live.sort(
             key=lambda proxy: (
+                proxy.in_backoff(now),
                 proxy.failures,
                 proxy.latency if proxy.latency is not None else 99.0,
             )
         )
         return live
+
+    # -- persistence ------------------------------------------------------
+
+    def attach_cache(self, path: str | Path, load: bool = True) -> int:
+        """Use ``path`` as the cache file; load it when ``load`` (returns count)."""
+        self.cache_path = Path(path).expanduser()
+        return self.load_cache() if load else 0
+
+    def load_cache(self) -> int:
+        """Load cached proxies (if the pool is empty) and active penalties."""
+        if self.cache_path is None:
+            return 0
+        data = read_cache(self.cache_path)
+        if not data or str(data.get("country", "")).upper() != self.country:
+            return 0
+        now = time.time()
+        penalties = data.get("penalties")
+        if isinstance(penalties, dict):
+            for address, entry in penalties.items():
+                key = _proxy_key(str(address))
+                if key is None or not isinstance(entry, dict):
+                    continue
+                try:
+                    until = float(entry.get("until", 0))
+                    strikes = int(entry.get("strikes", 1))
+                except (TypeError, ValueError):
+                    continue
+                if until > now:
+                    self._penalties[key] = (until, max(1, strikes))
+        try:
+            saved_at = float(data.get("saved_at", 0))
+        except (TypeError, ValueError):
+            saved_at = 0.0
+        rows = data.get("proxies")
+        if self._proxies or now - saved_at > self.cache_max_age or not isinstance(rows, list):
+            return 0
+        loaded: List[Proxy] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            proxy = parse_proxy_line(f"{row.get('host', '')}:{row.get('port', '')}", "cache")
+            if proxy is None or self.penalized(proxy):
+                continue
+            latency = row.get("latency")
+            proxy.latency = float(latency) if isinstance(latency, (int, float)) else None
+            successes = row.get("successes")
+            proxy.successes = int(successes) if isinstance(successes, int) else 0
+            loaded.append(proxy)
+        self._proxies = dedupe(loaded)[: self.max_proxies]
+        self._index = 0
+        return len(self._proxies)
+
+    def save_cache(self) -> bool:
+        """Atomically write live proxies and active penalties to the cache."""
+        if self.cache_path is None:
+            return False
+        now = time.time()
+        payload = {
+            "version": CACHE_VERSION,
+            "country": self.country,
+            "saved_at": round(now, 3),
+            "proxies": [
+                {
+                    "host": proxy.host,
+                    "port": proxy.port,
+                    "source": proxy.source,
+                    "latency": proxy.latency,
+                    "successes": proxy.successes,
+                }
+                for proxy in self._live()
+                if proxy.failures < self.max_failures
+            ],
+            "penalties": {
+                f"{host}:{port}": {"until": round(until, 3), "strikes": strikes}
+                for (host, port), (until, strikes) in self._penalties.items()
+                if until > now
+            },
+        }
+        temporary = self.cache_path.with_name(self.cache_path.name + ".tmp")
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(temporary, self.cache_path)
+        except OSError:
+            return False
+        self._last_save = time.monotonic()
+        return True
+
+    def _maybe_save(self) -> None:
+        if self.cache_path is None:
+            return
+        if time.monotonic() - self._last_save >= CACHE_SAVE_INTERVAL:
+            self.save_cache()
+
+    async def revalidate(self) -> int:
+        """Re-probe the current proxies (e.g. loaded from cache); drop dead ones."""
+        current = list(self._proxies)
+        if not current:
+            return 0
+        semaphore = asyncio.Semaphore(self.concurrency)
+        checked = await asyncio.gather(
+            *(self._check(proxy, semaphore) for proxy in current)
+        )
+        dead = {proxy.key for proxy, ok in zip(current, checked) if ok is None}
+        self._proxies = [proxy for proxy in self._proxies if proxy.key not in dead]
+        self._index = 0
+        return len(self._proxies)
 
     # -- refresh ----------------------------------------------------------
 
@@ -430,7 +638,18 @@ class ProxyPool:
                     collected.extend(result)
             self.last_errors = errors
 
-            candidates = dedupe(collected)[:candidate_limit]
+            # Proxies that already carried traffic are re-validated first, even
+            # when the public lists dropped them; penalised ones sit out.
+            retained = [
+                Proxy(proxy.host, proxy.port, proxy.source, successes=proxy.successes)
+                for proxy in self._proxies
+                if proxy.successes > 0 or proxy.source == "cache"
+            ]
+            candidates = [
+                proxy
+                for proxy in dedupe(retained + collected)
+                if not self.penalized(proxy)
+            ][:candidate_limit]
             self._dead.clear()
             semaphore = asyncio.Semaphore(self.concurrency)
             checked = await asyncio.gather(
@@ -445,6 +664,8 @@ class ProxyPool:
             self._proxies = alive[:limit]
             self._index = 0
             self._last_refresh = time.monotonic()
+            if self._proxies:
+                self.save_cache()
             return len(self._proxies)
 
     async def _check(
