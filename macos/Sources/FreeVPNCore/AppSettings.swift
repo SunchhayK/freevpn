@@ -122,3 +122,23 @@ public final class AppSettings: ObservableObject {
         defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
     }
 }
+
+/// App version read from the bundle's `Info.plist`, with a compile-time fallback
+/// for `swift run`, unit tests, and SwiftUI previews.
+public enum AppVersion {
+    public static let fallback = "3.0.1"
+
+    public static func current(in bundle: Bundle = .main) -> String {
+        if let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return fallback
+    }
+
+    public static var display: String {
+        "v\(current())"
+    }
+}

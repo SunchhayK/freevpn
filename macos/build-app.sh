@@ -24,7 +24,10 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp -f "${BIN_PATH}" "${MACOS_DIR}/FreeVPNMenu"
 chmod +x "${MACOS_DIR}/FreeVPNMenu"
 
-cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
+APP_VERSION="$(python3 -c 'import re, pathlib; m = re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("../us_proxy/__init__.py").read_text()); print(m.group(1) if m else "3.0.1")' 2>/dev/null || echo "3.0.1")"
+BUILD_NUMBER="$(git -C "${SCRIPT_DIR}/.." rev-list --count HEAD 2>/dev/null || echo "1")"
+
+cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -44,9 +47,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.7.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -58,4 +61,4 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --sign - "${APP_BUNDLE}"
-echo "Built ${APP_BUNDLE}"
+echo "Built ${APP_BUNDLE} (v${APP_VERSION}, build ${BUILD_NUMBER})"
