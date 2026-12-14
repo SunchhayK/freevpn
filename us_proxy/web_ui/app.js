@@ -1888,9 +1888,8 @@
 
   // Step 1 of the no-app flow: warm the VPN up, then let Safari download the
   // profile (a plain navigation: iOS ignores fetch() downloads of profiles).
-  // After the download, step 2 ("Open Settings") becomes the primary button.
-  // App-prefs: makes Safari ask "Open this page in Settings?"; Settings then
-  // lists "Profile Downloaded" at the top (no public link goes further).
+  // After the download, the Settings steps are highlighted. There is no
+  // "Open Settings" link: iOS 27 Safari refuses App-prefs: URLs.
   function renderRelayDownload() {
     const started = state.relayDownload.at > 0;
     const left = started ? state.relayDownload.at + PROFILE_PENDING_MS - Date.now() : 0;
@@ -1899,8 +1898,6 @@
     $("installRelayBtn").classList.toggle("primary-btn", !live);
     $("installRelayBtn").classList.toggle("secondary-btn", live);
     $("installRelayBtn").textContent = t(started ? "relay.downloadAgain" : "relay.install");
-    $("openSettingsBtn").classList.toggle("primary-btn", live);
-    $("openSettingsBtn").classList.toggle("secondary-btn", !live);
     $("macSettingsBtn").hidden = !started;
     const expiry = $("relayExpiry");
     expiry.hidden = !started || state.protection.verified;

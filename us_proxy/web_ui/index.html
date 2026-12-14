@@ -228,11 +228,14 @@
           <h3 class="guide-title" id="relayTitle"><span data-i18n="relay.title">No app needed</span> <span class="relay-badge" data-i18n="relay.badge">Recommended</span></h3>
           <div class="step-title"><span class="step-num">1</span><span data-i18n="relay.step1">Install the FreeVPN profile</span></div>
           <a class="primary-btn import-btn" id="installRelayBtn" href="#" data-i18n="relay.install">Install FreeVPN Profile (No App)</a>
-          <div class="step-title"><span class="step-num">2</span><span data-i18n="relay.step2">Open Settings and tap Install</span></div>
-          <!-- Safari asks "Open this page in Settings?"; iOS lists the pending
-               profile as "Profile Downloaded" at the top of Settings. -->
-          <a class="secondary-btn import-btn settings-btn" id="openSettingsBtn" href="App-prefs:root=General&amp;path=ManagedConfigurationList" data-i18n="relay.openSettings">Open Settings</a>
-          <p class="guide-note" data-i18n="relay.step2Hint">Tap Allow, then Close. In Settings, tap Profile Downloaded at the top, then Install.</p>
+          <div class="step-title"><span class="step-num">2</span><span data-i18n="relay.step2">Install it in the Settings app</span></div>
+          <!-- No link: iOS 27 Safari refuses Settings deep links ("failed to open
+               settings"), so the steps say where to go instead. -->
+          <ol class="settings-steps" id="settingsSteps">
+            <li data-i18n="relay.howAllow">Tap Allow, then Close.</li>
+            <li data-i18n="relay.howOpen">Go to your Home Screen and open the Settings app.</li>
+            <li data-i18n="relay.howInstall">Tap Profile Downloaded near the top, then Install.</li>
+          </ol>
           <p class="guide-note relay-expiry" id="relayExpiry" aria-live="polite" hidden></p>
           <p class="guide-note" data-i18n="relay.manageHint">Turn it on or off anytime in Settings → General → VPN &amp; Device Management.</p>
           <div class="relay-verify" id="relayVerify" role="status" aria-live="polite">

@@ -2264,8 +2264,20 @@ kbd {
   letter-spacing: 0.02em;
 }
 .relay-guide .step-title + .import-btn { margin-bottom: 14px; }
-.relay-guide .settings-btn { margin-top: 2px; }
-.relay-guide.downloaded .settings-btn { animation: settings-nudge 1.6s ease-in-out 3; }
+.settings-steps {
+  margin: 2px 0 10px;
+  padding: 10px 12px 10px 30px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 12px;
+  font-size: 14px;
+  line-height: 1.45;
+}
+.settings-steps li + li { margin-top: 4px; }
+.relay-guide.downloaded .settings-steps {
+  border-color: var(--emerald);
+  font-weight: 600;
+  animation: settings-nudge 1.6s ease-in-out 3;
+}
 @keyframes settings-nudge {
   0%, 100% { box-shadow: 0 0 0 0 var(--tint-emerald); }
   50% { box-shadow: 0 0 0 8px var(--tint-emerald); }
@@ -2274,7 +2286,7 @@ kbd {
 .relay-expiry { color: var(--amber); font-weight: 600; }
 .mac-relay #macSettingsBtn { margin-left: 8px; }
 @media (prefers-reduced-motion: reduce) {
-  .relay-guide.downloaded .settings-btn { animation: none; }
+  .relay-guide.downloaded .settings-steps { animation: none; }
 }
 .relay-verify {
   display: flex;

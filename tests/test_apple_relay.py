@@ -585,7 +585,7 @@ class TestRelayUi(unittest.TestCase):
         for elem_id in (
             "guideRelay", "installRelayBtn", "relayVerify", "relayVerifyText",
             "relayRecheckBtn", "hiddifyAlt", "macRelay", "macRelayBtn",
-            "openSettingsBtn", "relayExpiry", "macSettingsBtn",
+            "relayExpiry", "macSettingsBtn",
         ):
             with self.subTest(id=elem_id):
                 self.assertEqual(self.html.count(f'id="{elem_id}"'), 1)
@@ -599,7 +599,9 @@ class TestRelayUi(unittest.TestCase):
         self.assertIn("Install FreeVPN Profile (No App)", self.html)
         self.assertIn("Prefer an app or need UDP? Use Hiddify", self.html)
         self.assertIn("Use on this Mac (No App)", self.html)
-        self.assertIn("Tap Allow, then Close. In Settings, tap Profile Downloaded at the top, then Install.", self.html)
+        self.assertIn("Tap Allow, then Close.", self.html)
+        self.assertIn("open the Settings app", self.html)
+        self.assertIn("Tap Profile Downloaded near the top, then Install.", self.html)
 
     def test_i18n_keys(self):
         keys = _english_keys()
@@ -621,10 +623,11 @@ class TestRelayUi(unittest.TestCase):
         self.assertIn("preparePhone()", install[:600])
 
     def test_settings_deep_links(self):
-        # Verified in the iOS 18.4 simulator: Safari asks "Open this page in
-        # Settings?" and lands on the Settings root, where iOS lists the
-        # pending "Profile Downloaded" row.
-        self.assertIn('id="openSettingsBtn" href="App-prefs:root=General&amp;path=ManagedConfigurationList"', self.html)
+        # iOS 27 Safari refuses App-prefs: links ("failed to open settings"),
+        # so the iPhone steps are plain text. macOS Safari still opens
+        # x-apple.systempreferences: links.
+        self.assertNotIn("App-prefs:", self.html)
+        self.assertIn('id="settingsSteps"', self.html)
         self.assertIn('href="x-apple.systempreferences:com.apple.Profiles-Settings.extension"', self.html)
         self.assertIn("PROFILE_PENDING_MS = 8 * 60 * 1000", self.js)
         install = self.js[self.js.index('["installRelayBtn", "macRelayBtn"]'):]
