@@ -319,6 +319,23 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertFalse(store.cancelRequested)
     }
 
+    func testSpeedTestResultClearsWhenTheTunnelChanges() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await store.connect(countryCode: "US")
+        await store.runSpeedTest()
+        XCTAssertNotNil(store.speedTestResult)
+
+        await store.connect(countryCode: "JP")
+        XCTAssertNil(store.speedTestResult, "a result measured through the US tunnel must not survive a switch to JP")
+
+        await store.runSpeedTest()
+        XCTAssertNotNil(store.speedTestResult)
+        await store.rotate()
+        XCTAssertNil(store.speedTestResult, "rotating replaces the tunnel, so the result goes too")
+    }
+
     func testCancelDuringSwitchCountsAsUserDisconnectNotDrop() async {
         let cli = MockCLIExecutor()
         let notifier = RecordingNotifier()

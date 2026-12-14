@@ -33,7 +33,7 @@ public struct FreeVPNPalette: Sendable {
                 textMuted: Color(red: 0.333, green: 0.384, blue: 0.459),        // #556275 (4.6:1 on hover tint)
                 emerald: Color(red: 0.016, green: 0.471, blue: 0.341),          // #047857 (5.5:1 on white)
                 cyan: Color(red: 0.012, green: 0.412, blue: 0.631),             // #0369A1
-                amber: Color(red: 0.706, green: 0.325, blue: 0.035),            // #B45309
+                amber: Color(red: 0.659, green: 0.282, blue: 0.039),            // #A8480A (5.0:1 on its own tint)
                 slate: Color(red: 0.392, green: 0.455, blue: 0.545),            // #64748B
                 danger: Color(red: 0.863, green: 0.149, blue: 0.149),           // #DC2626
                 buttonFill: Color(red: 0.016, green: 0.471, blue: 0.341),       // #047857

@@ -60,7 +60,7 @@ public struct HeaderView: View {
         Button(speedTestTitle) {
             Task { await store.runSpeedTest() }
         }
-        .disabled(store.isRunningSpeedTest)
+        .disabled(store.isRunningSpeedTest || store.phase.isTransitioning)
 
         Button("Refresh Servers") {
             Task { await store.refreshAll() }
@@ -109,7 +109,7 @@ public struct HeaderView: View {
         if store.isRunningSpeedTest {
             return "Testing Speed…"
         }
-        if let result = store.speedTestResult {
+        if let result = store.speedTestResult, !store.phase.isTransitioning {
             return String(format: "Run Speed Test (last %.0f Mbps)", result.downloadMbps)
         }
         return "Run Speed Test"

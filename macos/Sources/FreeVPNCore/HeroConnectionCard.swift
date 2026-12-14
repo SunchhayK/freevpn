@@ -140,6 +140,18 @@ public struct HeroConnectionCard: View {
                             .padding(.top, 3)
                             .help("The firewall blocks all traffic if the VPN drops. Change this in Settings.")
                     }
+                    if switching {
+                        // The one thing that matters mid-switch: is traffic exposed right now?
+                        Label(store.killSwitchEnabled ? "Traffic blocked" : "Briefly exposed",
+                              systemImage: store.killSwitchEnabled ? "lock.fill" : "lock.open.fill")
+                            .labelStyle(.titleAndIcon)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(store.killSwitchEnabled ? palette.emerald : palette.amber)
+                            .padding(.top, 3)
+                            .help(store.killSwitchEnabled
+                                  ? "The kill switch blocks all traffic until the new tunnel is up."
+                                  : "The kill switch is off, so traffic can leave unprotected until the new tunnel is up.")
+                    }
                 }
                 HStack(spacing: 5) {
                     if (running || transitioning) && !runningOffline {
@@ -190,7 +202,11 @@ public struct HeroConnectionCard: View {
         if reconnectPending { return "Give up on reconnecting automatically" }
         if offline { return "Reconnect to a network first" }
         if canCancel { return "Stop connecting. You stay unprotected." }
-        if switching { return "Finishing the switch; your traffic stays inside the VPN" }
+        if switching {
+            return store.killSwitchEnabled
+                ? "Finishing the switch. The kill switch blocks traffic until the new tunnel is up."
+                : "Finishing the switch. Traffic is unprotected until the new tunnel is up."
+        }
         if running { return "Disconnect VPN" }
         return "Connect through the fastest server in \(store.activeCountryDisplayName)"
     }
@@ -200,20 +216,20 @@ public struct HeroConnectionCard: View {
     /// Quiet (secondary) look for everything that is not the one primary action.
     private var quietButton: Bool { canCancel || reconnectPending || offline || running }
 
+    /// Every disabled wait (offline, switching, disconnecting) shares one look.
+    private var waiting: Bool { offline || (transitioning && !canCancel) }
+
     private var buttonForeground: Color {
-        if offline { return palette.textMuted }
-        if transitioning && !canCancel { return palette.amber }
+        if waiting { return palette.textMuted }
         return quietButton ? palette.textPrimary : .white
     }
 
     private var buttonBackground: Color {
-        if transitioning && !canCancel { return palette.amber.opacity(0.14) }
-        return quietButton ? palette.cardElevated : palette.buttonFill
+        quietButton || waiting ? palette.cardElevated : palette.buttonFill
     }
 
     private var buttonBorder: Color {
-        if transitioning && !canCancel { return palette.amber.opacity(0.4) }
-        return quietButton ? palette.textMuted.opacity(0.35) : Color.clear
+        quietButton || waiting ? palette.textMuted.opacity(0.35) : Color.clear
     }
 
     private var actionRow: some View {
@@ -255,7 +271,7 @@ public struct HeroConnectionCard: View {
                 } label: {
                     Image(systemName: "arrow.triangle.2.circlepath")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(palette.textPrimary)
+                        .foregroundColor(store.networkOnline ? palette.textPrimary : palette.textMuted)
                         .frame(width: 38, height: 38)
                         .background(palette.cardElevated)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -266,9 +282,11 @@ public struct HeroConnectionCard: View {
                         .contentShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
-                .disabled(transitioning)
+                .disabled(transitioning || !store.networkOnline)
                 .accessibilityLabel("Switch server")
-                .help(store.status.autoProvider ? "Switch to the next fastest server" : "Switch to a new server")
+                .help(!store.networkOnline
+                      ? "No internet. Switching needs a network."
+                      : (store.status.autoProvider ? "Switch to the next fastest server" : "Switch to a new server"))
             }
         }
     }

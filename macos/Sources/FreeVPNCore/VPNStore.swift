@@ -697,13 +697,18 @@ public final class VPNStore: ObservableObject {
     }
 
     public func runSpeedTest() async {
-        guard !isRunningSpeedTest else { return }
+        guard !isRunningSpeedTest, !phase.isTransitioning else { return }
         isRunningSpeedTest = true
         lastError = nil
         defer { isRunningSpeedTest = false }
+        // Remember which tunnel we measured; a result for a tunnel that is
+        // gone by the time it arrives is dropped.
+        let measuredPid = status.pid
+        let measuredRunning = status.running
 
         do {
             let response = try await cli.runJSON(["vpn", "speedtest", "--json"], as: SpeedTestResponse.self)
+            guard status.pid == measuredPid, status.running == measuredRunning, !phase.isTransitioning else { return }
             if response.ok {
                 speedTestResult = response
             } else if let err = response.error {

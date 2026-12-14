@@ -206,11 +206,14 @@ private struct CountryRowView: View {
 
     /// Connected here, but mid-switch to somewhere else.
     private var isLeaving: Bool { isConnectedCountry && store.phase == .connecting && !isConnectingTarget }
+    /// Connected here and switching provider or server within this country.
+    private var isSwitchingHere: Bool { isConnectedCountry && store.phase == .connecting && isConnectingTarget }
     private var isConnectedOffline: Bool { isConnectedCountry && !store.networkOnline }
     /// Row accent: emerald when the tunnel here is healthy, amber when not.
-    private var accent: Color { isLeaving || isConnectedOffline ? palette.amber : palette.emerald }
+    private var accent: Color { isLeaving || isSwitchingHere || isConnectedOffline ? palette.amber : palette.emerald }
     private var statusSymbol: String {
         if isLeaving { return "arrow.right.circle.fill" }
+        if isSwitchingHere { return "arrow.triangle.2.circlepath" }
         if isConnectedOffline { return "wifi.slash" }
         return "checkmark.circle.fill"
     }
@@ -221,6 +224,9 @@ private struct CountryRowView: View {
         }
         if isLeaving {
             return "Leaving…"
+        }
+        if isSwitchingHere {
+            return "Switching…"
         }
         if isConnectedCountry {
             return store.networkOnline ? "Connected" : "Connected · offline"
