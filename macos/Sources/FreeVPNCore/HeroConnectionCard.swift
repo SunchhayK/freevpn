@@ -3,7 +3,7 @@ import SwiftUI
 /// The one card that answers "am I protected?" and holds the main action.
 ///
 /// Top: a status ring, the state in plain words, and where you exit. Below:
-/// one full-width button (plus a small rotate button while connected) and,
+/// one full-width button (plus a New Server button while connected) and,
 /// while connected, a single line with speeds and the copyable VPN IP.
 public struct HeroConnectionCard: View {
     @ObservedObject public var store: VPNStore
@@ -42,23 +42,26 @@ public struct HeroConnectionCard: View {
 
     private var stateColor: Color {
         if offline { return palette.textMuted }
-        if transitioning || runningOffline || blockedByKillSwitch { return palette.amber }
+        if transitioning || runningOffline || blockedByKillSwitch || reconnectPending { return palette.amber }
         return running ? palette.emerald : palette.textMuted
     }
 
     private var stateSymbol: String {
         if offline || runningOffline { return "wifi.slash" }
         if transitioning { return "shield.lefthalf.filled" }
+        if reconnectPending { return "arrow.triangle.2.circlepath" }
         if blockedByKillSwitch { return "lock.shield.fill" }
         return running ? "lock.shield.fill" : "shield.slash.fill"
     }
 
     private var title: String {
         if offline || runningOffline { return "No internet" }
+        // The retry is the live state; the kill switch becomes the badge beside it.
+        if reconnectPending { return "Reconnecting…" }
         if blockedByKillSwitch { return "Internet blocked" }
         switch store.phase {
         case .connected: return "Protected"
-        case .connecting: return switching ? "Switching…" : "Connecting…"
+        case .connecting: return switching ? "Switching…" : (store.reconnectState.isActive ? "Reconnecting…" : "Connecting…")
         case .rotating: return "Switching server…"
         case .disconnecting: return "Disconnecting…"
         case .disconnected: return running ? "Protected" : "Not protected"
@@ -99,6 +102,26 @@ public struct HeroConnectionCard: View {
             return "Kill switch is on until you connect"
         }
         return "Your IP address and location are visible"
+    }
+
+    /// What the kill-switch banner says depends on what the user can do right now:
+    /// rows are locked offline and mid-attempt, so "pick another country" only
+    /// appears while the countdown is running on a live network.
+    private var killSwitchAlertMessage: String {
+        if reconnectFailureShown {
+            return store.reconnectState.shortMessage(naming: store.countryName(for:))
+                + ". Try another country, or restore the network unprotected."
+        }
+        if store.reconnectState.isActive {
+            if offline {
+                return "Restore Network stops waiting and goes online unprotected."
+            }
+            if transitioning {
+                return "Reconnecting now. Restore Network stops it and goes online unprotected."
+            }
+            return "Pick another country to switch now, or restore the network unprotected."
+        }
+        return "Connect to go online safely, or restore the network unprotected."
     }
 
     /// The failure banner above already says what went wrong; a second red
@@ -147,7 +170,7 @@ public struct HeroConnectionCard: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12)
                 // The border follows the ring: amber for every waiting state, emerald when protected.
-                .stroke(running || transitioning || blockedByKillSwitch ? stateColor.opacity(0.35) : palette.hairline, lineWidth: 1)
+                .stroke(running || transitioning || blockedByKillSwitch || (reconnectPending && !offline) ? stateColor.opacity(0.35) : palette.hairline, lineWidth: 1)
         )
     }
 
@@ -160,7 +183,7 @@ public struct HeroConnectionCard: View {
                     .fill(stateColor.opacity(running || transitioning ? 0.16 : 0.12))
                 Circle()
                     .stroke(stateColor.opacity(0.45), lineWidth: 1.5)
-                if transitioning && !reduceMotion {
+                if (transitioning || (reconnectPending && !offline)) && !reduceMotion {
                     SpinnerArc(color: palette.amber, lineWidth: 2.5)
                         .frame(width: 20, height: 20)
                 } else {
@@ -181,6 +204,10 @@ public struct HeroConnectionCard: View {
                     if running && killSwitchOn && !transitioning {
                         badge("Kill switch on", symbol: "lock.fill", tint: palette.emerald)
                             .help("The firewall blocks all traffic if the VPN drops. Change this in Settings.")
+                    }
+                    if reconnectPending && store.status.killSwitchBlocked {
+                        badge("Internet blocked", symbol: "lock.fill", tint: palette.amber)
+                            .help("The kill switch holds all traffic until the VPN is back.")
                     }
                     if switching {
                         // The one thing that matters mid-switch: is traffic exposed right now?
@@ -232,9 +259,11 @@ public struct HeroConnectionCard: View {
     private var primaryTitle: String {
         switch store.phase {
         case .connecting:
-            if switching { return "One moment…" }
+            // Locked for the first 20 s of a switch; the same button unlocks when it drags on.
+            if switching { return "Disconnect" }
             return store.cancelRequested ? "Cancelling…" : "Cancel"
-        case .rotating, .disconnecting: return "One moment…"
+        case .rotating: return "Disconnect"
+        case .disconnecting: return "Disconnecting…"
         case .connected: return "Disconnect"
         case .disconnected:
             if running { return "Disconnect" }
@@ -250,6 +279,7 @@ public struct HeroConnectionCard: View {
 
     /// VoiceOver reads the flag emoji's name otherwise ("flag: United States").
     private var primaryAccessibilityLabel: String {
+        if replacingTunnel { return "Disconnect, available if the switch takes longer than 20 seconds" }
         if store.phase == .disconnected && !running && !reconnectPending {
             if !(store.lastError ?? "").isEmpty && !store.cliUnavailable { return "Retry \(store.activeCountryDisplayName)" }
             return "Connect to \(store.activeCountryDisplayName)"
@@ -262,10 +292,12 @@ public struct HeroConnectionCard: View {
         if offline { return "Reconnect to a network first" }
         if store.cliUnavailable && !running { return "FreeVPN cannot find its command line tool yet" }
         if canCancel { return "Stop connecting. You stay unprotected." }
-        if switching {
-            return store.killSwitchEnabled
+        if store.phase == .disconnecting { return "Stopping the tunnel and restoring your normal connection." }
+        if replacingTunnel {
+            return (store.killSwitchEnabled
                 ? "Finishing the switch. The kill switch blocks traffic until the new tunnel is up."
-                : "Finishing the switch. Traffic is unprotected until the new tunnel is up."
+                : "Finishing the switch. Traffic is unprotected until the new tunnel is up.")
+                + " Disconnect unlocks if it takes longer than 20 s."
         }
         if running { return "Disconnect VPN" }
         return "Connect through the fastest server in \(store.activeCountryDisplayName)"
@@ -280,7 +312,7 @@ public struct HeroConnectionCard: View {
     private var waiting: Bool { offline || (transitioning && !canCancel) || (store.cliUnavailable && !running) }
 
     private var buttonForeground: Color {
-        if waiting { return palette.textMuted }
+        if waiting { return palette.textPrimary }  // .disabled() dims once; a muted colour on top fell under 3:1
         return quietButton ? palette.textPrimary : .white
     }
 
@@ -324,6 +356,10 @@ public struct HeroConnectionCard: View {
                     if (!transitioning && !reconnectPending) || switchStuck {
                         Image(systemName: !switchStuck && primaryTitle.hasPrefix("Retry") ? "arrow.clockwise" : "power")
                             .font(.system(size: 13, weight: .bold))
+                    } else if replacingTunnel {
+                        // Locked, not broken: the lock swaps for the power glyph when it unlocks.
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 13, weight: .bold))
                     }
                     Text(switchStuck ? "Disconnect" : primaryTitle)
                         .font(.system(size: 14, weight: .semibold))
@@ -333,6 +369,7 @@ public struct HeroConnectionCard: View {
                 .frame(height: 38)
                 .foregroundColor(switchStuck ? palette.textPrimary : buttonForeground)
                 .saturation(waiting && !switchStuck ? 0 : 1)  // greys the flag emoji with the text
+                .opacity(waiting && !switchStuck ? 0.6 : 1)   // the one dim pass for a locked button
                 .background(switchStuck ? palette.cardElevated : buttonBackground)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(
@@ -346,28 +383,33 @@ public struct HeroConnectionCard: View {
             .accessibilityLabel(switchStuck ? "Disconnect" : primaryAccessibilityLabel)
             .help(switchStuck ? "Stop waiting for the switch and disconnect" : helpText)
 
-            if running && !transitioning {
+            // An unlabeled icon read as "refresh"; the label says what it does.
+            // Offline it hides outright instead of sitting there greyed out.
+            if running && !transitioning && store.networkOnline {
                 Button {
                     Task { await store.rotate() }
                 } label: {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(store.networkOnline ? palette.textPrimary : palette.textMuted)
-                        .frame(width: 38, height: 38)
-                        .background(palette.cardElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(palette.textMuted.opacity(0.35), lineWidth: 1)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 8))
+                    HStack(spacing: 7) {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 13, weight: .bold))
+                        Text("New Server")
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(palette.textPrimary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 38)
+                    .background(palette.cardElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(palette.textMuted.opacity(0.35), lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
-                .disabled(transitioning || !store.networkOnline)
-                .accessibilityLabel("Switch server")
-                .help(!store.networkOnline
-                      ? "No internet. Switching needs a network."
-                      : (store.status.autoProvider ? "Switch to the next fastest server" : "Switch to a new server"))
+                .accessibilityLabel("New server")
+                .help(store.status.autoProvider ? "Switch to the next fastest server" : "Switch to a new server in \(store.activeCountryDisplayName)")
             }
         }
     }
@@ -413,7 +455,9 @@ public struct HeroConnectionCard: View {
     @ViewBuilder
     private var alerts: some View {
         // Auto-reconnect progress lives with the other alerts, inside the card.
-        StatusBannerView(store: store, palette: palette)
+        if !store.status.killSwitchBlocked {
+            StatusBannerView(store: store, palette: palette)
+        }
 
         if store.phase == .connecting || store.phase == .rotating {
             // Ticks once a second only while a connect or switch is in flight.
@@ -438,10 +482,10 @@ public struct HeroConnectionCard: View {
         if let dropped = store.droppedWithoutHelper, !running, !transitioning {
             InlineAlert(
                 symbol: "bolt.shield.fill",
-                message: "VPN dropped. Turn on One\u{2011}Click Connect to reconnect automatically.",
+                message: "VPN dropped. Set up One\u{2011}Click Connect (your password once) so FreeVPN can reconnect by itself.",
                 tint: palette.amber,
                 palette: palette,
-                actionTitle: store.isConfiguringHelper ? "Setting up…" : "Turn On",
+                actionTitle: store.isConfiguringHelper ? "Setting up…" : "Set Up…",
                 action: { Task { await store.enableOneClick() } },
                 onDismiss: { store.dismissDroppedWithoutHelper() },
                 actionDisabled: store.isConfiguringHelper
@@ -450,11 +494,11 @@ public struct HeroConnectionCard: View {
         }
 
         if store.status.killSwitchBlocked {
+            // After a failed reconnect the failure and the way out share one banner;
+            // two stacked boxes pushed the country list off the bottom of the card.
             InlineAlert(
                 symbol: "exclamationmark.triangle.fill",
-                message: reconnectPending
-                    ? "Restore Network stops reconnecting and goes online unprotected."
-                    : "Connect to go online safely, or restore the network unprotected.",
+                message: killSwitchAlertMessage,
                 tint: palette.amber,
                 palette: palette,
                 actionTitle: "Restore Network",
@@ -485,8 +529,8 @@ public struct HeroConnectionCard: View {
                 message: error,
                 tint: palette.danger,
                 palette: palette,
-                actionTitle: nil,
-                action: nil,
+                actionTitle: store.cliUnavailable ? "Check Again" : nil,
+                action: store.cliUnavailable ? { Task { await store.refreshAll() } } : nil,
                 onDismiss: store.cliUnavailable ? nil : { store.lastError = nil }
             )
         }
@@ -581,46 +625,65 @@ struct InlineAlert: View {
     var quiet: Bool = false
     var actionDisabled: Bool = false
 
+    /// A pill beside the text squeezed the message into three narrow lines;
+    /// the message now takes the full width and the pill sits under it.
+    private var stacked: Bool { !quiet && actionTitle != nil && action != nil }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(tint)
-            Text(message)
-                .font(.system(size: 11.5))
-                .foregroundColor(quiet ? palette.textSecondary : palette.textPrimary)
-                .lineLimit(4)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)  // text takes the room before the pill
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .buttonStyle(.plain)
-                    .disabled(actionDisabled)
-                    .opacity(actionDisabled ? 0.6 : 1)
-                    .font(.system(size: 11, weight: .semibold))
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(tint)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(tint.opacity(0.14))
-                    .clipShape(Capsule())
-            }
-            if let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9.5, weight: .bold))
-                        .foregroundColor(palette.textMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                Text(message)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(quiet ? palette.textSecondary : palette.textPrimary)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if !stacked {
+                    actionPill
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss")
-                .help("Dismiss")
+                if let onDismiss {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundColor(palette.textMuted)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss")
+                    .help("Dismiss")
+                }
+            }
+            if stacked {
+                HStack {
+                    Spacer(minLength: 0)
+                    actionPill
+                }
             }
         }
         .padding(.horizontal, quiet ? 2 : 10)
-        .padding(.vertical, quiet ? 0 : 6)
+        .padding(.vertical, quiet ? 0 : 7)
         .background(quiet ? Color.clear : tint.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(quiet ? Color.clear : tint.opacity(0.25), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private var actionPill: some View {
+        if let actionTitle, let action {
+            Button(actionTitle, action: action)
+                .buttonStyle(.plain)
+                .disabled(actionDisabled)
+                .opacity(actionDisabled ? 0.6 : 1)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(tint)
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(tint.opacity(0.14))
+                .clipShape(Capsule())
+        }
     }
 }

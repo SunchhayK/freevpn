@@ -70,12 +70,15 @@ public struct SettingsView: View {
                 .tabItem { Label(SettingsTab.shortcut.title, systemImage: SettingsTab.shortcut.symbolName) }
                 .tag(SettingsTab.shortcut)
 
+            // The Form panes inset themselves; these two need the same margin by hand.
             HistoryView(history: store.history)
+                .padding(12)
                 .tabItem { Label(SettingsTab.history.title, systemImage: SettingsTab.history.symbolName) }
                 .tag(SettingsTab.history)
 
             if diagnostics.isAvailable {
-                DiagnosticsView(model: diagnostics)
+                DiagnosticsView(model: diagnostics, store: store)
+                    .padding(12)
                     .tabItem { Label(SettingsTab.diagnostics.title, systemImage: SettingsTab.diagnostics.symbolName) }
                     .tag(SettingsTab.diagnostics)
             }
@@ -175,63 +178,48 @@ struct GeneralSettingsPane: View {
                 Text("Both defaults apply at launch when the VPN is off.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .padding(.leading, 10)  // lines up with the row labels above
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Section("Menu Bar") {
+            Section {
                 Picker("Show", selection: $settings.menuBarDisplayMode) {
                     ForEach(MenuBarDisplayMode.allCases) { mode in
                         Text(mode.title).tag(mode)
                     }
                 }
-                Toggle("Append live download/upload speed", isOn: $store.barSpeedEnabled)
-            }
-
-            Section("About") {
-                LabeledContent("Version", value: AppVersion.display)
-                if let helper = store.helperStatus {
-                    LabeledContent("One-Click Connect") {
-                        HStack(spacing: 8) {
-                            Text(helperStatusText(helper))
-                                .foregroundColor(.secondary)
-                            if store.isConfiguringHelper {
-                                ProgressView().controlSize(.small)
-                            } else if store.isOneClickEnabled {
-                                Button("Remove") { Task { await store.disableOneClick() } }
-                                    .controlSize(.small)
-                            } else {
-                                Button(store.needsHelperUpdate ? "Update" : "Install") {
-                                    Task { await store.enableOneClick() }
-                                }
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                    Text("Lets FreeVPN connect without asking for your password.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+                Toggle("Show live download and upload speed", isOn: $store.barSpeedEnabled)
+            } header: {
+                Text("Menu Bar")
+            } footer: {
+                Text("FreeVPN \(AppVersion.display)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .padding(.leading, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .formStyle(.grouped)
-        .onAppear {
-            launchAtLogin = LoginItem.isEnabled
-        }
-    }
-
-    private func helperStatusText(_ helper: HelperStatusResponse) -> String {
-        guard helper.installed else { return "Not installed" }
-        let version = "v\(helper.version.isEmpty ? "?" : helper.version)"
-        return store.needsHelperUpdate ? "\(version) · update available" : version
     }
 }
 
 // MARK: - Connection
 
 struct ConnectionSettingsPane: View {
-    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: VPNStore
     @ObservedObject var settings: AppSettings
+
+    /// Nothing has answered yet; a button now would be a guess.
+    private var helperStateUnknown: Bool { store.helperStatus == nil && store.status.helperInstalled == nil }
+
+    private var helperStateText: String {
+        guard let helper = store.helperStatus else {
+            return store.status.helperInstalled == true ? "Installed" : (store.status.helperInstalled == false ? "Not set up" : "Checking…")
+        }
+        guard helper.installed else { return "Not set up" }
+        let version = "v\(helper.version.isEmpty ? "?" : helper.version)"
+        return store.needsHelperUpdate ? "\(version) · update available" : "Installed · \(version)"
+    }
 
     private var backoffText: String {
         let delays = (1...store.reconnectPolicy.maxAttempts).compactMap {
@@ -242,19 +230,15 @@ struct ConnectionSettingsPane: View {
 
     var body: some View {
         Form {
-            Section("Notifications") {
-                Toggle(isOn: $settings.notificationsEnabled) {
+            Section("Protection") {
+                Toggle(isOn: $store.killSwitchEnabled) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Notify when the VPN connects, disconnects, drops or changes server")
-                        if !UserNotificationNotifier.isSupported {
-                            Text("Notifications work when FreeVPN runs as an installed app.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
+                        Text("Kill switch")
+                        Text("Blocks internet if the VPN drops, until you reconnect or click Restore Network.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     }
                 }
-                .disabled(!UserNotificationNotifier.isSupported)
-                .foregroundColor(UserNotificationNotifier.isSupported ? .primary : .secondary)
             }
 
             Section("Auto-Reconnect") {
@@ -269,25 +253,58 @@ struct ConnectionSettingsPane: View {
                 Toggle("Reconnect when the network comes back", isOn: $settings.reconnectWhenNetworkReturns)
             }
 
-            Section("Network") {
-                LabeledContent("Status") {
-                    Label(
-                        store.networkOnline ? "Online" : "Offline",
-                        systemImage: store.networkOnline ? "wifi" : "wifi.slash"
-                    )
-                    // Popover tokens: the system green and orange fall under AA on the light form.
-                    .foregroundColor(store.networkOnline
-                                     ? FreeVPNPalette.forColorScheme(colorScheme).emerald
-                                     : FreeVPNPalette.forColorScheme(colorScheme).amber)
-                }
-                Toggle(isOn: $store.killSwitchEnabled) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Kill switch: block internet if the VPN drops")
-                        Text("Keeps blocking until you reconnect or press Restore Network.")
+            // Auto-connect and auto-reconnect need the helper, so it lives next to them.
+            Section("One-Click Connect") {
+                VStack(alignment: .leading, spacing: 4) {
+                    LabeledContent {
+                        HStack(spacing: 8) {
+                            Text(helperStateText)
+                                .foregroundColor(.secondary)
+                            if store.isConfiguringHelper || helperStateUnknown {
+                                ProgressView().controlSize(.small)
+                            } else if store.isOneClickEnabled {
+                                Button("Remove") { Task { await store.disableOneClick() } }
+                                    .controlSize(.small)
+                                    .disabled(store.phase.isTransitioning)
+                            } else {
+                                Button(store.needsHelperUpdate ? "Update…" : "Set Up…") {
+                                    Task { await store.enableOneClick() }
+                                }
+                                .controlSize(.small)
+                                // A connect in flight may be showing its own password prompt.
+                                .disabled(store.phase.isTransitioning)
+                            }
+                        }
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Helper")
+                            Text("Reconnects without asking for your password. macOS asks once to set it up.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    if let error = store.helperError, !error.isEmpty {
+                        Text(error)
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundColor(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+            }
+
+            Section("Notifications") {
+                Toggle(isOn: $settings.notificationsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Notify when the VPN connects, disconnects, drops or changes server")
+                        if !UserNotificationNotifier.isSupported {
+                            Text("Notifications work when FreeVPN runs as an installed app.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .disabled(!UserNotificationNotifier.isSupported)
+                .foregroundColor(UserNotificationNotifier.isSupported ? .primary : .secondary)
             }
         }
         .formStyle(.grouped)

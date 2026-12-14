@@ -29,6 +29,20 @@ final class ErrorPresentationTests: XCTestCase {
         XCTAssertEqual(UserFacingError.describe(message: String(repeating: "x", count: 400)).count, 180)
     }
 
+    func testPermissionDeniedTracebackReadsAsASentence() {
+        let raw = """
+        Traceback (most recent call last):
+          File "us_proxy/commands/doctor_cmd.py", line 41, in run
+        PermissionError: [Errno 13] Permission denied: '/var/run/us-proxy'
+        """
+        XCTAssertEqual(UserFacingError.describe(message: raw), "The us-proxy tool was denied access to /var/run/us-proxy.")
+        XCTAssertFalse(UserFacingError.describe(message: raw).contains("Errno"))
+        let doubleQuoted = "Traceback (most recent call last):\nPermissionError: [Errno 13] Permission denied: \"/tmp/o'brien\""
+        XCTAssertEqual(UserFacingError.describe(message: doubleQuoted), "The us-proxy tool was denied access to /tmp/o'brien.")
+        let bare = "Traceback (most recent call last):\nPermissionError: [Errno 1] Operation not permitted"
+        XCTAssertEqual(UserFacingError.describe(message: bare), "The us-proxy tool was denied access to a file it needs.")
+    }
+
     func testExecutableNotFoundNamesNoHomeFolder() {
         let text = UserFacingError.describe(CLIError.executableNotFound("/Users/someone/us-proxy"))
         XCTAssertFalse(text.contains("/Users/"))

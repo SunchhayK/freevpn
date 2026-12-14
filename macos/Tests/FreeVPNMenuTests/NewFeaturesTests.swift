@@ -664,13 +664,16 @@ final class DiagnosticsTests: XCTestCase {
         {"checks": [
           {"id": "dns", "status": "exploded"},
           {"id": "pf"},
-          {"id": "openvpn", "label": "OpenVPN", "status": "fail", "detail": "missing"}
+          {"id": "openvpn", "label": "OpenVPN", "status": "fail", "detail": "missing", "hint": "Run 'brew install openvpn'."}
         ]}
         """
         let report = try JSONDecoder().decode(DoctorReport.self, from: Data(json.utf8))
         XCTAssertEqual(report.checks[0].status, .unknown)
         XCTAssertEqual(report.checks[0].label, "dns", "label falls back to id")
         XCTAssertEqual(report.checks[0].detail, "")
+        XCTAssertEqual(report.checks[0].hint, "", "hint is optional")
+        XCTAssertEqual(report.checks[2].hint, "Run 'brew install openvpn'.")
+        XCTAssertTrue(DiagnosticsView.reportText(report).contains("missing (Run 'brew install openvpn'.)"), "Copy Report keeps the hint")
         XCTAssertEqual(report.checks[1].status, .unknown)
         XCTAssertEqual(report.checks[2].status, .fail)
         XCTAssertFalse(report.ok, "missing ok is derived from failing checks")

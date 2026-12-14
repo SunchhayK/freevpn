@@ -53,6 +53,15 @@ public enum UserFacingError {
         if lower.contains("traceback (most recent call last)") {
             let last = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
                 .last(where: { !$0.isEmpty }) ?? ""
+            if last.hasPrefix("PermissionError") {
+                // Python quotes the path after the last ": ", with ' or " depending on its contents.
+                var path = ""
+                if let range = last.range(of: ": ", options: .backwards) {
+                    path = String(last[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: "'\" "))
+                }
+                if path.hasPrefix("[Errno") { path = "" }
+                return "The us-proxy tool was denied access to " + (path.isEmpty ? "a file it needs." : "\(clip(path)).")
+            }
             return "The us-proxy tool hit an internal error" + (last.isEmpty ? "." : ": \(clip(last))")
         }
 

@@ -11,9 +11,12 @@ public struct RegionPickerView: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                searchBar
-                providerMenu
+            // With no tool there is nothing to search or filter; the hero holds the fix.
+            if !(store.cliUnavailable && store.countries.isEmpty) {
+                HStack(spacing: 6) {
+                    searchBar
+                    providerMenu
+                }
             }
             countryList
         }
@@ -91,9 +94,10 @@ public struct RegionPickerView: View {
     private var providerMenu: some View {
         let label = HStack(spacing: 4) {
             if store.selectedProviderId == nil {
+                // "Any" is the unfiltered default; green here read as an active filter.
                 Image(systemName: "bolt.fill")
                     .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(palette.emerald)
+                    .foregroundColor(palette.textSecondary)
             } else {
                 Circle()
                     .fill(palette.providerTint(store.selectedProviderId ?? ""))
@@ -157,27 +161,14 @@ public struct RegionPickerView: View {
         let content = LazyVStack(alignment: .leading, spacing: 2) {
             if sections.isEmpty {
                 if store.cliUnavailable && store.countries.isEmpty {
-                    // The hero says how to fix it; Check Again looks the tool up afresh.
-                    VStack(spacing: 8) {
-                        Text("Locations appear once the us-proxy tool is found.")
-                            .font(.system(size: 11))
-                            .foregroundColor(palette.textMuted)
-                            .multilineTextAlignment(.center)
-                        Button("Check Again") {
-                            Task { await store.refreshAll() }
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(palette.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 24)
-                        .background(palette.cardElevated)
-                        .clipShape(Capsule())
-                        .buttonStyle(.plain)
-                        .help("Look for the us-proxy tool again, after moving the app back")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.top, 88)
-                    .padding(.bottom, 24)
+                    // The hero's alert says how to fix it and carries Check Again.
+                    Text("Locations appear once the us-proxy tool is found.")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.textMuted)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 88)
+                        .padding(.bottom, 24)
                 } else if store.countries.isEmpty && store.hasLoadedOnce && !store.isRefreshing {
                     // The load finished with nothing: the CLI failed or returned nothing.
                     // The hero shows the error; this offers the retry.
@@ -275,6 +266,12 @@ private struct CountryRowView: View {
     private var isIncoming: Bool { (isConnectingTarget && !isConnectedCountry) || isReconnectTarget }
     /// Row carries state (live tunnel here, or on its way here).
     private var isHighlighted: Bool { isConnectedCountry || isIncoming }
+    /// Disconnected, and this is where the Connect button will go: a quiet fill
+    /// ties the row to the button so clicking another row reads as "pick that one".
+    private var isSelectedTarget: Bool {
+        store.phase == .disconnected && !store.status.running && !store.reconnectState.isActive
+            && store.selectedCountryCode.caseInsensitiveCompare(country.code) == .orderedSame
+    }
     /// Row accent: emerald when the tunnel here is healthy, amber when not.
     private var accent: Color {
         isLeaving || isSwitchingHere || isConnectedOffline || isIncoming ? palette.amber : palette.emerald
@@ -413,9 +410,15 @@ private struct CountryRowView: View {
                 // the destination is the one block of colour in the list.
                 isHighlighted && !isLeaving
                     ? accent.opacity(0.10)
-                    : (isHovering || isExpanded ? palette.cardElevated : Color.clear)
+                    : (isHovering || isExpanded || isSelectedTarget ? palette.cardElevated : Color.clear)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            // A hairline keeps the chosen row apart from a hovered or expanded one.
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(isSelectedTarget ? palette.textMuted.opacity(0.35) : Color.clear, lineWidth: 1)
+            )
+            .accessibilityAddTraits(isSelectedTarget ? .isSelected : [])
             .onHover { isHovering = $0 }
             .contextMenu {
                 Button(store.isFavorite(country.code) ? "Remove from Favorites" : "Add to Favorites") {

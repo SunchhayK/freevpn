@@ -5,17 +5,22 @@ import SwiftUI
 /// the CLI has no doctor command; other errors show here with Run Again.
 public struct DiagnosticsView: View {
     @ObservedObject var model: DiagnosticsModel
+    /// Lets the helper row offer Set Up… / Update… instead of a Terminal command.
+    @ObservedObject var store: VPNStore
     @State private var copied = false
+    @State private var showFailureDetails = false
 
-    public init(model: DiagnosticsModel) {
+    public init(model: DiagnosticsModel, store: VPNStore) {
         self.model = model
+        self.store = store
     }
 
     /// One line per check, the shape people paste into a bug report.
     static func reportText(_ report: DoctorReport) -> String {
         report.checks.map { check in
             let tag = check.status.rawValue.uppercased()
-            return check.detail.isEmpty ? "[\(tag)] \(check.label)" : "[\(tag)] \(check.label): \(check.detail)"
+            let line = check.detail.isEmpty ? "[\(tag)] \(check.label)" : "[\(tag)] \(check.label): \(check.detail)"
+            return check.hint.isEmpty ? line : line + " (\(check.hint))"
         }.joined(separator: "\n")
     }
 
@@ -59,22 +64,24 @@ public struct DiagnosticsView: View {
                     }
                     .help("Copy every check and its detail as text, for a bug report")
                 }
-                Button {
-                    Task { await model.run() }
-                } label: {
-                    if model.isLoading {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Label("Run Again", systemImage: "arrow.clockwise")
+                if !showsInlineRunAgain {
+                    Button {
+                        Task { await model.run() }
+                    } label: {
+                        if model.isLoading {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Run Again", systemImage: "arrow.clockwise")
+                        }
                     }
+                    .disabled(model.isLoading)
                 }
-                .disabled(model.isLoading)
             }
 
             switch model.state {
             case .loaded(let report):
                 List(report.checks) { check in
-                    DiagnosticsRow(check: check)
+                    DiagnosticsRow(check: check, helper: helperAction(for: check))
                         .listRowSeparator(.visible)
                 }
                 .listStyle(.inset)
@@ -96,23 +103,76 @@ public struct DiagnosticsView: View {
         }
     }
 
-    /// The header's Run Again button retries.
+    /// The failure view has its own Run Again; two identical buttons read twice.
+    private var showsInlineRunAgain: Bool {
+        if case .failed = model.state { return true }
+        if case .unavailable = model.state { return true }
+        return false
+    }
+
+    /// The helper check is the one a button can fix from here. Not while a
+    /// connect is running: that may be showing its own password prompt.
+    private func helperAction(for check: DoctorCheck) -> DiagnosticsRow.HelperAction? {
+        guard check.id == "helper", check.status != .pass else { return nil }
+        // Installed per the tunnel status yet not passing here means it needs replacing.
+        let outdated = store.needsHelperUpdate || (store.helperStatus == nil && store.status.helperInstalled == true)
+        return DiagnosticsRow.HelperAction(
+            title: store.isConfiguringHelper ? "Setting up…" : (outdated ? "Update…" : "Set Up…"),
+            busy: store.isConfiguringHelper || store.phase.isTransitioning,
+            error: store.helperError,
+            run: {
+                Task {
+                    await store.enableOneClick()
+                    await model.run()
+                }
+            }
+        )
+    }
+
+    /// The header's Run Again button retries. The traceback stays available
+    /// for a bug report but a person reads one sentence first.
     private func failure(_ message: String) -> some View {
-        VStack(spacing: 10) {
+        let raw = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        var plain = UserFacingError.describe(message: raw)
+        if let last = plain.last, !".!?…".contains(last) { plain += "." }
+        return VStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 26))
                 .foregroundColor(.orange)
             Text("Diagnostics could not run")
                 .font(.headline)
-            Text(message.trimmingCharacters(in: .whitespacesAndNewlines))
-                .font(.system(size: 11, design: .monospaced))
+            Text(plain)
+                .font(.system(size: 12))
                 .foregroundColor(.secondary)
-                .lineLimit(12)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-                .background(Color.primary.opacity(0.04))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 420)
+            Button {
+                Task { await model.run() }
+            } label: {
+                Label("Run Again", systemImage: "arrow.clockwise")
+            }
+            .disabled(model.isLoading)
+            .padding(.bottom, 4)
+            DisclosureGroup(isExpanded: $showFailureDetails) {
+                Text(raw)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(12)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.primary.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } label: {
+                Text("Technical details")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.secondary)
+            }
+            .padding(10)
+            .frame(maxWidth: 420)
+            .background(Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -144,15 +204,27 @@ public struct DiagnosticsView: View {
 }
 
 private struct DiagnosticsRow: View {
+    struct HelperAction {
+        let title: String
+        let busy: Bool
+        let error: String?
+        let run: () -> Void
+    }
+
     let check: DoctorCheck
+    var helper: HelperAction? = nil
 
     /// A command after "Run:" is set in monospace so it reads as something to type.
     static func styledDetail(_ detail: String) -> AttributedString {
-        guard let range = detail.range(of: "Run: ") else { return AttributedString(detail) }
         var text = AttributedString(detail)
-        let commandStart = detail.index(range.upperBound, offsetBy: 0)
-        if let start = AttributedString.Index(commandStart, within: text) {
+        if let range = detail.range(of: "Run: "),
+           let start = AttributedString.Index(range.upperBound, within: text) {
             text[start..<text.endIndex].font = .system(size: 11, design: .monospaced)
+        } else if let open = detail.range(of: "Run '"),
+                  let close = detail.range(of: "'", range: open.upperBound..<detail.endIndex),
+                  let start = AttributedString.Index(open.upperBound, within: text),
+                  let end = AttributedString.Index(close.lowerBound, within: text) {
+            text[start..<end].font = .system(size: 11, design: .monospaced)
         }
         return text
     }
@@ -182,8 +254,28 @@ private struct DiagnosticsRow: View {
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                // The CLI's hint is usually a command; with a button here it would say the same thing.
+                if helper == nil, !check.hint.isEmpty {
+                    Text(Self.styledDetail(check.hint))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let error = helper?.error, !error.isEmpty {
+                    Text(error)
+                        .font(.system(size: 11))
+                        .foregroundColor(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer()
+            if let helper {
+                Button(helper.title, action: helper.run)
+                    .controlSize(.small)
+                    .disabled(helper.busy)
+                    .help("Installs or updates the helper. macOS asks for your password once.")
+            }
         }
         .padding(.vertical, 3)
     }

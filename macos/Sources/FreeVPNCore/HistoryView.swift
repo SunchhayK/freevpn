@@ -126,7 +126,7 @@ private struct HistoryRow: View {
         switch session.endReason {
         case .user: return ("Disconnected", "power", .secondary)
         case .dropped: return ("Dropped", "exclamationmark.triangle.fill", .orange)
-        case .rotated: return ("Rotated", "arrow.triangle.2.circlepath", .blue)
+        case .rotated: return ("New server", "shuffle", .blue)
         case .switched: return ("Switched", "arrow.left.arrow.right", .blue)
         case .unknown: return ("Ended", "stop.circle", .secondary)
         }

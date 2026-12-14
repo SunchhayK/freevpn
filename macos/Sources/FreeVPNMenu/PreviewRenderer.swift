@@ -161,7 +161,8 @@ enum PreviewRenderer {
     /// An `AppController` over the connected preview store, with sample history
     /// and a seeded doctor report. `start()` is a no-op in preview mode.
     static func makePreviewController() -> AppController {
-        let store = VPNStore.previewConnected()
+        // The sample doctor report warns about the helper; Settings should agree.
+        let store = VPNStore.previewConnected(helperUpToDate: false)
         seedHistory(store.history)
         let diagnostics = DiagnosticsModel(cli: PreviewSilentCLI())
         diagnostics.seed(sampleDoctorReport)
@@ -201,7 +202,7 @@ enum PreviewRenderer {
         DoctorReport(ok: false, checks: [
             DoctorCheck(id: "python", label: "Python runtime", status: .pass, detail: "Python 3.12.4"),
             DoctorCheck(id: "openvpn", label: "OpenVPN binary", status: .pass, detail: "/opt/homebrew/sbin/openvpn 2.6.12"),
-            DoctorCheck(id: "helper", label: "One-Click Connect helper", status: .warn, detail: "Installed helper is older than the CLI. Run: us-proxy vpn helper install"),
+            DoctorCheck(id: "helper", label: "One-Click Connect helper", status: .warn, detail: "helper version mismatch: expected 4, got 3", hint: "Run 'us-proxy vpn helper install' (one admin prompt) for password-free tunnels."),
             DoctorCheck(id: "pf", label: "Kill switch (pf)", status: .pass, detail: "pf anchor loaded"),
             DoctorCheck(id: "dns", label: "DNS resolution", status: .fail, detail: "Timed out resolving example.com via 1.1.1.1"),
             DoctorCheck(id: "tailscale", label: "Tailscale", status: .unknown, detail: "Not installed"),

@@ -41,6 +41,8 @@ public final class VPNStore: ObservableObject {
     @Published public private(set) var hasLoadedOnce: Bool = false
     @Published public private(set) var copiedIP: Bool = false
     @Published public var lastError: String?
+    /// The last One-Click Connect install or removal failure, for the rows that offer it.
+    @Published public private(set) var helperError: String?
     @Published public var showQuitChoice: Bool = false
     @Published public private(set) var reconnectState: ReconnectState = .idle
     @Published public private(set) var networkOnline: Bool = true
@@ -791,6 +793,7 @@ public final class VPNStore: ObservableObject {
         guard !isConfiguringHelper else { return }
         isConfiguringHelper = true
         lastError = nil
+        helperError = nil
         defer { isConfiguringHelper = false }
 
         do {
@@ -798,9 +801,11 @@ public final class VPNStore: ObservableObject {
             helperStatus = response
             if !response.ok || !(response.installed && response.upToDate) {
                 lastError = response.error ?? "Failed to enable One-Click helper"
+                helperError = lastError
             }
         } catch {
             fail(error)
+            helperError = lastError
         }
     }
 
@@ -808,6 +813,7 @@ public final class VPNStore: ObservableObject {
         guard !isConfiguringHelper else { return }
         isConfiguringHelper = true
         lastError = nil
+        helperError = nil
         defer { isConfiguringHelper = false }
 
         do {
@@ -815,9 +821,11 @@ public final class VPNStore: ObservableObject {
             helperStatus = response
             if !response.ok {
                 lastError = response.error ?? "Failed to disable One-Click helper"
+                helperError = lastError
             }
         } catch {
             fail(error)
+            helperError = lastError
         }
     }
 
@@ -1202,7 +1210,7 @@ private struct PreviewNoopCLI: CLIExecuting {
 }
 
 public extension VPNStore {
-    static func previewConnected(expandedCountry: String? = nil) -> VPNStore {
+    static func previewConnected(expandedCountry: String? = nil, helperUpToDate: Bool = true) -> VPNStore {
         let suite = UserDefaults(suiteName: "com.usproxy.freevpn.preview") ?? .standard
         let store = VPNStore(cli: PreviewNoopCLI(), defaults: suite, isPreviewMode: true)
         let now = Date().timeIntervalSince1970
@@ -1244,7 +1252,7 @@ public extension VPNStore {
         store.helperStatus = HelperStatusResponse(
             ok: true,
             installed: true,
-            upToDate: true,
+            upToDate: helperUpToDate,
             version: "2.3.0",
             helperPath: "/usr/local/libexec/us-proxy-helper",
             sudoersPath: "/etc/sudoers.d/us-proxy"

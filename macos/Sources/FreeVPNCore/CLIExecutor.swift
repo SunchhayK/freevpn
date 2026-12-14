@@ -37,7 +37,7 @@ public enum CLIError: Error, LocalizedError, Equatable {
         switch self {
         case .executableNotFound:
             return "FreeVPN can't find its us-proxy tool. Move FreeVPN.app back into the us-vpn-free folder "
-                + "and reopen it, or set US_PROXY_CLI to the tool's path."
+                + "and check again, or set US_PROXY_CLI to the tool's path."
         case .nonZeroExit(let code, let message):
             return message.isEmpty ? "CLI exited with status \(code)" : message
         case .invalidJSON(let detail):

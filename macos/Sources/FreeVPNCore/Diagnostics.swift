@@ -18,16 +18,19 @@ public struct DoctorCheck: Codable, Identifiable, Equatable, Sendable {
     public let label: String
     public let status: Status
     public let detail: String
+    /// What to do about it, when the CLI has a suggestion (often a command to run).
+    public let hint: String
 
-    public init(id: String, label: String, status: Status, detail: String = "") {
+    public init(id: String, label: String, status: Status, detail: String = "", hint: String = "") {
         self.id = id
         self.label = label
         self.status = status
         self.detail = detail
+        self.hint = hint
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, label, status, detail
+        case id, label, status, detail, hint
     }
 
     public init(from decoder: Decoder) throws {
@@ -36,10 +39,11 @@ public struct DoctorCheck: Codable, Identifiable, Equatable, Sendable {
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? id
         status = try container.decodeIfPresent(Status.self, forKey: .status) ?? .unknown
         detail = try container.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        hint = try container.decodeIfPresent(String.self, forKey: .hint) ?? ""
     }
 }
 
-/// `us-proxy doctor --json`: `{ok, checks: [{id, label, status, detail}]}`.
+/// `us-proxy doctor --json`: `{ok, checks: [{id, label, status, detail, hint}]}`.
 public struct DoctorReport: Codable, Equatable, Sendable {
     public let ok: Bool
     public let checks: [DoctorCheck]
