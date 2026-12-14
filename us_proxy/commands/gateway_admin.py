@@ -5,6 +5,10 @@ bearer token as the phone PWA, so devices, session history, data usage,
 schedules and favorites can be managed from a terminal::
 
     us-proxy gateway-admin --url http://nas:8787 --token SECRET devices list
+    us-proxy gateway-admin status
+    us-proxy gateway-admin connect -c KH             # Home Server exit (Cambodia)
+    us-proxy gateway-admin connect --provider home
+    us-proxy gateway-admin disconnect
     us-proxy gateway-admin devices add "Pixel 8" --qr
     us-proxy gateway-admin history --limit 20
     us-proxy gateway-admin schedule set --auto-rotate 60 --quiet 23:00-07:00
@@ -104,6 +108,65 @@ def _call(args: argparse.Namespace, path: str, **kwargs: Any) -> Any:
 
 def _emit(args: argparse.Namespace, payload: Any, text: str) -> None:
     print(json.dumps(payload, indent=2) if args.json else text)
+
+
+# -- connection --------------------------------------------------------------
+
+
+def _status_text(data: Dict[str, Any]) -> str:
+    home = data.get("home_exit") or {}
+    if data.get("running"):
+        where = data.get("country_name") or data.get("country") or "?"
+        city = data.get("city") or ""
+        via = data.get("provider_name") or data.get("provider") or "?"
+        lines = [
+            f"Connected: {where}{f' ({city})' if city else ''} via {via}",
+            f"Exit IP:   {data.get('ip') or 'unknown'}",
+            f"Mode:      {data.get('mode') or 'vpn'}",
+            f"Traffic:   {_fmt_bytes(data.get('bytes_in'))} down / {_fmt_bytes(data.get('bytes_out'))} up",
+        ]
+        if data.get("egress_detail"):
+            lines.append(f"Note:      {data['egress_detail']}")
+    elif data.get("connecting"):
+        lines = [f"Connecting: {data.get('status_detail') or data.get('country') or ''}".rstrip()]
+    elif data.get("disconnecting"):
+        lines = ["Disconnecting..."]
+    else:
+        lines = ["Disconnected"]
+    if data.get("error"):
+        lines.append(f"Error:     {data['error']}")
+    if home.get("available"):
+        place = home.get("country_name") or home.get("country")
+        if home.get("city"):
+            place = f"{home['city']}, {place}"
+        lines.append(f"Home exit: {place} ({home.get('ip') or 'ip unknown'}) - connect -c {home.get('country')}")
+    elif home and not home.get("enabled"):
+        lines.append("Home exit: off (FREEVPN_HOME_ENABLE=0)")
+    return "\n".join(lines)
+
+
+def _status(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/status")
+    _emit(args, data, _status_text(data))
+
+
+def _connect(args: argparse.Namespace) -> Any:
+    # No country means US, except with --provider home, which always exits
+    # in the home server's own country.
+    body: Dict[str, Any] = {"async": bool(args.background)}
+    for key, value in (("country", args.country), ("provider", args.provider), ("server_id", args.server)):
+        if value:
+            body[key] = value
+    # A synchronous connect can take a while (latency probes + OpenVPN dial).
+    data = _call(args, "/api/connect", body=body, timeout=args.timeout)
+    if not args.json and not data.get("running") and data.get("error"):
+        raise GatewayAdminError(str(data["error"]))
+    _emit(args, data, _status_text(data))
+
+
+def _disconnect(args: argparse.Namespace) -> Any:
+    data = _call(args, "/api/disconnect", body={})
+    _emit(args, data, _status_text(data))
 
 
 # -- devices -----------------------------------------------------------------
@@ -364,6 +427,32 @@ def register(subparsers: "argparse._SubParsersAction") -> None:
     admin.add_argument("--json", action="store_true", help="print raw JSON responses")
     admin.set_defaults(func=_need_sub(admin))
     sub = admin.add_subparsers(dest="admin_command")
+
+    # connection
+    sub.add_parser("status", help="show the gateway connection and Home Server exit").set_defaults(
+        func=_run(_status)
+    )
+    conn = sub.add_parser(
+        "connect",
+        help="connect the gateway to a country or provider (e.g. -c KH for the Home Server exit)",
+        description="Connect the gateway. Auto mode picks the fastest provider; the home "
+        "server's own country (or --provider home) uses the Home Server exit.",
+    )
+    conn.add_argument("-c", "--country", default="", help="country code or name (default: US)")
+    conn.add_argument("-p", "--provider", default="", help="provider id: auto, home, riseup, vpngate, ...")
+    conn.add_argument("--server", default="", help="exact server id from the gateway's server list")
+    conn.add_argument(
+        "--background", action="store_true",
+        help="return at once and let the gateway connect in the background",
+    )
+    conn.add_argument(
+        "--timeout", type=float, default=120.0,
+        help="seconds to wait for a synchronous connect (default: %(default)s)",
+    )
+    conn.set_defaults(func=_run(_connect))
+    sub.add_parser("disconnect", help="disconnect the gateway VPN or Home Server exit").set_defaults(
+        func=_run(_disconnect)
+    )
 
     # devices
     devices = sub.add_parser("devices", help="list, add, remove or rename WireGuard devices")

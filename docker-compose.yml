@@ -24,6 +24,10 @@ services:
       FREEVPN_TS_HOSTNAME: "${FREEVPN_TS_HOSTNAME:-freevpn-gateway}"
       FREEVPN_PUBLIC_URL: "${FREEVPN_PUBLIC_URL:-https://freevpn.labyrinth.buzz}"
       FREEVPN_ENABLE_TAILSCALE: "${FREEVPN_ENABLE_TAILSCALE:-0}"
+      FREEVPN_HOME_ENABLE: "${FREEVPN_HOME_ENABLE:-1}"
+      FREEVPN_HOME_COUNTRY: "${FREEVPN_HOME_COUNTRY:-}"
+      FREEVPN_HOME_CITY: "${FREEVPN_HOME_CITY:-}"
+      FREEVPN_HOME_REGION: "${FREEVPN_HOME_REGION:-}"
     volumes:
       - freevpn_data:/data
     # Same probe as the Dockerfile HEALTHCHECK, kept here so `docker compose ps`

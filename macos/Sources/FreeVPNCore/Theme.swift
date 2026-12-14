@@ -61,6 +61,8 @@ public struct FreeVPNPalette: Sendable {
             return Color(red: 0.659, green: 0.333, blue: 0.969)
         case "coop", "coopvpn":
             return amber
+        case "home", "home_server", "home-server":
+            return Color(red: 0.984, green: 0.443, blue: 0.522)
         default:
             return slate
         }

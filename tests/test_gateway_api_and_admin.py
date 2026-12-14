@@ -749,6 +749,120 @@ class TestAdminErrors(AdminTestCase):
         self.assertEqual(fake.requests[0]["timeout"], 3)
 
 
+HOME_EXIT = {"enabled": True, "available": True, "provider": "home", "provider_name": "Home Server",
+             "ip": "103.206.79.2", "country": "KH", "country_name": "Cambodia",
+             "city": "Phnom Penh", "region": "Phnom Penh"}
+HOME_STATUS = {"ok": True, "running": True, "connecting": False, "disconnecting": False, "mode": "home",
+               "country": "KH", "country_name": "Cambodia", "city": "Phnom Penh", "provider": "home",
+               "provider_name": "Home Server", "ip": "103.206.79.2", "bytes_in": 2048, "bytes_out": 512,
+               "error": None, "home_exit": HOME_EXIT}
+IDLE_STATUS = {"ok": True, "running": False, "connecting": False, "disconnecting": False, "mode": "idle",
+               "country": "KH", "error": None, "home_exit": HOME_EXIT}
+
+
+class TestAdminConnection(AdminTestCase):
+    def test_status_text_and_json(self):
+        code, out, _err, fake = self.run_cli(["status"], {("GET", "/api/status"): HOME_STATUS})
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.requests[0]["method"], "GET")
+        self.assertEqual(
+            out.splitlines(),
+            [
+                "Connected: Cambodia (Phnom Penh) via Home Server",
+                "Exit IP:   103.206.79.2",
+                "Mode:      home",
+                "Traffic:   2.0 KB down / 512 B up",
+                "Home exit: Phnom Penh, Cambodia (103.206.79.2) - connect -c KH",
+            ],
+        )
+        code, out, _err, _ = self.run_cli(["--json", "status"], {("GET", "/api/status"): IDLE_STATUS})
+        self.assertEqual(json.loads(out), IDLE_STATUS)
+        code, out, _err, _ = self.run_cli(["status"], {("GET", "/api/status"): IDLE_STATUS})
+        self.assertEqual(out.splitlines()[0], "Disconnected")
+        off = {**IDLE_STATUS, "home_exit": {**HOME_EXIT, "enabled": False, "available": False}}
+        code, out, _err, _ = self.run_cli(["status"], {("GET", "/api/status"): off})
+        self.assertIn("Home exit: off (FREEVPN_HOME_ENABLE=0)", out)
+
+    def test_connect_country_and_provider(self):
+        code, out, _err, fake = self.run_cli(["connect", "-c", "KH"], {("POST", "/api/connect"): HOME_STATUS})
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.requests[0]["body"], {"country": "KH", "async": False})
+        self.assertEqual(fake.requests[0]["timeout"], 120.0)
+        self.assertTrue(out.startswith("Connected: Cambodia (Phnom Penh) via Home Server"))
+
+        code, _out, _err, fake = self.run_cli(
+            ["connect", "--provider", "home", "--background", "--timeout", "30"],
+            {("POST", "/api/connect"): {**HOME_STATUS, "running": False, "connecting": True,
+                                        "status_detail": "Switching to Home Server exit..."}},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.requests[0]["body"], {"provider": "home", "async": True})
+        self.assertEqual(fake.requests[0]["timeout"], 30.0)
+
+        code, _out, _err, fake = self.run_cli(
+            ["connect", "-c", "JP", "-p", "riseup", "--server", "riseup:jp1"],
+            {("POST", "/api/connect"): HOME_STATUS},
+        )
+        self.assertEqual(fake.requests[0]["body"],
+                         {"country": "JP", "provider": "riseup", "server_id": "riseup:jp1", "async": False})
+
+    def test_connect_failure_exits_nonzero(self):
+        failed = {**IDLE_STATUS, "error": "No servers available for JP."}
+        code, out, err, _ = self.run_cli(["connect", "-c", "JP"], {("POST", "/api/connect"): failed})
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("No servers available for JP.", err)
+
+    def test_disconnect(self):
+        code, out, _err, fake = self.run_cli(["disconnect"], {("POST", "/api/disconnect"): IDLE_STATUS})
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.requests[0]["body"], {})
+        self.assertEqual(out.splitlines()[0], "Disconnected")
+
+
+class TestHomeExitApi(unittest.TestCase):
+    """POST /api/connect with the Home Server exit over a live loopback server."""
+
+    def test_connect_kh_and_disconnect_over_http(self):
+        from us_proxy import geo
+
+        kh = geo.GeoInfo(ip="103.206.79.2", country_code="KH", city="Phnom Penh", region="Phnom Penh")
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}):
+            for key in ("FREEVPN_HOME_ENABLE", "FREEVPN_HOME_CITY", "FREEVPN_HOME_REGION"):
+                os.environ.pop(key, None)
+            os.environ["FREEVPN_HOME_COUNTRY"] = "KH"
+            gw, _runner = make_gateway(tmp, geo_lookup=lambda **kw: kh)
+            gw.bootstrap()
+            srv = web_app.create_server(gw, host="127.0.0.1", port=0, auth_token=TOKEN)
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+                def call(path, body=None):
+                    data = json.dumps(body).encode() if body is not None else None
+                    req = urllib.request.Request(base + path, data=data, method="POST" if data else "GET")
+                    req.add_header("Authorization", f"Bearer {TOKEN}")
+                    if data:
+                        req.add_header("Content-Type", "application/json")
+                    with _OPENER.open(req, timeout=10) as resp:
+                        return json.loads(resp.read())
+
+                with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                    st = call("/api/connect", {"country": "KH"})
+                    self.assertTrue(st["running"])
+                    self.assertEqual((st["mode"], st["provider"], st["country"]), ("home", "home", "KH"))
+                    self.assertEqual(call("/api/status")["mode"], "home")
+                    rot = call("/api/rotate", {})
+                    self.assertFalse(rot["rotated"])
+                    st = call("/api/disconnect", {})
+                    self.assertFalse(st["running"])
+                    self.assertEqual(st["mode"], "idle")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                thread.join(5)
+
+
 class TestGatewayHardening(unittest.TestCase):
     """Direct gateway checks for the audit fixes behind the routes above."""
 

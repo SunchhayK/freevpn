@@ -77,6 +77,8 @@ public enum CountryFilter {
             return "RiseupVPN"
         case "coop", "coopvpn":
             return "CoopVPN"
+        case "home", "home_server", "home-server":
+            return "Home Server"
         default:
             return id
         }

@@ -308,6 +308,11 @@ class GatewayCheckTests(unittest.TestCase):
             self.assertEqual(diagnostics.check_gateway_tun({"running": True})[0], "fail")
             self.assertIn("connecting", diagnostics.check_gateway_tun({"connecting": True})[1])
             self.assertIn("disconnected", diagnostics.check_gateway_tun({})[1])
+            # The Home Server exit never uses tun0.
+            home = {"running": True, "mode": "home", "country": "KH", "country_name": "Cambodia"}
+            result = diagnostics.check_gateway_tun(home)
+            self.assertEqual(result[0], "pass")
+            self.assertIn("Home Server exit active (Cambodia)", result[1])
 
     def test_gateway_wg(self) -> None:
         with mock.patch.object(diagnostics, "_interface_present", return_value=False):

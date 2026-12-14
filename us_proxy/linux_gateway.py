@@ -20,6 +20,10 @@ Designed to run inside a Docker container with ``NET_ADMIN`` and ``/dev/net/tun`
 - Manages multiple WireGuard devices (peers ``10.66.66.2``-``.254``), session
   history with daily data usage, favorites, and a scheduler for timed
   auto-rotation, quiet hours and auto-connect at boot (``gateway_store``).
+- Offers the home server's own internet connection as a selectable exit
+  (provider ``home``, "Home Server"): clients leave directly via ``eth0`` in
+  the home server's country, detected at boot or set with
+  ``FREEVPN_HOME_COUNTRY``. Turn it off with ``FREEVPN_HOME_ENABLE=0``.
 
 Standard library only.
 """
@@ -83,6 +87,10 @@ __all__ = [
     "SCHEDULER_INTERVAL",
     "RELAY_LISTEN_PORT",
     "RELAY_EVENTS",
+    "HOME_PROVIDER_ID",
+    "HOME_PROVIDER_NAME",
+    "HOME_ACCT_CHAIN",
+    "HOME_SERVER_ID",
 ]
 
 WG_INTERFACE = "wg0"
@@ -154,6 +162,25 @@ WG_ONLINE_WINDOW = 180
 #: Scheduler tick: samples tun0 data usage and fires timed auto-rotation.
 SCHEDULER_INTERVAL = 30.0
 _TRUTHY = ("1", "true", "yes", "on")
+_FALSY = ("0", "false", "no", "off")
+
+#: Home Server exit: clients leave through this gateway's own eth0. It lives
+#: at the gateway layer only; it is not a ``vpn_providers`` OpenVPN provider.
+HOME_PROVIDER_ID = "home"
+HOME_PROVIDER_NAME = "Home Server"
+HOME_SERVER_ID = "home:direct"
+#: FORWARD accounting chain for client <-> eth0 bytes. It is never flushed by
+#: ``_apply_firewall`` so its counters survive firewall refreshes.
+HOME_ACCT_CHAIN = "FREEVPN_HOME_ACCT"
+#: Per-provider timeout for the boot-time home egress lookup.
+HOME_DETECT_TIMEOUT = 4.0
+HOME_ROTATE_MESSAGE = (
+    "Home Server uses a single direct exit through this gateway; there is no other server to rotate to."
+)
+HOME_OVPN_ERROR = (
+    "Home Server exit routes through this gateway directly — use Apple Network Relay, "
+    "Quick Tunnel, or WireGuard in Phone Setup instead of a direct .ovpn file."
+)
 
 CommandRunner = Callable[..., subprocess.CompletedProcess]
 
@@ -338,6 +365,11 @@ class LinuxVpnGateway:
         relay_cert: str | Path = RELAY_DEFAULT_CERT,
         relay_key_file: str | Path = RELAY_DEFAULT_KEY,
         web_port: int = 8787,
+        home_enable: Optional[bool] = None,
+        home_country: Optional[str] = None,
+        home_city: Optional[str] = None,
+        home_region: Optional[str] = None,
+        home_detect: Optional[bool] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
@@ -439,6 +471,31 @@ class LinuxVpnGateway:
         self._eth_ip = ""
         self._eth_gw = ""
         self._wg_ready = False
+        # Home Server exit. Explicit arguments win, then FREEVPN_HOME_* env
+        # vars; the country/city/region left blank are filled in from the
+        # egress lookup at bootstrap (only under the real runner by default,
+        # so tests stay offline).
+        if home_enable is None:
+            env_enable = os.environ.get("FREEVPN_HOME_ENABLE", "1").strip().lower()
+            home_enable = env_enable not in _FALSY
+        self._home_enabled = bool(home_enable)
+        self._home_detect = bool(home_detect) if home_detect is not None else runner is _default_runner
+        raw_country = (
+            home_country if home_country is not None else os.environ.get("FREEVPN_HOME_COUNTRY", "")
+        )
+        try:
+            self._home_country_override = geo.normalize_country(raw_country) if raw_country.strip() else ""
+        except ValueError:
+            print(f"FREEVPN_HOME_COUNTRY {raw_country!r} is not a country code; ignoring it", flush=True)
+            self._home_country_override = ""
+        self._home_city_override = (
+            home_city if home_city is not None else os.environ.get("FREEVPN_HOME_CITY", "")
+        ).strip()
+        self._home_region_override = (
+            home_region if home_region is not None else os.environ.get("FREEVPN_HOME_REGION", "")
+        ).strip()
+        #: Last detected home egress: ip, country, city, region.
+        self._home_detected: Dict[str, str] = {"ip": "", "country": "", "city": "", "region": ""}
         self._state: Dict[str, Any] = {
             "running": False,
             "connecting": False,
@@ -465,6 +522,10 @@ class LinuxVpnGateway:
             "requested_provider": "",
             "auto_provider": True,
             "measured_ping_ms": None,
+            # "vpn" (OpenVPN on tun0), "home" (direct via eth0) or "" (idle).
+            "mode": "",
+            "region": "",
+            "home_detected": dict(self._home_detected),
         }
         self._load_persisted_state()
         # Multi-device WireGuard, session history, usage, schedule, favorites.
@@ -524,6 +585,12 @@ class LinuxVpnGateway:
                 self._requested_provider = requested
                 self._state["requested_provider"] = requested or ""
                 self._state["auto_provider"] = requested is None
+                detected = raw.get("home_detected")
+                if isinstance(detected, dict):
+                    for key in self._home_detected:
+                        if isinstance(detected.get(key), str):
+                            self._home_detected[key] = detected[key]
+                    self._state["home_detected"] = dict(self._home_detected)
         except (OSError, ValueError):
             pass
 
@@ -549,6 +616,7 @@ class LinuxVpnGateway:
             self.tunnel_dir.mkdir(parents=True, exist_ok=True)
             self._configure_resolv_conf()
             self._setup_policy_routing()
+            self._detect_home()
             self._ensure_wireguard()
             if self._tailscale_enabled():
                 self._ensure_tailscale()
@@ -561,6 +629,106 @@ class LinuxVpnGateway:
                 self._start_scheduler()
             self._maybe_auto_connect()
             return self.status(check_egress=False)
+
+    # -- Home Server exit ----------------------------------------------------
+
+    def _detect_home(self) -> None:
+        """Record this gateway's own public egress (ip/country/city/region).
+
+        Runs while tun0 is down, so the lookup leaves via eth0. Failure keeps
+        the previously detected (persisted) values; ``FREEVPN_HOME_*`` env
+        vars still override whatever is detected.
+        """
+        if not self._home_enabled or not self._home_detect:
+            return
+        if self._is_openvpn_running() and self._is_tun_up():
+            return  # a lookup now would report the VPN exit, not home
+        try:
+            try:
+                info = self._geo_lookup(use_cache=False, timeout=HOME_DETECT_TIMEOUT)
+            except TypeError:
+                info = self._geo_lookup(use_cache=False)
+        except Exception:
+            info = None
+        self._remember_home_egress(info)
+
+    def _remember_home_egress(self, info: Optional[geo.GeoInfo]) -> None:
+        if info is None or not getattr(info, "ip", ""):
+            return
+        code = str(getattr(info, "country_code", "") or "").strip().upper()
+        with self._lock:
+            self._home_detected["ip"] = str(info.ip)
+            if code:
+                self._home_detected["country"] = code
+            if getattr(info, "city", ""):
+                self._home_detected["city"] = str(info.city)
+            if getattr(info, "region", ""):
+                self._home_detected["region"] = str(info.region)
+            self._state["home_detected"] = dict(self._home_detected)
+            self._save_state()
+
+    def _home_info(self) -> Dict[str, Any]:
+        """The Home Server exit as the API reports it (``available`` when usable)."""
+        country = self._home_country_override or self._home_detected.get("country", "")
+        try:
+            name = geo.country_name(country) if country else ""
+        except ValueError:
+            name = country
+        return {
+            "enabled": self._home_enabled,
+            "available": bool(self._home_enabled and country),
+            "provider": HOME_PROVIDER_ID,
+            "provider_name": HOME_PROVIDER_NAME,
+            "ip": self._home_detected.get("ip", ""),
+            "country": country,
+            "country_name": name,
+            "city": self._home_city_override or self._home_detected.get("city", ""),
+            "region": self._home_region_override or self._home_detected.get("region", ""),
+        }
+
+    def _home_available(self, country: Optional[str] = None) -> bool:
+        info = self._home_info()
+        if not info["available"]:
+            return False
+        return country is None or info["country"] == country
+
+    def _home_mode(self) -> bool:
+        return self._state.get("mode") == "home"
+
+    def _home_server_dict(self) -> Dict[str, Any]:
+        info = self._home_info()
+        return {
+            "id": HOME_SERVER_ID,
+            "provider": HOME_PROVIDER_ID,
+            "provider_name": HOME_PROVIDER_NAME,
+            "hostname": self.relay_host or info["ip"] or "home",
+            "ip": info["ip"],
+            "port": 0,
+            "proto": "direct",
+            "country_code": info["country"],
+            "country_name": info["country_name"],
+            "city": info["city"],
+            "score": 0,
+            "ping_ms": 0,
+            "speed_mbps": 0.0,
+            "sessions": 0,
+            "uptime": 0,
+            "measured_ping_ms": 0,
+            "reachable": True,
+            "is_home": True,
+        }
+
+    @staticmethod
+    def _home_provider_detail() -> Dict[str, Any]:
+        return {
+            "id": HOME_PROVIDER_ID,
+            "name": HOME_PROVIDER_NAME,
+            "servers": 1,
+            "best_ping_ms": 0,
+            "measured_ping_ms": 0,
+            "reachable": True,
+            "best_speed_mbps": None,
+        }
 
     def _tailscale_enabled(self) -> bool:
         """Tailscale is opt-in: explicit flag/env, or state left by an earlier login."""
@@ -952,13 +1120,19 @@ class LinuxVpnGateway:
         self._runner(["ip", "link", "set", "mtu", str(WG_MTU), "up", "dev", WG_INTERFACE])
         self._wg_ready = True
 
-    def _apply_firewall(self, *, vpn_running: bool) -> None:
-        """Apply NAT, TCP MSS clamping, and kill switch for wg0 and tailscale0."""
+    def _apply_firewall(self, *, vpn_running: bool, home: bool = False) -> None:
+        """Apply NAT, TCP MSS clamping, and kill switch for wg0 and tailscale0.
+
+        ``home=True`` is the Home Server exit: eth0 *is* the intended exit,
+        so client -> eth0 forwarding and marked tunnel sockets on eth0 are
+        allowed whatever the kill switch says.
+        """
         # Always drop unknown forwarded traffic by default.
         self._runner(["iptables", "-P", "FORWARD", "DROP"])
         self._runner(["iptables", "-F", "FORWARD"])
         self._runner(["iptables", "-t", "nat", "-F", "POSTROUTING"])
         self._runner(["iptables", "-t", "mangle", "-F", "FORWARD"])
+        self._ensure_home_acct_chain()
 
         # Clamp TCP MSS so double-encapsulated WireGuard/Tailscale -> OpenVPN never stalls.
         self._runner(
@@ -1045,11 +1219,13 @@ class LinuxVpnGateway:
                 ]
             )
 
-        # Allow client -> eth0 passthrough when VPN is intentionally disconnected
-        # OR when the kill switch is disabled. Only block client -> eth0 when the
-        # kill switch is armed AND OpenVPN is connecting/switching or crashed
-        # unexpectedly.
-        passthrough = not vpn_running and (not self._killswitch or self._user_disconnected)
+        # Allow client -> eth0 passthrough when VPN is intentionally disconnected,
+        # when the kill switch is disabled, or when the Home Server exit is the
+        # chosen route. Only block client -> eth0 when the kill switch is armed
+        # AND OpenVPN is connecting/switching or crashed unexpectedly.
+        passthrough = home or (
+            not vpn_running and (not self._killswitch or self._user_disconnected)
+        )
         self._apply_tunnel_output_chains(passthrough=passthrough)
         if passthrough:
             for client_if in CLIENT_INTERFACES:
@@ -1096,6 +1272,67 @@ class LinuxVpnGateway:
                     "MASQUERADE",
                 ]
             )
+
+    def _home_acct_specs(self) -> List[List[str]]:
+        specs: List[List[str]] = []
+        for client_if in CLIENT_INTERFACES:
+            specs.append(["-i", client_if, "-o", self._eth_if, "-j", "RETURN"])
+            specs.append(["-i", self._eth_if, "-o", client_if, "-j", "RETURN"])
+        return specs
+
+    def _ensure_home_acct_chain(self) -> None:
+        """Jump FORWARD -> FREEVPN_HOME_ACCT first; add missing RETURN counters.
+
+        The chain is never flushed, so ``iptables -F FORWARD`` on a firewall
+        refresh only drops the jump (re-inserted here) and byte counters keep
+        counting across refreshes.
+        """
+        self._runner(["iptables", "-N", HOME_ACCT_CHAIN])
+        self._runner(["iptables", "-D", "FORWARD", "-j", HOME_ACCT_CHAIN])
+        self._runner(["iptables", "-I", "FORWARD", "1", "-j", HOME_ACCT_CHAIN])
+        listing = self._runner(["iptables", "-S", HOME_ACCT_CHAIN])
+        existing = {
+            line.strip()
+            for line in (listing.stdout or "").splitlines()
+            if line.strip().startswith(f"-A {HOME_ACCT_CHAIN} ")
+        }
+        for spec in self._home_acct_specs():
+            if " ".join(["-A", HOME_ACCT_CHAIN, *spec]) not in existing:
+                self._runner(["iptables", "-A", HOME_ACCT_CHAIN, *spec])
+
+    def _home_acct_bytes(self) -> Tuple[int, int]:
+        """(download, upload) bytes forwarded between clients and eth0."""
+        res = self._runner(["iptables", "-nvx", "-L", HOME_ACCT_CHAIN])
+        if res.returncode != 0:
+            return (0, 0)
+        down = up = 0
+        for line in (res.stdout or "").splitlines():
+            fields = line.split()
+            # pkts bytes target prot [opt] in out source destination
+            if len(fields) < 8 or not fields[0].isdigit() or not fields[1].isdigit():
+                continue
+            in_if, out_if = fields[-4], fields[-3]
+            count = int(fields[1])
+            if in_if in CLIENT_INTERFACES and out_if == self._eth_if:
+                up += count
+            elif in_if == self._eth_if and out_if in CLIENT_INTERFACES:
+                down += count
+        return (down, up)
+
+    def _egress_bytes(self) -> Tuple[int, int]:
+        """(rx, tx) bytes through the active exit, for usage and session history.
+
+        VPN mode reads tun0. Home mode sums the FREEVPN_HOME_ACCT counters
+        (WireGuard/Tailscale clients) and Quick Tunnel + Apple Network Relay
+        bytes; raw eth0 counters would double-count WireGuard's outer packets
+        and web UI traffic.
+        """
+        if not self._home_mode():
+            return _read_sys_net_bytes(TUN_INTERFACE)
+        down, up = self._home_acct_bytes()
+        with self._tunnel_lock:
+            # Tunnel rx is what phones sent (upload); tx is what they received.
+            return (down + self._tunnel_tx_bytes, up + self._tunnel_rx_bytes)
 
     def _apply_tunnel_output_chains(self, *, passthrough: bool) -> None:
         """Kernel kill switch for Quick Tunnel traffic (sing-box sockets, fwmark 0x100).
@@ -1658,7 +1895,8 @@ class LinuxVpnGateway:
         if not want:
             vpn = "skipped"
         elif not self._vpn_idle():
-            vpn = "running" if self._is_openvpn_running() and self._state.get("running") else "busy"
+            up = self._is_openvpn_running() or self._home_mode()
+            vpn = "running" if up and self._state.get("running") else "busy"
         else:
             with self._lock:
                 target = geo.normalize_country(country or self._state.get("country") or "US")
@@ -2093,6 +2331,22 @@ class LinuxVpnGateway:
                     "error": errors.get(pid),
                 }
             )
+        home = self._home_info()
+        if home["available"]:
+            items.insert(
+                0,
+                {
+                    "id": HOME_PROVIDER_ID,
+                    "name": HOME_PROVIDER_NAME,
+                    "description": f"Direct exit through this gateway ({home['country_name']})",
+                    "requires_auth": False,
+                    "available": True,
+                    "server_count": 1,
+                    "country_count": 1,
+                    "error": None,
+                    "is_home": True,
+                },
+            )
         return {"ok": True, "providers": items}
 
     @staticmethod
@@ -2141,11 +2395,17 @@ class LinuxVpnGateway:
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
-        servers, errors = vpn_providers.fetch_all_servers(country=target, provider=prov)
+        with_home = prov in (None, HOME_PROVIDER_ID) and self._home_available(target)
+        if prov == HOME_PROVIDER_ID:
+            # The home exit is never probed over OpenVPN UDP/TCP: it is local.
+            servers: List[vpn_providers.VpnServer] = []
+            errors: Dict[str, str] = {}
+        else:
+            servers, errors = vpn_providers.fetch_all_servers(country=target, provider=prov)
         with self._lock:
             bad = set(self._state.get("bad_servers") or [])
         probes = self._latency_cache.snapshot()
-        if probe:
+        if probe and servers:
             probes.update(self._probe(servers, bad_servers=bad, force=force))
         ranked = latency.rank_servers_by_latency(
             servers,
@@ -2154,6 +2414,11 @@ class LinuxVpnGateway:
             provider_explicit=prov is not None,
         )
         details = latency.summarize_country_providers(servers, probes=probes)
+        cap = max(1, int(limit))
+        rows = [latency.enrich_server_dict(s, probes) for s in ranked[:cap]]
+        if with_home:
+            details.insert(0, self._home_provider_detail())
+            rows.insert(0, self._home_server_dict())
         return {
             "ok": True,
             "country": target,
@@ -2161,20 +2426,59 @@ class LinuxVpnGateway:
             "providers": details,
             "best_provider": details[0]["id"] if details else None,
             "best_ping_ms": details[0]["best_ping_ms"] if details else None,
-            "servers": [latency.enrich_server_dict(s, probes) for s in ranked[: max(1, int(limit))]],
+            "servers": rows[:cap],
             "provider_errors": errors,
         }
 
     def list_countries(self, *, provider: Optional[str] = None) -> Dict[str, Any]:
         prov = self._normalize_provider(provider)
-        countries, errors = vpn_providers.list_all_countries(
-            provider=prov, probes=self._latency_cache.snapshot()
-        )
+        if prov == HOME_PROVIDER_ID:
+            countries: List[Dict[str, Any]] = []
+            errors: Dict[str, str] = {}
+        else:
+            countries, errors = vpn_providers.list_all_countries(
+                provider=prov, probes=self._latency_cache.snapshot()
+            )
+        home = self._home_info()
+        if home["available"] and prov in (None, HOME_PROVIDER_ID):
+            countries = self._merge_home_country(countries, home)
         return {
             "ok": True,
             "countries": countries,
             "provider_errors": errors,
         }
+
+    def _merge_home_country(
+        self, countries: List[Dict[str, Any]], home: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Put the home country first, led by the ``home`` provider (0 ms)."""
+        code = home["country"]
+        existing = next((c for c in countries if str(c.get("code") or "").upper() == code), None)
+        rest = [c for c in countries if c is not existing]
+        row: Dict[str, Any] = dict(existing) if existing else {
+            "code": code,
+            "name": home["country_name"],
+            "region": geo.country_region(code),
+            "servers": 0,
+            "providers": [],
+            "best_speed_mbps": None,
+            "provider_details": [],
+        }
+        row.update(
+            {
+                "servers": int(row.get("servers") or 0) + 1,
+                "providers": [HOME_PROVIDER_ID]
+                + [p for p in row.get("providers") or [] if p != HOME_PROVIDER_ID],
+                "provider_details": [self._home_provider_detail()]
+                + [d for d in row.get("provider_details") or [] if d.get("id") != HOME_PROVIDER_ID],
+                "best_provider": HOME_PROVIDER_ID,
+                "best_ping_ms": 0,
+                "latency_measured": True,
+                "is_home": True,
+                "home_city": home["city"],
+            }
+        )
+        return [row, *rest]
 
     def list_servers(
         self,
@@ -2392,10 +2696,14 @@ class LinuxVpnGateway:
         """
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
+        if prov == HOME_PROVIDER_ID or server_id == HOME_SERVER_ID:
+            return {"ok": False, "error": HOME_OVPN_ERROR}
         servers, _errors = vpn_providers.fetch_all_servers(country=target, provider=prov)
         if server_id:
             servers = [s for s in servers if s.id == server_id]
         if not servers:
+            if prov is None and not server_id and self._home_available(target):
+                return {"ok": False, "error": HOME_OVPN_ERROR}
             return {"ok": False, "error": f"No servers available for {target}."}
         with self._lock:
             bad = set(self._state.get("bad_servers") or [])
@@ -2585,9 +2893,22 @@ class LinuxVpnGateway:
         ``_from_rotate`` (set by :meth:`rotate`) deprioritizes relays and, in
         Auto mode, providers already visited by earlier rotations.
         ``_end_reason`` overrides how an open history session is closed.
+
+        ``provider="home"``, or Auto mode for the home server's own country,
+        uses the Home Server exit (:meth:`_connect_home`) instead of OpenVPN.
         """
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
+        if (
+            prov == HOME_PROVIDER_ID
+            or server_id == HOME_SERVER_ID
+            or (prov is None and not server_id and self._home_available(target))
+        ):
+            return self._connect_home(
+                explicit=prov == HOME_PROVIDER_ID,
+                killswitch=killswitch,
+                _end_reason=_end_reason,
+            )
         with self._op_lock:
             with self._lock:
                 if killswitch is not None:
@@ -2611,6 +2932,8 @@ class LinuxVpnGateway:
                     _end_reason
                     or ("watchdog" if self._wd_reconnecting else "rotate" if _from_rotate else "switch")
                 )
+                self._state["mode"] = ""
+                self._state["region"] = ""
                 self._stop_openvpn_process()
                 if not self._wd_reconnecting:
                     # A watchdog failover keeps the kill switch armed; a user
@@ -2801,6 +3124,8 @@ class LinuxVpnGateway:
                                 "killswitch": self._killswitch,
                                 "error": None,
                                 "index": int(index) + (attempt_idx - 1),
+                                "mode": "vpn",
+                                "region": egress_info.region,
                             }
                         )
                         self._save_state()
@@ -2836,6 +3161,113 @@ class LinuxVpnGateway:
                 self._save_state()
             return self.status(check_egress=False)
 
+    def _connect_home(
+        self,
+        *,
+        explicit: bool,
+        killswitch: Optional[bool] = None,
+        _end_reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Route clients straight out this gateway's eth0 (the Home Server exit).
+
+        Ends any OpenVPN session, opens the firewall for client -> eth0 (the
+        kill switch does not apply: eth0 is the chosen exit) and opens a
+        history session. ``explicit`` pins ``provider="home"``; otherwise the
+        user stays in Auto mode for the home country.
+        """
+        with self._op_lock:
+            with self._lock:
+                if killswitch is not None:
+                    self._killswitch = bool(killswitch)
+                    self._state["killswitch"] = self._killswitch
+                home = self._home_info()
+                if not home["available"]:
+                    reason = (
+                        "Home Server exit is turned off (FREEVPN_HOME_ENABLE=0)."
+                        if not home["enabled"]
+                        else "Home Server location is unknown; set FREEVPN_HOME_COUNTRY "
+                        "or restart the gateway while it is online."
+                    )
+                    self._state.update({"connecting": False, "status_detail": "", "error": reason})
+                    self._save_state()
+                    return self.status(check_egress=False)
+                target = home["country"]
+                self._requested_provider = HOME_PROVIDER_ID if explicit else None
+                self._state["requested_provider"] = self._requested_provider or ""
+                self._state["auto_provider"] = not explicit
+                self._rotation_providers.pop(target, None)
+                self._rotation_relays.pop(target, None)
+                self._state.update(
+                    {
+                        "running": False,
+                        "connecting": True,
+                        "disconnecting": False,
+                        "status_detail": f"Switching to {HOME_PROVIDER_NAME} exit...",
+                        "error": None,
+                        "country": target,
+                        "country_name": home["country_name"],
+                    }
+                )
+                self._end_session(_end_reason or "switch")
+                self._stop_openvpn_process()
+                # eth0 is the exit now, so the kill switch has nothing to guard:
+                # treat it like an intentional VPN-off for the watchdog.
+                self._user_disconnected = True
+                self._wd_retries = 0
+                self._wd_probe_failures = 0
+                self._state["mode"] = "home"
+                self._apply_firewall(vpn_running=False, home=True)
+
+            # Network probe outside _lock so status() stays responsive.
+            info = self._probe_egress()
+            observed = str(getattr(info, "country_code", "") or "").upper() if info else ""
+            if info is not None and (not observed or observed == target):
+                self._remember_home_egress(info)
+            home = self._home_info()
+            with self._lock:
+                if observed and observed != target:
+                    egress = EGRESS_NOT_US
+                    detail = (
+                        f"Egress {info.ip} geolocates to {observed}, not {target}; "
+                        "set FREEVPN_HOME_COUNTRY if the home location is wrong."
+                    )
+                else:
+                    egress = EGRESS_US if observed else EGRESS_UNKNOWN
+                    detail = ""
+                ip = (info.ip if info is not None else "") or home["ip"]
+                self._state.update(
+                    {
+                        "running": True,
+                        "connecting": False,
+                        "disconnecting": False,
+                        "status_detail": "",
+                        "mode": "home",
+                        "pid": None,
+                        "provider": HOME_PROVIDER_ID,
+                        "provider_name": HOME_PROVIDER_NAME,
+                        "country": target,
+                        "country_name": home["country_name"],
+                        "city": home["city"],
+                        "region": home["region"],
+                        "ip": ip,
+                        "server": ip or "home",
+                        "hostname": self.relay_host or ip or "home",
+                        "egress": egress,
+                        "egress_detail": detail,
+                        "ping_ms": 0,
+                        "measured_ping_ms": 0,
+                        "speed_mbps": None,
+                        "tunnel_if": self._eth_if,
+                        "connected_at": time.time(),
+                        "killswitch": self._killswitch,
+                        "error": None,
+                        "index": 0,
+                    }
+                )
+                self._save_state()
+                self._start_session(target, HOME_PROVIDER_ID, ip or "home")
+            return self.status(check_egress=False)
+
     def disconnect(self) -> Dict[str, Any]:
         with self._op_lock:
             with self._lock:
@@ -2848,6 +3280,7 @@ class LinuxVpnGateway:
                 self._state["status_detail"] = "Stopping VPN tunnel..."
                 self._end_session("disconnect")
                 self._stop_openvpn_process()
+                self._state["mode"] = ""
                 self._apply_firewall(vpn_running=False)
                 self._state.update(
                     {
@@ -2859,6 +3292,8 @@ class LinuxVpnGateway:
                         "tunnel_if": "",
                         "ip": "",
                         "city": "",
+                        "region": "",
+                        "egress_detail": "",
                         "egress": EGRESS_DOWN,
                         "connected_at": None,
                         "error": None,
@@ -2915,7 +3350,12 @@ class LinuxVpnGateway:
         ``provider=None`` keeps the user's mode (Auto or the pinned provider),
         never the provider Auto happened to land on, so Auto keeps rotating
         across every provider in the country and wraps around cleanly.
+        The Home Server exit has a single direct route, so rotating it is a
+        no-op that reports :data:`HOME_ROTATE_MESSAGE`.
         """
+        noop = self._home_rotate_noop(country, provider)
+        if noop is not None:
+            return noop
         with self._lock:
             target = (
                 geo.normalize_country(country)
@@ -2939,6 +3379,23 @@ class LinuxVpnGateway:
                     self._rotation_providers[target] = provs + [current_provider]
         extra = {"_end_reason": _end_reason} if _end_reason else {}
         return self.connect(country=target, provider=prov, index=next_index, _from_rotate=True, **extra)
+
+    def _home_rotate_noop(
+        self, country: Optional[str], provider: Optional[str]
+    ) -> Optional[Dict[str, Any]]:
+        """Status + message when a rotate would only re-pick the Home Server exit."""
+        with self._lock:
+            if not self._home_mode() or not self._state.get("running"):
+                return None
+            home_country = self._state.get("country") or ""
+            if country and geo.normalize_country(country) != home_country:
+                return None
+            prov = self._normalize_provider(provider)
+            if provider is not None and prov not in (None, HOME_PROVIDER_ID):
+                return None
+            # rotate_async's worker arrives here with connecting=True set.
+            self._state.update({"connecting": False, "status_detail": ""})
+            return {**self.status(check_egress=False), "ok": True, "rotated": False, "message": HOME_ROTATE_MESSAGE}
 
     # -- async connect/rotate ------------------------------------------------
 
@@ -2978,9 +3435,18 @@ class LinuxVpnGateway:
         index: int = 0,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
+        prov = self._normalize_provider(provider)
+        detail = f"Fetching {geo.country_name(target)} servers..."
+        if prov == HOME_PROVIDER_ID or server_id == HOME_SERVER_ID or (
+            prov is None and not server_id and self._home_available(target)
+        ):
+            home = self._home_info()
+            if home["available"]:
+                target = home["country"]
+                detail = f"Switching to {HOME_PROVIDER_NAME} exit..."
         return self._run_async(
             "freevpn-connect",
-            f"Fetching {geo.country_name(target)} servers...",
+            detail,
             target,
             lambda: self.connect(
                 country=target,
@@ -2998,6 +3464,9 @@ class LinuxVpnGateway:
         provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country) if country else None
+        noop = self._home_rotate_noop(target, provider)
+        if noop is not None:
+            return noop
         return self._run_async(
             "freevpn-rotate",
             "Switching to another server...",
@@ -3061,6 +3530,9 @@ class LinuxVpnGateway:
                 or self._state.get("disconnecting")
                 or (self._async_thread is not None and self._async_thread.is_alive())
             )
+            if self._home_mode():
+                # eth0 is the exit: nothing to fail over to, never dial OpenVPN.
+                return "home"
             if self._user_disconnected or busy:
                 return "idle"
             proc_alive = self._is_openvpn_running()
@@ -3099,12 +3571,12 @@ class LinuxVpnGateway:
     # -- session history + data usage ----------------------------------------
 
     def _sample_usage(self) -> None:
-        """Credit tun0 bytes since the last sample to the open session and today."""
+        """Credit exit bytes since the last sample to the open session and today."""
         with self._usage_lock:
             if self._history.active is None:
                 self._usage_last = None
                 return
-            rx, tx = _read_sys_net_bytes(TUN_INTERFACE)
+            rx, tx = self._egress_bytes()
             last = self._usage_last
             self._usage_last = (rx, tx)
             if last is None or rx < last[0] or tx < last[1]:
@@ -3124,7 +3596,7 @@ class LinuxVpnGateway:
         # Baseline and session open under one lock so a concurrent scheduler
         # sample cannot see "no active session" and wipe the fresh baseline.
         with self._usage_lock:
-            self._usage_last = _read_sys_net_bytes(TUN_INTERFACE)
+            self._usage_last = self._egress_bytes()
             try:
                 self._history.start(country=country, provider=provider, server=server)
             except OSError:
@@ -3211,6 +3683,8 @@ class LinuxVpnGateway:
                 or self._wd_reconnecting
                 or (self._async_thread is not None and self._async_thread.is_alive())
             )
+            if self._home_mode() and self._state.get("running"):
+                return "home"  # a single direct exit: nothing to rotate to
             if self._user_disconnected or busy or not self._state.get("running"):
                 return "idle"
             connected_at = float(self._state.get("connected_at") or now)
@@ -3241,6 +3715,8 @@ class LinuxVpnGateway:
         name = geo.country_name(country)
         if not provider:
             return name
+        if provider == HOME_PROVIDER_ID:
+            return f"{name} - {HOME_PROVIDER_NAME}"
         prov = vpn_providers.PROVIDERS.get(provider)
         return f"{name} - {getattr(prov, 'name', provider)}"
 
@@ -3263,7 +3739,10 @@ class LinuxVpnGateway:
         with self._lock:
             self._killswitch = bool(enabled)
             self._state["killswitch"] = self._killswitch
-            self._apply_firewall(vpn_running=self._is_openvpn_running())
+            self._apply_firewall(
+                vpn_running=self._is_openvpn_running(),
+                home=self._home_mode() and bool(self._state.get("running")),
+            )
             self._save_state()
             return self.status(check_egress=False)
 
@@ -3297,19 +3776,23 @@ class LinuxVpnGateway:
         with self._lock:
             connecting = bool(self._state.get("connecting"))
             disconnecting = bool(self._state.get("disconnecting"))
-            proc_alive = self._is_openvpn_running()
-            tun_up = self._is_tun_up() if proc_alive else False
+            home_mode = self._home_mode()
             verified_running = bool(self._state.get("running"))
-
-            # Only report running when OpenVPN is alive, tun0 actually exists,
-            # egress was verified, and no connect/disconnect transition is active.
-            alive = bool(
-                verified_running
-                and proc_alive
-                and tun_up
-                and not connecting
-                and not disconnecting
-            )
+            if home_mode:
+                # The Home Server exit is eth0 itself: no OpenVPN pid or tun0.
+                alive = bool(verified_running and not connecting and not disconnecting)
+            else:
+                proc_alive = self._is_openvpn_running()
+                tun_up = self._is_tun_up() if proc_alive else False
+                # Only report running when OpenVPN is alive, tun0 actually exists,
+                # egress was verified, and no connect/disconnect transition is active.
+                alive = bool(
+                    verified_running
+                    and proc_alive
+                    and tun_up
+                    and not connecting
+                    and not disconnecting
+                )
             if verified_running and not connecting and not disconnecting and not alive:
                 self._state.update(
                     {
@@ -3328,11 +3811,14 @@ class LinuxVpnGateway:
                 info = self._probe_egress()
                 if info is not None:
                     self._state["ip"] = info.ip
-                    self._state["city"] = info.city
+                    if info.city or not home_mode:
+                        self._state["city"] = info.city
 
-            bytes_in, bytes_out = (
-                _read_sys_net_bytes(TUN_INTERFACE) if alive else (0, 0)
-            )
+            bytes_in, bytes_out = self._egress_bytes() if alive else (0, 0)
+            if alive:
+                mode = "home" if home_mode else "vpn"
+            else:
+                mode = "idle"
             wg = self.wireguard_stats()
             ts = self.tailscale_status()
             return {
@@ -3341,7 +3827,8 @@ class LinuxVpnGateway:
                 "connecting": connecting,
                 "disconnecting": disconnecting,
                 "status_detail": self._state.get("status_detail", ""),
-                "pid": self._read_pid() if alive else None,
+                "pid": self._read_pid() if alive and not home_mode else None,
+                "mode": mode,
                 "country": self._state.get("country", "US"),
                 "country_name": self._state.get("country_name", "United States"),
                 "provider": self._state.get("provider", ""),
@@ -3350,18 +3837,21 @@ class LinuxVpnGateway:
                 "hostname": self._state.get("hostname", ""),
                 "ip": self._state.get("ip", "") if alive else "",
                 "city": self._state.get("city", "") if alive else "",
+                "region": self._state.get("region", "") if alive else "",
                 "egress": self._state.get("egress", EGRESS_DOWN) if alive else EGRESS_DOWN,
+                "egress_detail": self._state.get("egress_detail", "") if alive else "",
                 "ping_ms": self._state.get("ping_ms"),
                 "measured_ping_ms": self._state.get("measured_ping_ms"),
                 "requested_provider": self._requested_provider or "",
                 "auto_provider": self._requested_provider is None,
                 "speed_mbps": self._state.get("speed_mbps"),
-                "tunnel_if": TUN_INTERFACE if alive else "",
+                "tunnel_if": (self._eth_if if home_mode else TUN_INTERFACE) if alive else "",
                 "bytes_in": bytes_in,
                 "bytes_out": bytes_out,
                 "connected_at": self._state.get("connected_at") if alive else None,
                 "killswitch": self._killswitch,
                 "error": self._state.get("error"),
+                "home_exit": self._home_info(),
                 **wg,
                 "ts_installed": ts.get("ts_installed", False),
                 "ts_running": ts.get("ts_running", False),

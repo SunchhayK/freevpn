@@ -76,6 +76,8 @@ DEFAULT_PRIOR = 0.5
 #: Base connect success rate per provider: the cert-only LEAP providers run
 #: their own gateways, VPNGate relays are volunteer machines that churn.
 PROVIDER_PRIORS: Dict[str, float] = {
+    # The gateway's own internet connection (Home Server exit): no relay to fail.
+    "home": 1.0,
     "riseup": 0.8,
     "coopvpn": 0.75,
     "vpngate": 0.6,
