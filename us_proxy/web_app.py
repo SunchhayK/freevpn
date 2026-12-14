@@ -1005,22 +1005,15 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self._send_json(result)
         return True
 
-    #: How this request authenticated: "bearer", "open" (no token) or "".
-    auth_via = ""
-
     def _authorized(self) -> bool:
         token = self.server.auth_token
         if not token:
-            self.auth_via = "open"
             return True
         header = self.headers.get("Authorization", "")
         if header.startswith("Bearer "):
-            ok = _same_secret(header[7:].strip(), token)
-            self.auth_via = "bearer" if ok else ""
-            return ok
+            return _same_secret(header[7:].strip(), token)
         # The admin token never travels in a URL (logs, history, QR photos):
         # phones download profiles with the per-install profile key instead.
-        self.auth_via = ""
         return False
 
     def send_response(self, code: int, message: Optional[str] = None) -> None:
@@ -1083,7 +1076,6 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         # One handler serves every request on a keep-alive connection: reset.
-        self.auth_via = ""
         self.status_sent = 0
         self._do_get()
 

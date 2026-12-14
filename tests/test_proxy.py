@@ -6218,6 +6218,101 @@ class TestKillSwitchGapsFound(LeakProtectionHarness):
         self.assertEqual(status["warning"], vpn_backend.KILLSWITCH_UNKNOWN)
         self.assertIs(status["firewall_cleanup_pending"], True)
 
+    @staticmethod
+    def _removal_batches(runner):
+        """Privileged batches that flush the anchor (``pfctl -a ... -F rules``)."""
+        return [batch for batch in runner.calls if "-F rules" in json.dumps(batch)]
+
+    def _fresh_start(self, tmp, runner, state=None, **patches):
+        """A start on the live seam whose launch brings a fake OpenVPN up."""
+        holder = {}
+        runner._on_run = lambda batch: holder["backend"].pid_file.write_text("4242\n")
+        backend = self._seam(
+            tmp, runner, geo_lookup=lambda **kwargs: US_GEO, openvpn=FAKE_OPENVPN
+        )
+        holder["backend"] = backend
+        if state is not None:
+            backend.write_state(dict(state))
+        dns = self._patch_dns(previous=patches.pop("previous", ("192.168.1.1",)))
+        self._patch_netstat()
+        with mock.patch.object(vpn_backend, "_pid_alive", return_value=True), \
+                mock.patch.object(backend, "_wait_for_exit", return_value=True), \
+                mock.patch.object(backend, "current_remote", return_value="203.0.113.9:1194"):
+            result = backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+        return backend, dns, result
+
+    def test_an_install_that_loads_no_rules_on_a_running_tunnel_rolls_back_clean(self):
+        # ``vpn start`` on an already-running protected tunnel: the narrowing
+        # install loads no rules and the cleanup flushes the anchor.  The
+        # rollback used to re-record the flushed anchor's keys from the old
+        # state and warn that the host "stays blocked" with no anchor loaded.
+        runner = SeamPrivilegedRunner(rule_count="0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN)
+            backend.pid_file.write_text("4242\n")
+            backend.write_state(dict(self.ARMED))
+            dns = self._patch_dns()
+            self._patch_netstat()
+            with mock.patch.object(vpn_backend, "_pid_alive", return_value=True), \
+                    mock.patch.object(vpn_backend, "_process_comm", return_value=FAKE_OPENVPN), \
+                    mock.patch.object(backend, "_wait_for_exit", return_value=True), \
+                    mock.patch.object(backend, "current_remote", return_value="203.0.113.9:1194"), \
+                    mock.patch.object(
+                        backend, "_verify_egress", return_value={"egress": vpn_backend.EGRESS_US}
+                    ):
+                result = backend.start(timeout=0.05, poll_interval=0.0)
+                state = backend.read_state()
+                status = backend.status(check_egress=False)
+
+        self.assertFalse(result["running"])
+        self.assertIn("no rules", result["error"])
+        self.assertEqual(len(self._removal_batches(runner)), 1)
+        for key in ("firewall", "firewall_cleanup_pending", "tunnel_if", "dns", "warning"):
+            self.assertNotIn(key, state, key)
+            self.assertNotIn(key, result, key)
+        self.assertEqual(state["stop_reason"], "rollback")
+        self.assertNotIn("warning", status)
+        self.assertEqual(dns.set_resolvers.call_args_list[-1], mock.call(self.SERVICE, ["192.168.1.1"]))
+
+    def test_a_cancelled_cleanup_of_its_own_install_is_retried_by_the_rollback(self):
+        # Fresh start, no anchor before: the install loads no rules and the
+        # removal prompt is cancelled.  The rollback's stop batch (the same
+        # prompt that ends OpenVPN) retries the removal instead of leaving the
+        # anchor pending for a manual ``vpn stop``.
+        runner = self._cancelling(cancel_from=2, cancel_to=3)
+        runner.rule_count = "0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, _dns, result = self._fresh_start(tmp, runner)
+            state = backend.read_state()
+            teardown = backend._leak_teardown_commands(state)
+
+        self.assertFalse(result["running"])
+        self.assertIn("no rules", result["error"])
+        self.assertEqual(len(self._removal_batches(runner)), 2)
+        self.assertEqual(teardown, [])
+        for key in ("firewall", "firewall_cleanup_pending", "tunnel_if", "warning"):
+            self.assertNotIn(key, state, key)
+        self.assertEqual(state["stop_reason"], "rollback")
+
+    def test_a_flush_also_clears_an_older_pending_cleanup(self):
+        # A kept record that is only ``firewall_cleanup_pending`` (an earlier
+        # cancelled removal) rides into the start; its install loads no rules
+        # and the cleanup flush succeeds, so nothing is pending any more and
+        # the next ``vpn stop`` needs no prompt.
+        pending = dict(self.ARMED, running=False, started=False, pid=None, firewall_cleanup_pending=True)
+        pending.pop("firewall")
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = SeamPrivilegedRunner(rule_count="0\n")
+            backend, _dns, result = self._fresh_start(tmp, runner, state=pending)
+            state = backend.read_state()
+            teardown = backend._leak_teardown_commands(state)
+
+        self.assertFalse(result["running"])
+        self.assertEqual(len(self._removal_batches(runner)), 1)
+        self.assertEqual(teardown, [])
+        for key in ("firewall", "firewall_cleanup_pending", "boot_id", "warning"):
+            self.assertNotIn(key, state, key)
+
     def test_a_cancelled_rollback_stop_of_an_unprotected_tunnel_still_says_off(self):
         runner = self._cancelling()
         with tempfile.TemporaryDirectory() as tmp:

@@ -777,12 +777,6 @@
       const res = await A.apiOptional("/api/version");
       version = (res && res.version) || "";
     } catch (_) {}
-    if (!version) {
-      try {
-        const res = await fetch("/healthz", { cache: "no-store" });
-        if (res.ok) version = (await res.json()).version || "";
-      } catch (_) {}
-    }
     if (!version) return;
     applyVersion(version);
   }

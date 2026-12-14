@@ -1569,6 +1569,18 @@ class VpnBackend:
             state.get("firewall") or state.get("firewall_cleanup_pending")
         )
 
+    def _keep_verified_firewall(self, result: Dict[str, Any]) -> bool:
+        """Whether a rollback after a failed protection step must keep the anchor.
+
+        Only a kill switch :meth:`_apply_leak_protection` left *verified* loaded
+        (``firewall: True``: a kept anchor the failure came before re-installing)
+        is kept.  A flushed anchor (``False``) has nothing to keep, and a
+        ``firewall_cleanup_pending`` this attempt just recorded (its own removal
+        prompt was cancelled) is retried in the rollback's stop batch, the same
+        prompt that ends OpenVPN, rather than left for a manual ``vpn stop``.
+        """
+        return self.killswitch and result.get("firewall") is True
+
     def _kept_protection(self, archived: Dict[str, Any]) -> Dict[str, Any]:
         """Leak-protection keys left armed across a stop (``{}`` when none).
 
@@ -1909,10 +1921,12 @@ class VpnBackend:
                     self.write_state(result)
                 else:
                     # The removal flushed the whole anchor, a dead tunnel's
-                    # leftover rules included, so nothing is armed now.  Saying
-                    # so keeps the rollback from recording that leftover as
-                    # still in force.
+                    # leftover rules (or an earlier cancelled removal) included,
+                    # so nothing is armed or pending now.  Saying so keeps the
+                    # rollback from recording that leftover as still in force.
                     result["firewall"] = False
+                    result.pop("firewall_cleanup_pending", None)
+                    result.pop("boot_id", None)
             # The rules always come off before the resolvers are repointed: a
             # restore that ran first would hand traffic to a resolver the
             # anchor still blocks.
@@ -2243,12 +2257,12 @@ class VpnBackend:
                 except VpnBackendError as exc:
                     # The relay's tunnel came up and its exit was already verified,
                     # so a local step failing says nothing about the relay.  An
-                    # armed kill switch stays armed: see ``_keep_firewall``.
+                    # armed kill switch stays armed: see ``_keep_verified_firewall``.
                     return self._rollback(
                         state,
                         str(exc),
                         demote=False,
-                        keep_firewall=self._keep_firewall(archived),
+                        keep_firewall=self._keep_verified_firewall(state),
                     )
                 # A tunnel started before session history existed (or whose
                 # history file was cleared) gets an entry now.
@@ -2491,8 +2505,13 @@ class VpnBackend:
         # so ``_wait_for_pid`` would report the stale one as started.
         self._forget_pid()
         endpoints = [self.server_endpoint(server) for server in usable]
+        # The kept keys ride into the result whatever the runner (so the fake
+        # seams record the state a live start does); rendering rules, reading
+        # the management socket and polling the routing table stay live-only.
         kept_if, kept_relays, kept_rules = (
-            self._kept_anchor_rules(kept, endpoints) if kept else ("", [], "")
+            self._kept_anchor_rules(kept, endpoints)
+            if kept and self._runner is osascript_runner
+            else ("", [], "")
         )
         launched_at = time.monotonic()
         if self._helper_active():
@@ -2636,9 +2655,9 @@ class VpnBackend:
                 # The relay's tunnel came up and its exit was already verified,
                 # so a local step failing says nothing about the relay.
                 # ``result`` says what is in force now: a kept anchor the
-                # failure left loaded (or pending), or nothing at all.
+                # failure left loaded, or nothing worth keeping.
                 return self._rollback(
-                    result, str(exc), demote=False, keep_firewall=self._keep_firewall(result)
+                    result, str(exc), demote=False, keep_firewall=self._keep_verified_firewall(result)
                 )
             self._open_session(result)
 

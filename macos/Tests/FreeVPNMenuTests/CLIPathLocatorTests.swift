@@ -35,27 +35,43 @@ final class CLIPathLocatorTests: XCTestCase {
         }
     }
 
-    func testConfiguredPathIsUsedOnlyWhenItRuns() {
-        for developerBuild in [true, false] {
-            XCTAssertEqual(
-                resolve(
-                    configuredPath: "/opt/checkout/us-proxy",
-                    developerBuild: developerBuild,
-                    isExecutable: { $0 == "/opt/checkout/us-proxy" || $0 == self.bundledCLI }
-                ),
-                "/opt/checkout/us-proxy",
-                "developerBuild=\(developerBuild)"
-            )
-            // A saved path that no longer runs falls through to the bundle.
-            XCTAssertEqual(
-                resolve(
-                    configuredPath: "/gone/us-proxy",
-                    developerBuild: developerBuild,
-                    isExecutable: { $0 == self.bundledCLI }
-                ),
-                bundledCLI
-            )
-        }
+    func testSavedPathIsADeveloperBuildOverrideThatMustRun() {
+        // Developer build: a saved path that runs wins over the environment and
+        // the ancestor walk once the bundled copy is absent ...
+        XCTAssertEqual(
+            resolve(
+                environment: ["US_PROXY_CLI": "/custom/bin/us-proxy"],
+                configuredPath: "/opt/checkout/us-proxy",
+                developerBuild: true,
+                isExecutable: { $0 == "/opt/checkout/us-proxy" || $0 == "/custom/bin/us-proxy" }
+            ),
+            "/opt/checkout/us-proxy"
+        )
+        // ... but never over the bundled copy, and one that no longer runs is skipped.
+        XCTAssertEqual(
+            resolve(configuredPath: "/opt/checkout/us-proxy", developerBuild: true,
+                    isExecutable: { $0 == "/opt/checkout/us-proxy" || $0 == self.bundledCLI }),
+            bundledCLI
+        )
+        XCTAssertEqual(
+            resolve(configuredPath: "/gone/us-proxy", developerBuild: true,
+                    isExecutable: { $0 == self.bundledCLI }),
+            bundledCLI
+        )
+    }
+
+    func testReleaseBuildIgnoresASavedPath() {
+        // A defaults entry is writable by any process running as the user, so a
+        // release app must not let it redirect which us-proxy runs.
+        XCTAssertEqual(
+            resolve(configuredPath: "/opt/planted/us-proxy", developerBuild: false,
+                    isExecutable: { $0 == "/opt/planted/us-proxy" || $0 == self.bundledCLI }),
+            bundledCLI
+        )
+        XCTAssertNil(
+            resolve(configuredPath: "/opt/planted/us-proxy", developerBuild: false,
+                    isExecutable: { $0 == "/opt/planted/us-proxy" })
+        )
     }
 
     func testReleaseBuildIgnoresEnvironmentAncestorsAndConventionalPlaces() {

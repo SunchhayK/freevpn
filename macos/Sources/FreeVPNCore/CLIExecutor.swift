@@ -36,8 +36,14 @@ public enum CLIError: Error, LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .executableNotFound:
-            return "FreeVPN can't find its us-proxy tool. Move FreeVPN.app back into the us-vpn-free folder "
-                + "and check again, or set US_PROXY_CLI to the tool's path."
+            if CLIPathLocator.isDeveloperBuild {
+                return "FreeVPN can't find its us-proxy tool. Move FreeVPN.app back into the us-vpn-free folder "
+                    + "and check again, or set US_PROXY_CLI to the tool's path."
+            }
+            // A release app runs only its bundled copy, so the fixes above do
+            // not apply: the bundle itself is incomplete.
+            return "FreeVPN can't find the us-proxy tool inside its app bundle. "
+                + "Reinstall FreeVPN, or rebuild it with macos/build-app.sh."
         case .nonZeroExit(let code, let message):
             return message.isEmpty ? "CLI exited with status \(code)" : message
         case .invalidJSON(let detail):
@@ -52,16 +58,16 @@ public enum CLIError: Error, LocalizedError, Equatable {
 
 /// Finds the `us-proxy` launcher the app will execute.
 ///
-/// A path the user saved by hand wins when it runs, then the copy shipped
-/// inside the bundle (`build-app.sh` copies `us-proxy` and the `us_proxy`
-/// package into `Contents/Resources`).  A release app stops there: it must
-/// never run a `us-proxy` it finds elsewhere on disk, nor let the environment
-/// redirect it.  Developer builds (`swift run`, the test target) additionally
-/// honour `US_PROXY_CLI`, walk up from the bundle or executable to find the
-/// checkout, and try a few conventional checkout locations.  The current
-/// directory is never searched.
+/// A release app runs only the copy shipped inside its bundle (`build-app.sh`
+/// copies `us-proxy` and the `us_proxy` package into `Contents/Resources`):
+/// it must never run a `us-proxy` it finds elsewhere on disk, nor let a saved
+/// default or the environment redirect it.  Developer builds (`swift run`, the
+/// test target) also honour a path saved under `configuredPathKey`, then
+/// `US_PROXY_CLI`, walk up from the bundle or executable to find the checkout,
+/// and try a few conventional checkout locations.  The current directory is
+/// never searched.
 public enum CLIPathLocator {
-    /// Defaults key for a path the user chose by hand.
+    /// Defaults key for a path a developer chose by hand (developer builds only).
     public static let configuredPathKey = "com.usproxy.freevpn.cliPath"
 
     /// True for `swift build`/`swift test` (debug) binaries, false for the
@@ -93,10 +99,6 @@ public enum CLIPathLocator {
         homeDirectory: String = NSHomeDirectory(),
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> String? {
-        if let configured = configuredPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !configured.isEmpty, isExecutable(configured) {
-            return configured
-        }
         let bundled = bundledPath(bundleURL: bundleURL)
         if isExecutable(bundled) {
             return bundled
@@ -107,6 +109,10 @@ public enum CLIPathLocator {
             return nil
         }
 
+        if let configured = configuredPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configured.isEmpty, isExecutable(configured) {
+            return configured
+        }
         if let envPath = environment["US_PROXY_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envPath.isEmpty {
             return envPath
@@ -209,7 +215,10 @@ public final class ProcessCLIExecutor: CLIExecuting, Sendable {
 
     public func execute(arguments: [String]) async throws -> CLIOutput {
         guard let resolvedPath = usablePath else {
-            throw CLIError.executableNotFound(cliPath ?? "")
+            // Name the path that was tried, for Diagnostics.
+            throw CLIError.executableNotFound(
+                cliPath ?? CLIPathLocator.bundledPath(bundleURL: Bundle.main.bundleURL)
+            )
         }
         let timeout = timeoutPolicy(arguments)
         let commandLabel = arguments.prefix(2).joined(separator: " ")

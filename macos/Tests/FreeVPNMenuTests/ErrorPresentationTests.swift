@@ -46,7 +46,13 @@ final class ErrorPresentationTests: XCTestCase {
     func testExecutableNotFoundNamesNoHomeFolder() {
         let text = UserFacingError.describe(CLIError.executableNotFound("/Users/someone/us-proxy"))
         XCTAssertFalse(text.contains("/Users/"))
-        XCTAssertTrue(text.contains("US_PROXY_CLI"))
+        if CLIPathLocator.isDeveloperBuild {
+            XCTAssertTrue(text.contains("US_PROXY_CLI"))
+        } else {
+            // A release app never consults US_PROXY_CLI, so it must not suggest it.
+            XCTAssertFalse(text.contains("US_PROXY_CLI"))
+            XCTAssertTrue(text.contains("app bundle"))
+        }
     }
 
     func testProcessExecutorReadsQuickOutputAndTimesOut() async throws {
@@ -79,7 +85,8 @@ final class ErrorPresentationTests: XCTestCase {
             _ = try await exec.execute(arguments: ["vpn", "status"])
             XCTFail("expected executableNotFound")
         } catch let error as CLIError {
-            XCTAssertEqual(error, .executableNotFound(""))
+            // The error names the bundled path that was tried, for Diagnostics.
+            XCTAssertEqual(error, .executableNotFound(CLIPathLocator.bundledPath(bundleURL: Bundle.main.bundleURL)))
         } catch {
             XCTFail("unexpected \(error)")
         }
