@@ -204,9 +204,23 @@ private struct CountryRowView: View {
         store.phase == .connecting && store.selectedCountryCode.caseInsensitiveCompare(country.code) == .orderedSame
     }
 
+    /// Connected here, but mid-switch to somewhere else.
+    private var isLeaving: Bool { isConnectedCountry && store.phase == .connecting && !isConnectingTarget }
+    private var isConnectedOffline: Bool { isConnectedCountry && !store.networkOnline }
+    /// Row accent: emerald when the tunnel here is healthy, amber when not.
+    private var accent: Color { isLeaving || isConnectedOffline ? palette.amber : palette.emerald }
+    private var statusSymbol: String {
+        if isLeaving { return "arrow.right.circle.fill" }
+        if isConnectedOffline { return "wifi.slash" }
+        return "checkmark.circle.fill"
+    }
+
     private var cityLine: String {
         if isConnectingTarget && !isConnectedCountry {
             return "Connecting…"
+        }
+        if isLeaving {
+            return "Leaving…"
         }
         if isConnectedCountry {
             return store.networkOnline ? "Connected" : "Connected · offline"
@@ -238,17 +252,17 @@ private struct CountryRowView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(country.name)
                                 .font(.system(size: 13, weight: isConnectedCountry ? .semibold : .medium))
-                                .foregroundColor(isConnectedCountry ? palette.emerald : palette.textPrimary)
+                                .foregroundColor(isConnectedCountry ? accent : palette.textPrimary)
                                 .lineLimit(1)
                             HStack(spacing: 3) {
                                 if isConnectedCountry {
-                                    Image(systemName: "checkmark.circle.fill")
+                                    Image(systemName: statusSymbol)
                                         .font(.system(size: 9.5))
-                                        .foregroundColor(palette.emerald)
+                                        .foregroundColor(accent)
                                 }
                                 Text(cityLine)
                                     .font(.system(size: 11))
-                                    .foregroundColor(isConnectedCountry ? palette.emerald : palette.textMuted)
+                                    .foregroundColor(isConnectedCountry ? accent : palette.textMuted)
                                     .lineLimit(1)
                             }
                             .help(country.cities.isEmpty ? "" : "Cities: \(country.cities.joined(separator: ", "))")
@@ -307,7 +321,7 @@ private struct CountryRowView: View {
             .padding(.vertical, 5)
             .background(
                 isConnectedCountry
-                    ? palette.emerald.opacity(0.10)
+                    ? accent.opacity(0.10)
                     : (isHovering || isExpanded ? palette.cardElevated : Color.clear)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8))

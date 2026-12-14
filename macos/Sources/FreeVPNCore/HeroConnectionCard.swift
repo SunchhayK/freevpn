@@ -22,6 +22,8 @@ public struct HeroConnectionCard: View {
     private var runningOffline: Bool { running && !store.networkOnline && !transitioning }
     /// Auto-reconnect is counting down or waiting for the network.
     private var reconnectPending: Bool { store.reconnectState.isActive && !running && !transitioning }
+    /// Connecting while the old tunnel is still up: a country switch.
+    private var switching: Bool { store.phase == .connecting && running }
 
     private var stateColor: Color {
         if offline { return palette.textMuted }
@@ -39,7 +41,7 @@ public struct HeroConnectionCard: View {
         if offline || runningOffline { return "No internet" }
         switch store.phase {
         case .connected: return "Protected"
-        case .connecting: return "Connecting…"
+        case .connecting: return switching ? "Switching…" : "Connecting…"
         case .rotating: return "Switching server…"
         case .disconnecting: return "Disconnecting…"
         case .disconnected: return running ? "Protected" : "Not protected"
@@ -85,10 +87,11 @@ public struct HeroConnectionCard: View {
         VStack(alignment: .leading, spacing: 12) {
             statusRow
             actionRow
-            if running && !runningOffline {
+            // Hidden mid-switch too: those numbers belong to the old tunnel.
+            if running && !runningOffline && !transitioning {
                 LiveStatsRow(store: store, meter: store.trafficMeter, palette: palette)
             }
-            if (store.isRunningSpeedTest || store.speedTestResult != nil) && !runningOffline {
+            if (store.isRunningSpeedTest || store.speedTestResult != nil) && !runningOffline && !transitioning {
                 speedTestLine
             }
             alerts
@@ -98,7 +101,7 @@ public struct HeroConnectionCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(runningOffline ? palette.amber.opacity(0.35) : (running ? palette.emerald.opacity(0.35) : palette.hairline), lineWidth: 1)
+                .stroke(runningOffline || (running && transitioning) ? palette.amber.opacity(0.35) : (running ? palette.emerald.opacity(0.35) : palette.hairline), lineWidth: 1)
         )
     }
 
@@ -127,9 +130,9 @@ public struct HeroConnectionCard: View {
                 HStack(spacing: 6) {
                     Text(title)
                         .font(.system(size: 17, weight: .bold))
-                        .foregroundColor(running && !runningOffline ? palette.emerald : palette.textPrimary)
+                        .foregroundColor(running && !runningOffline && !transitioning ? palette.emerald : palette.textPrimary)
                         .lineLimit(1)
-                    if running && killSwitchOn && !runningOffline {
+                    if running && killSwitchOn && !runningOffline && !transitioning {
                         Label("Kill switch on", systemImage: "lock.fill")
                             .labelStyle(.titleAndIcon)
                             .font(.system(size: 10, weight: .semibold))
@@ -164,11 +167,16 @@ public struct HeroConnectionCard: View {
 
     // MARK: Primary action
 
-    private var canCancel: Bool { store.phase == .connecting && !store.cancelRequested }
+    /// A fresh connect can be cancelled. A switch cannot: the start command
+    /// has already replaced the old tunnel, so cancelling would only drop
+    /// protection. It finishes in a few seconds instead.
+    private var canCancel: Bool { store.phase == .connecting && !switching && !store.cancelRequested }
 
     private var primaryTitle: String {
         switch store.phase {
-        case .connecting: return store.cancelRequested ? "Cancelling…" : "Cancel"
+        case .connecting:
+            if switching { return "One moment…" }
+            return store.cancelRequested ? "Cancelling…" : "Cancel"
         case .rotating, .disconnecting: return "One moment…"
         case .connected: return "Disconnect"
         case .disconnected:
@@ -181,7 +189,8 @@ public struct HeroConnectionCard: View {
     private var helpText: String {
         if reconnectPending { return "Give up on reconnecting automatically" }
         if offline { return "Reconnect to a network first" }
-        if canCancel { return "Stop connecting and stay unprotected" }
+        if canCancel { return "Stop connecting. You stay unprotected." }
+        if switching { return "Finishing the switch; your traffic stays inside the VPN" }
         if running { return "Disconnect VPN" }
         return "Connect through the fastest server in \(store.activeCountryDisplayName)"
     }
@@ -240,7 +249,7 @@ public struct HeroConnectionCard: View {
             .disabled((transitioning && !canCancel) || (offline && !reconnectPending))
             .help(helpText)
 
-            if running {
+            if running && !transitioning {
                 Button {
                     Task { await store.rotate() }
                 } label: {

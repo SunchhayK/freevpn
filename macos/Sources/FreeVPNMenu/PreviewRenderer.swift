@@ -37,6 +37,8 @@ enum PreviewRenderer {
         offline.handleNetworkChange(online: false)
         let tunnelUpOffline = VPNStore.previewConnected()
         tunnelUpOffline.handleNetworkChange(online: false)
+        let tunnelUpOfflineLight = VPNStore.previewConnected()
+        tunnelUpOfflineLight.handleNetworkChange(online: false)
 
         let specs: [(filename: String, scheme: ColorScheme, store: VPNStore)] = [
             ("connected-dark.png", .dark, VPNStore.previewConnected()),
@@ -47,6 +49,8 @@ enum PreviewRenderer {
             ("connected-light.png", .light, VPNStore.previewConnected()),
             ("offline-dark.png", .dark, offline),
             ("offline-connected-dark.png", .dark, tunnelUpOffline),
+            ("offline-connected-light.png", .light, tunnelUpOfflineLight),
+            ("switching-dark.png", .dark, VPNStore.previewSwitching()),
         ]
 
         var writtenPaths: [String] = []

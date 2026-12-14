@@ -928,6 +928,10 @@ extension VPNStore {
         ) else { return }
 
         let now = clock()
+        if case .reconnectFailed = event {} else {
+            // The tunnel changed identity; a speed test measured the old one.
+            speedTestResult = nil
+        }
         switch event {
         case .connected(let snap, _):
             finishActiveSession(at: now, reason: .switched)
@@ -1167,6 +1171,15 @@ public extension VPNStore {
         )
         store.phase = .connecting
         store.connectingTargetLocation = "Ashburn, Virginia"
+        return store
+    }
+
+    /// Connected to the US, mid-switch to Japan.
+    static func previewSwitching() -> VPNStore {
+        let store = previewConnected()
+        store.phase = .connecting
+        store.selectedCountryCode = "JP"
+        store.connectingTargetLocation = "Tokyo"
         return store
     }
 
