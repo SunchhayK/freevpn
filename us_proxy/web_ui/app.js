@@ -16,6 +16,7 @@
   const PAIR_TTL = 300;
   // iOS keeps a downloaded profile for 8 minutes, then deletes it.
   const PROFILE_PENDING_MS = 8 * 60 * 1000;
+  const RELAY_DL_KEY = "freevpn_relay_dl"; // written by static/install.js
   const STORE_LINKS = {
     ios: "https://apps.apple.com/app/id6596777532",
     android: "https://play.google.com/store/apps/details?id=app.hiddify.com",
@@ -1787,6 +1788,15 @@
   }
 
   // Same-origin path, so it works whichever host the PWA was opened on.
+  // Phone Setup links to /install, a full page that downloads the profile in a
+  // hidden frame and comes back to /setup when the person returns from
+  // Settings. A direct link to the profile left a blank page on some iPhones.
+  function relayInstallHref(os) {
+    const profile = relayProfileHref();
+    if (profile === "#") return "#";
+    return "/install?os=" + os + "&p=" + encodeURIComponent(profile);
+  }
+
   function relayProfileHref() {
     const url = state.relay && state.relay.mobileconfig_url;
     if (!url) return "#";
@@ -1809,8 +1819,8 @@
     } catch (_) {
       state.relay = null;
     }
-    $("installRelayBtn").href = relayProfileHref();
-    $("macRelayBtn").href = relayProfileHref();
+    $("installRelayBtn").href = relayInstallHref("ios");
+    $("macRelayBtn").href = relayInstallHref("macos");
     applyPlatformGuide();
     renderSetupProgress();
   }
@@ -1921,6 +1931,7 @@
   function openSetup(tab = null) {
     state.setupStep = 1;
     state.phoneWasLinked = Boolean(state.protection.verified);
+    resumeRelayDownload();
     openSheet("setupModal", { focus: "closeSetupBtn" });
     applyPlatformGuide();
     renderSetupProgress();
@@ -1968,10 +1979,10 @@
     });
   });
 
-  // Step 1 of the no-app flow: warm the VPN up, then let Safari download the
-  // profile (a plain navigation: iOS ignores fetch() downloads of profiles).
-  // After the download, the Settings steps are highlighted. There is no
-  // "Open Settings" link: iOS 27 Safari refuses App-prefs: URLs.
+  // Step 1 of the no-app flow: warm the VPN up, then open /install, which
+  // downloads the profile and records when (RELAY_DL_KEY). Back in Phone
+  // Setup the Settings steps are highlighted until iOS drops the profile.
+  // There is no "Open Settings" link: iOS 27 Safari refuses App-prefs: URLs.
   function renderRelayDownload() {
     const started = state.relayDownload.at > 0;
     const left = started ? state.relayDownload.at + PROFILE_PENDING_MS - Date.now() : 0;
@@ -1997,11 +2008,14 @@
     }
   }
 
-  function startRelayDownload() {
-    state.relayDownload.at = Date.now();
-    clearInterval(state.relayDownload.timer);
-    state.relayDownload.timer = setInterval(renderRelayDownload, 1000);
-    renderRelayDownload();
+  // /install stores the download time; show its countdown when Phone Setup
+  // opens again. Older than 30 minutes is a past attempt, not this one.
+  function resumeRelayDownload() {
+    const at = Number(readStore(RELAY_DL_KEY, "0")) || 0;
+    const age = Date.now() - at;
+    if (at <= state.relayDownload.at || age < 0 || age > 30 * 60 * 1000) return;
+    state.relayDownload.at = at;
+    if (age < PROFILE_PENDING_MS) state.setupStep = 2;
   }
 
   ["installRelayBtn", "macRelayBtn"].forEach((id) => {
@@ -2011,9 +2025,8 @@
         loadRelayConfig();
         return;
       }
+      // Warm the VPN up; keepalive lets the request outlive this page.
       preparePhone();
-      // The navigation only downloads the profile; this page stays open.
-      startRelayDownload();
     });
   });
   $("relayRecheckBtn").onclick = () => verifyDeviceIp({ force: true });

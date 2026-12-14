@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-14
+
+### Changed
+
+- **Install page for the no-app profile (`us_proxy/web_ui/install.html`, `static/install.js`):** **Install FreeVPN Profile (No App)** and **Use on this Mac (No App)** now open `/install`, a full FreeVPN page with a status card, four numbered steps, the 8-minute countdown, **Back to FreeVPN** and **Download again**. The profile downloads in a hidden frame, so the page stays on screen behind iOS's **Allow** and **Profile Downloaded** prompts instead of leaving a blank page. When you return from Settings, the page goes back to Phone Setup, which picks up the countdown and checks this device's IP. The page only accepts same-origin `/api/relay/apple.mobileconfig` links.
+
 ## [3.3.0] - 2026-12-14
 
 ### Added

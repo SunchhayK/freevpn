@@ -24,7 +24,7 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp -f "${BIN_PATH}" "${MACOS_DIR}/FreeVPNMenu"
 chmod +x "${MACOS_DIR}/FreeVPNMenu"
 
-APP_VERSION="$(python3 -c 'import re, pathlib; m = re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("../us_proxy/__init__.py").read_text()); print(m.group(1) if m else "3.3.0")' 2>/dev/null || echo "3.3.0")"
+APP_VERSION="$(python3 -c 'import re, pathlib; m = re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("../us_proxy/__init__.py").read_text()); print(m.group(1) if m else "3.3.1")' 2>/dev/null || echo "3.3.1")"
 BUILD_NUMBER="$(git -C "${SCRIPT_DIR}/.." rev-list --count HEAD 2>/dev/null || echo "1")"
 
 cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
