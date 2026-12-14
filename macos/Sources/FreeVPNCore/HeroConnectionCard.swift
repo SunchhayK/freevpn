@@ -2,9 +2,9 @@ import SwiftUI
 
 /// The one card that answers "am I protected?" and holds the main action.
 ///
-/// Top: a status badge and plain-language state. Middle: the location the
-/// next connect (or the live tunnel) uses. Bottom: one full-width button and,
-/// while connected, a single line of live stats.
+/// Top: a status ring, the state in plain words, and where you exit. Below:
+/// one full-width button (plus a small rotate button while connected) and,
+/// while connected, a single line with speeds and the copyable VPN IP.
 public struct HeroConnectionCard: View {
     @ObservedObject public var store: VPNStore
     public let palette: FreeVPNPalette
@@ -19,7 +19,8 @@ public struct HeroConnectionCard: View {
     private var offline: Bool { !store.networkOnline && !running && !transitioning }
 
     private var stateColor: Color {
-        if transitioning || offline { return palette.amber }
+        if offline { return palette.textMuted }
+        if transitioning { return palette.amber }
         return running ? palette.emerald : palette.textMuted
     }
 
@@ -30,7 +31,7 @@ public struct HeroConnectionCard: View {
     }
 
     private var title: String {
-        if offline { return "Offline" }
+        if offline { return "No internet" }
         switch store.phase {
         case .connected: return "Protected"
         case .connecting: return "Connecting…"
@@ -40,6 +41,7 @@ public struct HeroConnectionCard: View {
         }
     }
 
+    /// Second line under the title. While connected it is the exit location.
     private var detail: String {
         if offline {
             return "Waiting for a network connection"
@@ -63,8 +65,7 @@ public struct HeroConnectionCard: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             statusRow
-            locationRow
-            primaryButton
+            actionRow
             if running {
                 LiveStatsRow(store: store, meter: store.trafficMeter, palette: palette)
             }
@@ -72,9 +73,9 @@ public struct HeroConnectionCard: View {
         }
         .padding(14)
         .background(palette.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: 12)
                 .stroke(running ? palette.emerald.opacity(0.35) : palette.hairline, lineWidth: 1)
         )
     }
@@ -99,6 +100,7 @@ public struct HeroConnectionCard: View {
                 }
             }
             .frame(width: 44, height: 44)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -119,14 +121,15 @@ public struct HeroConnectionCard: View {
                     }
                 }
                 HStack(spacing: 5) {
+                    if running || transitioning {
+                        Text(FlagHelper.flag(for: store.activeCountryCode))
+                            .font(.system(size: 12))
+                    }
                     Text(detail)
                         .font(.system(size: 12))
                         .foregroundColor(palette.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    if running {
-                        ipButton
-                    }
                 }
             }
 
@@ -134,148 +137,104 @@ public struct HeroConnectionCard: View {
         }
     }
 
-    // MARK: Location
-
-    private var providerLine: String {
-        if running {
-            return store.activeProviderBadgeText
-        }
-        let base = store.isAutoRouting ? "Fastest server" : store.activeProviderDisplayName
-        if let country = store.countries.first(where: {
-            $0.code.caseInsensitiveCompare(store.activeCountryCode) == .orderedSame
-        }) {
-            let count = country.servers == 1 ? "1 server" : "\(country.servers) servers"
-            return "\(base) · \(count)"
-        }
-        return base
-    }
-
-    private var locationRow: some View {
-        HStack(spacing: 10) {
-            Text(FlagHelper.flag(for: store.activeCountryCode))
-                .font(.system(size: 24))
-                .frame(width: 30)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(store.activeCountryDisplayName)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(palette.textPrimary)
-                    .lineLimit(1)
-                HStack(spacing: 4) {
-                    if store.isAutoRouting {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundColor(palette.emerald)
-                    }
-                    Text(providerLine)
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.textMuted)
-                        .lineLimit(1)
-                }
-            }
-
-            Spacer(minLength: 6)
-
-            if running {
-                CircleIconButton(
-                    symbol: "arrow.triangle.2.circlepath",
-                    palette: palette,
-                    help: store.status.autoProvider ? "Switch to the next fastest server" : "Switch to a new server"
-                ) {
-                    Task { await store.rotate() }
-                }
-                .disabled(transitioning)
-            }
-        }
-        .padding(10)
-        .background(palette.cardElevated.opacity(0.7))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    @ViewBuilder
-    private var ipButton: some View {
-        let ip = store.status.displayIP
-        if !ip.isEmpty {
-            Text("·")
-                .font(.system(size: 12))
-                .foregroundColor(palette.textMuted)
-            Button {
-                store.copyIPToClipboard()
-            } label: {
-                HStack(spacing: 3) {
-                    Text(store.copiedIP ? "Copied" : ip)
-                        .font(.system(size: 11.5, weight: .medium, design: store.copiedIP ? .default : .monospaced))
-                        .lineLimit(1)
-                        .fixedSize()
-                    Image(systemName: store.copiedIP ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 9, weight: .semibold))
-                }
-                .foregroundColor(store.copiedIP ? palette.emerald : palette.textSecondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Your VPN IP address. Click to copy.")
-        }
-    }
-
     // MARK: Primary action
+
+    private var canCancel: Bool { store.phase == .connecting && !store.cancelRequested }
 
     private var primaryTitle: String {
         switch store.phase {
-        case .connecting: return "Connecting…"
+        case .connecting: return store.cancelRequested ? "Cancelling…" : "Cancel"
         case .rotating: return "Switching…"
         case .disconnecting: return "Disconnecting…"
         case .connected: return "Disconnect"
-        case .disconnected: return running ? "Disconnect" : "Connect"
+        case .disconnected:
+            return running ? "Disconnect" : "Connect to \(FlagHelper.flag(for: store.activeCountryCode)) \(store.activeCountryDisplayName)"
         }
     }
 
+    private var helpText: String {
+        if offline { return "Reconnect to a network first" }
+        if canCancel { return "Stop connecting and stay unprotected" }
+        if running { return "Disconnect VPN" }
+        return "Connect through the fastest server in \(store.activeCountryDisplayName)"
+    }
+
+    /// Cancel looks like the quiet secondary button; Switching/Disconnecting
+    /// stay amber so a disabled wait is visibly different from an action.
     private var buttonForeground: Color {
+        if canCancel { return palette.textPrimary }
         if transitioning { return palette.amber }
         return running ? palette.textPrimary : .white
     }
 
     private var buttonBackground: Color {
+        if canCancel { return palette.cardElevated }
         if transitioning { return palette.amber.opacity(0.14) }
-        return running ? palette.cardElevated : palette.emerald
+        return running ? palette.cardElevated : palette.buttonFill
     }
 
     private var buttonBorder: Color {
+        if canCancel { return palette.textMuted.opacity(0.35) }
         if transitioning { return palette.amber.opacity(0.4) }
         return running ? palette.textMuted.opacity(0.35) : Color.clear
     }
 
-    private var primaryButton: some View {
-        Button {
-            Task { await store.toggleConnection() }
-        } label: {
-            HStack(spacing: 7) {
-                if transitioning && !store.isPreviewMode {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(palette.amber)
-                } else if !transitioning {
-                    Image(systemName: "power")
-                        .font(.system(size: 13, weight: .bold))
+    private var actionRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                if canCancel {
+                    store.cancelConnect()
+                } else {
+                    Task { await store.toggleConnection() }
                 }
-                Text(primaryTitle)
-                    .font(.system(size: 14, weight: .semibold))
+            } label: {
+                HStack(spacing: 7) {
+                    if !transitioning {
+                        Image(systemName: "power")
+                            .font(.system(size: 13, weight: .bold))
+                    }
+                    Text(primaryTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 38)
+                .foregroundColor(buttonForeground)
+                .background(buttonBackground)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(buttonBorder, lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8))
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 38)
-            .foregroundColor(buttonForeground)
-            .background(buttonBackground)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(buttonBorder, lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .buttonStyle(.plain)
+            .disabled((transitioning && !canCancel) || offline)
+            .opacity(offline ? 0.55 : 1)
+            .help(helpText)
+
+            if running {
+                Button {
+                    Task { await store.rotate() }
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(palette.textPrimary)
+                        .frame(width: 38, height: 38)
+                        .background(palette.cardElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(palette.textMuted.opacity(0.35), lineWidth: 1)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .disabled(transitioning)
+                .accessibilityLabel("Switch server")
+                .help(store.status.autoProvider ? "Switch to the next fastest server" : "Switch to a new server")
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(transitioning || offline)
-        .opacity(offline ? 0.55 : 1)
-        .help(offline ? "Reconnect to a network first" : (running ? "Disconnect VPN" : "Connect to \(store.activeCountryDisplayName)"))
     }
 
     // MARK: Rare alerts
@@ -295,12 +254,13 @@ public struct HeroConnectionCard: View {
             // Dismissable for this launch; it stays one click away in the ⋯ menu.
             InlineAlert(
                 symbol: "bolt.shield.fill",
-                message: store.needsHelperUpdate ? "One-Click Connect needs an update." : "Skip the password prompt.",
+                message: store.needsHelperUpdate ? "One-Click Connect needs an update." : "Connect without entering your Mac password.",
                 tint: palette.cyan,
                 palette: palette,
                 actionTitle: store.isConfiguringHelper ? "Setting up…" : (store.needsHelperUpdate ? "Update" : "Set Up"),
                 action: { Task { await store.enableOneClick() } },
-                onDismiss: { store.oneClickPromptDismissed = true }
+                onDismiss: { store.oneClickPromptDismissed = true },
+                quiet: true
             )
             .disabled(store.isConfiguringHelper)
         }
@@ -319,7 +279,7 @@ public struct HeroConnectionCard: View {
     }
 }
 
-/// ↓ download · ↑ upload · session time, in one quiet line.
+/// ↓ download · ↑ upload · VPN IP (click to copy), in one quiet line.
 private struct LiveStatsRow: View {
     @ObservedObject var store: VPNStore
     @ObservedObject var meter: TrafficMeter
@@ -328,12 +288,12 @@ private struct LiveStatsRow: View {
     var body: some View {
         HStack(spacing: 0) {
             stat(symbol: "arrow.down", tint: palette.emerald, text: ByteFormatting.formatRate(meter.downloadBytesPerSec), help: "Download speed")
-            Spacer(minLength: 4)
+            Spacer(minLength: 6)
             stat(symbol: "arrow.up", tint: palette.cyan, text: ByteFormatting.formatRate(meter.uploadBytesPerSec), help: "Upload speed")
-            Spacer(minLength: 4)
-            stat(symbol: "clock", tint: palette.textMuted, text: ByteFormatting.formatDuration(seconds: store.elapsedSeconds), help: "Time connected")
+            Spacer(minLength: 6)
+            ipButton
         }
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 2)
     }
 
     private func stat(symbol: String, tint: Color, text: String, help: String) -> some View {
@@ -342,16 +302,42 @@ private struct LiveStatsRow: View {
                 .font(.system(size: 10, weight: .bold))
                 .foregroundColor(tint)
             Text(text)
-                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .font(.system(size: 11, weight: .medium).monospacedDigit())
                 .foregroundColor(palette.textSecondary)
                 .lineLimit(1)
                 .fixedSize()
         }
         .help(help)
     }
+
+    @ViewBuilder
+    private var ipButton: some View {
+        let ip = store.status.displayIP
+        Button {
+            store.copyIPToClipboard()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: store.copiedIP ? "checkmark" : "globe")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(store.copiedIP ? palette.emerald : palette.textMuted)
+                Text(store.copiedIP ? "Copied" : (ip.isEmpty ? "Verifying IP…" : ip))
+                    .font(.system(size: 11, weight: .medium, design: ip.isEmpty || store.copiedIP ? .default : .monospaced))
+                    .foregroundColor(store.copiedIP ? palette.emerald : palette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(ip.isEmpty)
+        .accessibilityLabel("VPN IP address \(ip)")
+        .help("Your VPN IP address. Click to copy.")
+    }
 }
 
 /// A one-line notice with an optional action, used for rare states only.
+/// `quiet` drops the tinted box for low-urgency hints.
 struct InlineAlert: View {
     let symbol: String
     let message: String
@@ -360,6 +346,7 @@ struct InlineAlert: View {
     let actionTitle: String?
     let action: (() -> Void)?
     var onDismiss: (() -> Void)? = nil
+    var quiet: Bool = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -368,7 +355,7 @@ struct InlineAlert: View {
                 .foregroundColor(tint)
             Text(message)
                 .font(.system(size: 11.5))
-                .foregroundColor(palette.textPrimary)
+                .foregroundColor(quiet ? palette.textSecondary : palette.textPrimary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 4)
@@ -377,8 +364,8 @@ struct InlineAlert: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(tint)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 10)
+                    .frame(height: 24)
                     .background(tint.opacity(0.14))
                     .clipShape(Capsule())
             }
@@ -387,39 +374,18 @@ struct InlineAlert: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundColor(palette.textMuted)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss")
                 .help("Dismiss")
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(tint.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 9))
-        .overlay(RoundedRectangle(cornerRadius: 9).stroke(tint.opacity(0.25), lineWidth: 1))
-    }
-}
-
-/// Small round icon button used in cards.
-struct CircleIconButton: View {
-    let symbol: String
-    let palette: FreeVPNPalette
-    let help: String
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(palette.textSecondary)
-                .frame(width: 28, height: 28)
-                .background(palette.cardBackground)
-                .clipShape(Circle())
-                .overlay(Circle().stroke(palette.hairline, lineWidth: 1))
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .help(help)
+        .padding(.horizontal, quiet ? 2 : 10)
+        .padding(.vertical, quiet ? 0 : 6)
+        .background(quiet ? Color.clear : tint.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(quiet ? Color.clear : tint.opacity(0.25), lineWidth: 1))
     }
 }

@@ -12,20 +12,16 @@ public struct RegionPickerView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text("Locations")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(palette.textPrimary)
-                Spacer(minLength: 6)
+                searchBar
                 providerMenu
             }
-            searchBar
             countryList
         }
         .padding(12)
         .background(palette.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
-            RoundedRectangle(cornerRadius: 14)
+            RoundedRectangle(cornerRadius: 12)
                 .stroke(palette.hairline, lineWidth: 1)
         )
     }
@@ -37,14 +33,14 @@ public struct RegionPickerView: View {
                 .foregroundColor(palette.textMuted)
 
             if store.isPreviewMode {
-                Text(store.searchText.isEmpty ? "Search countries or cities" : store.searchText)
-                    .font(.system(size: 12.5))
+                Text(store.searchText.isEmpty ? "Search locations" : store.searchText)
+                    .font(.system(size: 12))
                     .foregroundColor(store.searchText.isEmpty ? palette.textMuted : palette.textPrimary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                TextField("Search countries or cities", text: $store.searchText)
+                TextField("Search locations", text: $store.searchText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 12))
                     .foregroundColor(palette.textPrimary)
             }
 
@@ -55,13 +51,16 @@ public struct RegionPickerView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 11.5))
                         .foregroundColor(palette.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
                 .help("Clear search")
             }
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .frame(height: 30)
         .background(palette.cardElevated)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
@@ -71,11 +70,12 @@ public struct RegionPickerView: View {
     }
 
     private var selectedProviderTitle: String {
-        guard let pid = store.selectedProviderId, !pid.isEmpty else { return "Fastest" }
+        guard let pid = store.selectedProviderId, !pid.isEmpty else { return "Any provider" }
         return CountryFilter.providerDisplayName(id: pid, providers: store.providers)
     }
 
-    /// One menu replaces the row of provider pills: Fastest (auto) or a pinned provider.
+    /// Any provider (auto-pick the fastest) or one provider only. The choice
+    /// both narrows the list below and pins routing when you connect.
     @ViewBuilder
     private var providerMenu: some View {
         let label = HStack(spacing: 4) {
@@ -98,11 +98,11 @@ public struct RegionPickerView: View {
                 .foregroundColor(palette.textMuted)
         }
         .padding(.horizontal, 9)
-        .padding(.vertical, 5)
+        .frame(height: 30)
         .background(palette.cardElevated)
-        .clipShape(Capsule())
-        .overlay(Capsule().stroke(palette.hairline, lineWidth: 1))
-        .contentShape(Capsule())
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.hairline, lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: 8))
 
         if store.isPreviewMode {
             label
@@ -111,7 +111,11 @@ public struct RegionPickerView: View {
                 Button {
                     store.selectProvider(nil)
                 } label: {
-                    Label("Fastest (Auto)", systemImage: store.selectedProviderId == nil ? "checkmark" : "bolt.fill")
+                    if store.selectedProviderId == nil {
+                        Label("Any provider (fastest)", systemImage: "checkmark")
+                    } else {
+                        Text("Any provider (fastest)")
+                    }
                 }
                 Divider()
                 ForEach(store.providers) { provider in
@@ -132,7 +136,8 @@ public struct RegionPickerView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("Choose which provider to connect through")
+            .accessibilityLabel("Provider: \(selectedProviderTitle)")
+            .help("Show and connect through one provider, or let FreeVPN pick the fastest")
         }
     }
 
@@ -141,7 +146,7 @@ public struct RegionPickerView: View {
         let sections = store.groupedCountries
         let content = LazyVStack(alignment: .leading, spacing: 2) {
             if sections.isEmpty {
-                Text(store.countries.isEmpty ? "Loading locations..." : "No matching locations")
+                Text(store.countries.isEmpty ? "Loading locations…" : "No matching locations")
                     .font(.system(size: 11))
                     .foregroundColor(palette.textMuted)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -158,6 +163,7 @@ public struct RegionPickerView: View {
                                 store: store,
                                 palette: palette
                             )
+                            .id("\(section.id)/\(country.code.uppercased())")
                         }
                     }
                 }
@@ -187,10 +193,18 @@ public struct RegionPickerView: View {
                 }
                 .clipped()
         } else {
-            ScrollView(.vertical, showsIndicators: true) {
-                content
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: true) {
+                    content
+                }
+                .frame(maxHeight: .infinity)
+                .onChange(of: store.expandedCountryCode) { code in
+                    guard let code, let section = store.expandedSectionId ?? sections.first(where: { $0.countries.contains { $0.code.caseInsensitiveCompare(code) == .orderedSame } })?.id else { return }
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("\(section)/\(code.uppercased())", anchor: .top)
+                    }
+                }
             }
-            .frame(maxHeight: .infinity)
         }
     }
 }
@@ -226,12 +240,6 @@ private struct CountryRowView: View {
             return cities
         }
         return country.servers == 1 ? "1 server" : "\(country.servers) servers"
-    }
-
-    private func pingColor(_ ping: Int) -> Color {
-        if ping <= 60 { return palette.emerald }
-        if ping <= 140 { return palette.amber }
-        return palette.danger
     }
 
     var body: some View {
@@ -275,8 +283,8 @@ private struct CountryRowView: View {
                         if let ping = country.bestPingMs {
                             Text("\(ping) ms")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundColor(pingColor(ping))
-                                .help("Fastest server latency")
+                                .foregroundColor(ping > 200 ? palette.amber : palette.textMuted)
+                                .help("Latency of the fastest server")
                         }
                     }
                     .contentShape(Rectangle())
@@ -285,33 +293,38 @@ private struct CountryRowView: View {
                 .help("Connect to \(country.name)")
 
                 let fav = store.isFavorite(country.code)
-                if fav || isHovering {
-                    Button {
-                        store.toggleFavorite(country.code)
-                    } label: {
-                        Image(systemName: fav ? "star.fill" : "star")
-                            .font(.system(size: 11))
-                            .foregroundColor(fav ? palette.amber : palette.textMuted)
-                            .frame(width: 20, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .help(fav ? "Remove from favorites" : "Add to favorites")
+                // Always laid out so the ping and chevron never shift on hover.
+                Button {
+                    store.toggleFavorite(country.code)
+                } label: {
+                    Image(systemName: fav ? "star.fill" : "star")
+                        .font(.system(size: 11))
+                        .foregroundColor(fav ? palette.amber : palette.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .opacity(fav || isHovering ? 1 : 0)
+                .accessibilityLabel(fav ? "Remove \(country.name) from favorites" : "Add \(country.name) to favorites")
+                .help(fav ? "Remove from favorites" : "Add to favorites")
 
                 Button {
                     Task { await store.toggleExpandedCountry(country.code, sectionId: sectionId) }
                 } label: {
-                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(palette.textMuted)
-                        .frame(width: 20, height: 24)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Hide servers in \(country.name)" : "Show servers in \(country.name)")
                 .help("Choose a provider or server in \(country.name)")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
+            .padding(.leading, 8)
+            .padding(.trailing, 4)
+            .padding(.vertical, 5)
             .background(
                 isConnectedCountry
                     ? palette.emerald.opacity(0.10)
@@ -360,21 +373,21 @@ private struct CountryRowView: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(palette.textMuted)
-                        .frame(width: 18, height: 16)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(store.loadingServersFor.contains(code))
+                .accessibilityLabel("Measure latency again")
                 .help("Measure latency again")
             }
             .padding(.horizontal, 8)
-            .padding(.top, 4)
 
             DetailRow(
-                title: "Fastest",
+                title: "Any provider",
                 subtitle: {
                     guard let fastest else { return "Picks the lowest latency" }
-                    return "Now \(fastest.name)"
+                    return "Fastest now: \(fastest.name)"
                 }(),
                 pingMs: fastest?.bestPingMs,
                 icon: "bolt.fill",
@@ -493,11 +506,10 @@ private struct DetailRow: View {
 
     @State private var isHovering = false
 
+    /// Quiet by default; only slow servers draw attention.
     private var pingColor: Color {
         guard let pingMs else { return palette.textMuted }
-        if pingMs <= 60 { return palette.emerald }
-        if pingMs <= 140 { return palette.amber }
-        return palette.danger
+        return pingMs > 200 ? palette.amber : palette.textMuted
     }
 
     var body: some View {

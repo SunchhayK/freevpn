@@ -26,9 +26,7 @@ public struct StatusBannerView: View {
             return false
         }()
         let tint = failed ? palette.danger : palette.amber
-        let message = store.reconnectState == .idle
-            ? "You are offline. Waiting for a network…"
-            : store.reconnectState.message
+        let message = store.reconnectState.message
 
         return HStack(spacing: 7) {
             Group {
@@ -56,12 +54,12 @@ public struct StatusBannerView: View {
                 Button("Cancel") {
                     store.cancelAutoReconnect()
                 }
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(palette.textPrimary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 9)
+                .frame(height: 24)
                 .background(palette.cardElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .clipShape(Capsule())
                 .buttonStyle(.plain)
             } else if failed {
                 Button {
@@ -70,12 +68,15 @@ public struct StatusBannerView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundColor(palette.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss")
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.vertical, 6)
         .background(tint.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 9))
         .overlay(

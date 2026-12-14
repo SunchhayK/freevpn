@@ -16,6 +16,12 @@ actor MockCLIState {
     var rotateCount = 0
     var helperInstalled = false
     var helperUpToDate = false
+    /// Artificial latency for `vpn start`, so tests can act mid-connect.
+    var startDelayNanos: UInt64 = 0
+
+    func setStartDelay(nanos: UInt64) {
+        startDelayNanos = nanos
+    }
 
     func setHelperState(installed: Bool, upToDate: Bool) {
         helperInstalled = installed
@@ -215,6 +221,10 @@ final class MockCLIExecutor: CLIExecuting {
     let state = MockCLIState()
 
     func execute(arguments: [String]) async throws -> CLIOutput {
+        if arguments.prefix(2) == ["vpn", "start"] {
+            let delay = await state.startDelayNanos
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+        }
         let data = await state.handle(arguments)
         return CLIOutput(exitCode: 0, stdout: data, stderr: Data())
     }
@@ -275,6 +285,37 @@ final class VPNStoreTests: XCTestCase {
         await store.disconnect()
         XCTAssertFalse(store.status.running)
         XCTAssertEqual(store.phase, .disconnected)
+    }
+
+    func testCancelWhileConnectingUndoesTheConnect() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await cli.state.setStartDelay(nanos: 300_000_000)
+
+        let connect = Task { await store.connect(countryCode: "US") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.phase, .connecting)
+
+        store.cancelConnect()
+        XCTAssertTrue(store.cancelRequested)
+        await connect.value
+
+        // The start was allowed to finish, then immediately undone.
+        XCTAssertFalse(store.cancelRequested)
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        XCTAssertNil(store.lastError)
+        let recorded = await cli.state.recordedArgs
+        let startIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "start"] }
+        let stopIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "stop"] }
+        XCTAssertNotNil(startIndex)
+        XCTAssertNotNil(stopIndex)
+        if let startIndex, let stopIndex { XCTAssertLessThan(startIndex, stopIndex) }
+
+        // Cancel is a no-op outside of Connecting.
+        store.cancelConnect()
+        XCTAssertFalse(store.cancelRequested)
     }
 
     func testRotateAndSpeedTest() async {

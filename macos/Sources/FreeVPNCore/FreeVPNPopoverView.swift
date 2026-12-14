@@ -55,7 +55,8 @@ private struct QuitChoiceBanner: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundColor(palette.textMuted)
-                        .frame(width: 18, height: 18)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("Cancel")

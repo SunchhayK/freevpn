@@ -43,6 +43,10 @@ public final class VPNStore: ObservableObject {
     @Published public private(set) var networkOnline: Bool = true
     /// Hides the "skip the password prompt" notice until the next launch.
     @Published public var oneClickPromptDismissed: Bool = false
+    /// Set by Cancel while connecting. The start command is never killed
+    /// mid-flight (that could leave the tunnel half-up); instead the connect
+    /// is undone the moment it finishes.
+    @Published public private(set) var cancelRequested: Bool = false
     /// City / area of the server the user picked, while its connect is running.
     @Published public private(set) var connectingTargetLocation: String = ""
 
@@ -539,6 +543,12 @@ public final class VPNStore: ObservableObject {
         await performConnect(countryCode: countryCode, providerId: providerId, serverId: serverId, forceAuto: forceAuto)
     }
 
+    /// Undo an in-flight connect once the start command returns.
+    public func cancelConnect() {
+        guard phase == .connecting else { return }
+        cancelRequested = true
+    }
+
     private func performConnect(
         countryCode: String,
         providerId: String?,
@@ -548,6 +558,7 @@ public final class VPNStore: ObservableObject {
         let normalizedCode = countryCode.uppercased()
         selectCountry(normalizedCode)
         lastError = nil
+        cancelRequested = false
 
         let requested: String? = forceAuto ? nil : (providerId ?? selectedProviderId)
         let pinned: String? = (requested?.isEmpty ?? true) ? nil : requested
@@ -601,6 +612,16 @@ public final class VPNStore: ObservableObject {
         } catch {
             lastError = error.localizedDescription
             await refreshStatus(checkEgress: false)
+        }
+
+        if cancelRequested {
+            cancelRequested = false
+            transitionIntent = .poll
+            connectingTargetLocation = ""
+            lastError = nil
+            if status.running {
+                await disconnect()
+            }
         }
     }
 

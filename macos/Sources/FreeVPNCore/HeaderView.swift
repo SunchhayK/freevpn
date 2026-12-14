@@ -50,6 +50,7 @@ public struct HeaderView: View {
             .font(.system(size: 13, weight: .bold))
             .foregroundColor(palette.textSecondary)
             .frame(width: 28, height: 28)
+            .accessibilityLabel("More")
             .background(palette.cardElevated)
             .clipShape(Circle())
             .overlay(Circle().stroke(palette.hairline, lineWidth: 1))
@@ -95,6 +96,9 @@ public struct HeaderView: View {
 
         Divider()
 
+        if store.status.running {
+            Text("Connected for \(ByteFormatting.formatDuration(seconds: store.elapsedSeconds))")
+        }
         Text(versionLine)
 
         Button("Quit FreeVPN") {
