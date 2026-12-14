@@ -418,6 +418,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             # /setup (optionally ?pair=CODE) opens the PWA straight into Phone Setup.
             self._send_file("index.html")
             return
+        if path in ("/install", "/install/"):
+            # Relay profile hand-off page (opened from Phone Setup).
+            self._send_file("install.html")
+            return
         if path in ("/style.css", "/app.js", "/manifest.json", "/icon.svg"):
             self._send_file(path.lstrip("/"))
             return

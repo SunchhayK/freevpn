@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0b1017">
+  <meta name="robots" content="noindex">
+  <title>Install FreeVPN</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <script src="/static/theme.js?v=3.4.1"></script>
+  <link rel="stylesheet" href="/style.css?v=3.4.1">
+</head>
+<body class="install-page">
+  <!-- Opened from Phone Setup. The profile downloads in a hidden frame, so
+       this page stays on screen after iOS's Allow / Close prompts. -->
+  <div class="app install-app">
+    <header class="topbar">
+      <a class="brand install-brand" href="/" aria-label="FreeVPN home">
+        <span class="brand-icon connected" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+          </svg>
+        </span>
+        <span class="brand-name">FreeVPN</span>
+      </a>
+    </header>
+
+    <main class="install-main" id="main">
+      <div class="install-hero" aria-hidden="true">
+        <svg viewBox="0 0 64 64" width="64" height="64" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M32 58s21-10.5 21-26.5V13L32 5 11 13v18.5C11 47.5 32 58 32 58z"/>
+          <path d="M22 31.5l7 7 13-14"/>
+        </svg>
+      </div>
+      <h1 class="install-title" id="installTitle" data-i18n="install.title">Install FreeVPN on this iPhone</h1>
+      <p class="install-lead" data-i18n="install.lead">A VPN profile for your iPhone. No app needed.</p>
+
+      <div class="install-status" id="installStatus" role="status" aria-live="polite">
+        <span class="install-status-icon" aria-hidden="true"></span>
+        <span id="installStatusText" data-i18n="install.preparing">Preparing your profile...</span>
+      </div>
+
+      <ol class="install-steps" id="installSteps">
+        <li><span class="step-num">1</span><span data-i18n="install.stepAllow">Tap Allow, then Close.</span></li>
+        <li><span class="step-num">2</span><span id="stepOpen" data-i18n="install.stepOpen">Open the Settings app.</span></li>
+        <li><span class="step-num">3</span><span id="stepInstall" data-i18n="install.stepInstall">Tap Profile Downloaded, then Install.</span></li>
+        <li><span class="step-num">4</span><span data-i18n="install.stepBack">Come back here. FreeVPN checks that you are protected.</span></li>
+      </ol>
+      <p class="install-expiry" id="installExpiry" aria-live="polite" hidden></p>
+
+      <div class="install-actions">
+        <a class="primary-btn install-back" id="installBackBtn" href="/setup" data-i18n="install.back">Back to FreeVPN</a>
+        <button class="secondary-btn" id="installAgainBtn" type="button" data-i18n="install.again">Download again</button>
+      </div>
+      <p class="install-fine">
+        <span data-i18n="install.noPrompt">No prompt?</span>
+        <a id="installDirectLink" href="/setup" data-i18n="install.direct">Open the profile directly</a>
+      </p>
+      <p class="install-fine" id="installManage" data-i18n="install.manage">Turn it off anytime in Settings → General → VPN &amp; Device Management.</p>
+    </main>
+  </div>
+  <script src="/static/i18n.js?v=3.4.1"></script>
+  <script src="/static/install.js?v=3.4.1"></script>
+</body>
+</html>

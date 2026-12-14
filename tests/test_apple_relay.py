@@ -419,6 +419,25 @@ class TestRelayConfigRoute(RelayHttpTestCase):
         self.assertTrue(st["relay_ready"])
 
 
+class TestInstallRoute(RelayHttpTestCase):
+    server_kwargs = {"public_url": "https://freevpn.labyrinth.buzz"}
+
+    def test_install_page_is_public_html(self):
+        # The page holds no secrets; the profile link it receives carries the key.
+        for path in ("/install", "/install/", "/install?os=ios&p=%2Fapi%2Frelay%2Fapple.mobileconfig"):
+            with self.subTest(path=path):
+                status, headers, raw = self.server.request("GET", path)
+                self.assertEqual(status, 200)
+                self.assertIn("text/html", headers.get("Content-Type", ""))
+                self.assertIn(b"/static/install.js", raw)
+
+    def test_install_script_served(self):
+        status, headers, raw = self.server.request("GET", "/static/install.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", headers.get("Content-Type", ""))
+        self.assertIn(b"PROFILE_PATH", raw)
+
+
 class TestMobileconfigRoute(RelayHttpTestCase):
     server_kwargs = {"public_url": "https://freevpn.labyrinth.buzz"}
     PATH = "/api/relay/apple.mobileconfig"
@@ -630,8 +649,73 @@ class TestRelayUi(unittest.TestCase):
         self.assertIn('id="settingsSteps"', self.html)
         self.assertIn('href="x-apple.systempreferences:com.apple.Profiles-Settings.extension"', self.html)
         self.assertIn("PROFILE_PENDING_MS = 8 * 60 * 1000", self.js)
-        install = self.js[self.js.index('["installRelayBtn", "macRelayBtn"]'):]
-        self.assertIn("startRelayDownload()", install[:600])
+
+
+class TestInstallPage(unittest.TestCase):
+    """/install: the full page that hands the relay profile to iOS/macOS."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = (WEB_UI / "install.html").read_text(encoding="utf-8")
+        cls.page_js = (STATIC / "install.js").read_text(encoding="utf-8")
+        cls.app_js = (WEB_UI / "app.js").read_text(encoding="utf-8")
+        cls.css = (WEB_UI / "style.css").read_text(encoding="utf-8")
+
+    def test_setup_buttons_open_install_page(self):
+        self.assertIn('"/install?os=" + os + "&p=" + encodeURIComponent(profile)', self.app_js)
+        self.assertIn('$("installRelayBtn").href = relayInstallHref("ios")', self.app_js)
+        self.assertIn('$("macRelayBtn").href = relayInstallHref("macos")', self.app_js)
+
+    def test_markup_ids_wired(self):
+        for elem_id in (
+            "installTitle", "installStatus", "installStatusText", "stepOpen", "stepInstall",
+            "installExpiry", "installAgainBtn", "installDirectLink", "installManage",
+        ):
+            with self.subTest(id=elem_id):
+                self.assertEqual(self.html.count(f'id="{elem_id}"'), 1)
+                self.assertIn(f'"{elem_id}"', self.page_js)
+        self.assertIn('id="installBackBtn" href="/setup"', self.html)
+        self.assertIn('src="/static/install.js', self.html)
+
+    def test_downloads_in_hidden_frame_and_returns_to_setup(self):
+        # A top-level navigation to the profile could leave a blank page.
+        self.assertIn('document.createElement("iframe")', self.page_js)
+        self.assertNotIn("location.href = profile", self.page_js)
+        self.assertIn('window.location.replace("/setup")', self.page_js)
+        self.assertIn('"visibilitychange"', self.page_js)
+
+    def test_only_same_origin_profile_paths(self):
+        m = re.search(r"const PROFILE_PATH = /(.+)/;", self.page_js)
+        self.assertIsNotNone(m)
+        pattern = re.compile(m.group(1))
+        self.assertTrue(pattern.match("/api/relay/apple.mobileconfig"))
+        self.assertTrue(pattern.match("/api/relay/apple.mobileconfig?key=abc_DEF-1&origin=https%3A%2F%2Fx"))
+        for bad in (
+            "https://evil.example/api/relay/apple.mobileconfig",
+            "//evil.example/api/relay/apple.mobileconfig",
+            "javascript:alert(1)",
+            "/api/relay/apple.mobileconfig?x=1#frag",
+            "/api/relay/apple.mobileconfig/../../x",
+            "/api/status",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(pattern.match(bad))
+
+    def test_countdown_handoff_key_matches(self):
+        self.assertIn('STORE_KEY = "freevpn_relay_dl"', self.page_js)
+        self.assertIn('RELAY_DL_KEY = "freevpn_relay_dl"', self.app_js)
+        self.assertIn("resumeRelayDownload();", self.app_js)
+
+    def test_i18n_keys_exist(self):
+        keys = _english_keys()
+        used = set(re.findall(r'data-i18n="(install\.[\w.]+)"', self.html))
+        used |= set(re.findall(r'"(install\.[\w.]+)"', self.page_js))
+        self.assertGreater(len(used), 10)
+        self.assertEqual(sorted(used - keys), [])
+
+    def test_css_present(self):
+        for sel in (".install-main", ".install-status", ".install-steps", ".install-actions"):
+            self.assertIn(sel, self.css)
 
     def test_css_both_themes_and_balanced(self):
         self.assertEqual(self.css.count("{"), self.css.count("}"))

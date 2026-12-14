@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.1] - 2026-12-14
+
+### Changed
+
+- Integrated the `v3.3.1` `/install` no-app relay profile page into the `v3.4.0` decluttered Phone & Web PWA and macOS menu bar UI.
+
 ## [3.4.0] - 2026-12-14
 
 ### Changed
@@ -17,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Decluttered native macOS menu bar app (`macos/Sources/FreeVPNCore/`):**
   - Hid the telemetry card while disconnected (revealing 5–6 countries at a glance) and collapsed connected telemetry into a single expandable 32pt live strip (`down / up / ping`) that opens on click for the sparkline, session totals, `pf`, DNS, relay host, and Speed Test.
   - Streamlined the hero card (moving uptime into the connected meta strip, removing noisy `EXIT` badges and raw hostnames from primary view), replaced the clipped horizontal provider pill strip with a native `Menu` dropdown beside search, simplified country rows to hairline-divided 2-line entries, and cleaned up the header, footer, History, and Diagnostics views.
+
+## [3.3.1] - 2026-12-14
+
+### Changed
+
+- **Install page for the no-app profile (`us_proxy/web_ui/install.html`, `static/install.js`):** **Install FreeVPN Profile (No App)** and **Use on this Mac (No App)** now open `/install`, a full FreeVPN page with a status card, four numbered steps, the 8-minute countdown, **Back to FreeVPN** and **Download again**. The profile downloads in a hidden frame, so the page stays on screen behind iOS's **Allow** and **Profile Downloaded** prompts instead of leaving a blank page. When you return from Settings, the page goes back to Phone Setup, which picks up the countdown and checks this device's IP. The page only accepts same-origin `/api/relay/apple.mobileconfig` links.
 
 ## [3.3.0] - 2026-12-14
 
