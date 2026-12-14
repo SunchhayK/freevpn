@@ -40,6 +40,8 @@ enum PreviewRenderer {
             ("connected-dark.png", .dark, VPNStore.previewConnected()),
             ("regions-dark.png", .dark, VPNStore.previewRegions()),
             ("disconnected-dark.png", .dark, VPNStore.previewDisconnected()),
+            ("connecting-dark.png", .dark, VPNStore.previewConnecting()),
+            ("disconnected-light.png", .light, VPNStore.previewDisconnected()),
             ("connected-light.png", .light, VPNStore.previewConnected()),
             ("offline-banner-dark.png", .dark, offline),
         ]

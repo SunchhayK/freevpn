@@ -27,7 +27,7 @@ public struct StatusBannerView: View {
         }()
         let tint = failed ? palette.danger : palette.amber
         let message = store.reconnectState == .idle
-            ? "No network connection. Status will refresh when you are back online."
+            ? "You are offline. Waiting for a network…"
             : store.reconnectState.message
 
         return HStack(spacing: 7) {
@@ -45,7 +45,7 @@ public struct StatusBannerView: View {
             .frame(width: 14)
 
             Text(message)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11.5))
                 .foregroundColor(palette.textPrimary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -74,12 +74,12 @@ public struct StatusBannerView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.13))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
         .overlay(
-            RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.35), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 9).stroke(tint.opacity(0.25), lineWidth: 1)
         )
     }
 

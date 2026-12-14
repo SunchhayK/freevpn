@@ -1,5 +1,10 @@
 import SwiftUI
 
+/// The one card that answers "am I protected?" and holds the main action.
+///
+/// Top: a status badge and plain-language state. Middle: the location the
+/// next connect (or the live tunnel) uses. Bottom: one full-width button and,
+/// while connected, a single line of live stats.
 public struct HeroConnectionCard: View {
     @ObservedObject public var store: VPNStore
     public let palette: FreeVPNPalette
@@ -9,341 +14,398 @@ public struct HeroConnectionCard: View {
         self.palette = palette
     }
 
-    private var powerColor: Color {
-        if store.phase.isTransitioning {
-            return palette.amber
-        }
-        return store.status.running ? palette.emerald : palette.textSecondary
+    private var running: Bool { store.status.running }
+    private var transitioning: Bool { store.phase.isTransitioning }
+
+    private var stateColor: Color {
+        if transitioning { return palette.amber }
+        return running ? palette.emerald : palette.textMuted
     }
 
-    private var providerBadgeColor: Color {
-        if store.isAutoRouting {
-            return palette.emerald
-        }
-        let pid = store.status.running ? store.status.provider : (store.selectedProviderId ?? "")
-        return palette.providerTint(pid)
-    }
-
-    private func locationTint(_ kind: LocationLineKind) -> Color {
-        switch kind {
-        case .exit: return palette.emerald
-        case .relay: return palette.amber
-        case .cities: return palette.textMuted
+    private var title: String {
+        switch store.phase {
+        case .connected: return "Protected"
+        case .connecting: return "Connecting…"
+        case .rotating: return "Switching server…"
+        case .disconnecting: return "Disconnecting…"
+        case .disconnected: return running ? "Protected" : "Not protected"
         }
     }
 
-    private func locationHelp(_ line: (text: String, kind: LocationLineKind)) -> String {
-        switch line.kind {
-        case .exit: return "Your traffic exits in \(line.text)"
-        case .relay: return "Connecting through a relay in \(line.text)"
-        case .cities: return "Cities with servers in this country"
+    private var detail: String {
+        if store.phase == .disconnecting {
+            return "Restoring your normal connection"
         }
+        if running || transitioning {
+            if let line = store.activeLocationLine, line.kind != .cities {
+                return line.kind == .exit ? line.text : "Via \(line.text)"
+            }
+            return running ? "Verifying your new IP…" : "Finding the fastest server"
+        }
+        return "Your IP address and location are visible"
+    }
+
+    private var killSwitchOn: Bool {
+        store.status.firewall || (running && store.killSwitchEnabled)
     }
 
     public var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Button {
-                    Task { await store.toggleConnection() }
-                } label: {
-                    ZStack {
-                        Circle()
-                            .fill(
-                                store.status.running
-                                    ? palette.emerald.opacity(0.16)
-                                    : (store.phase.isTransitioning ? palette.amber.opacity(0.16) : palette.cardElevated)
-                            )
-                            .frame(width: 48, height: 48)
-                            .overlay(
-                                Circle().stroke(
-                                    store.status.running
-                                        ? palette.emerald.opacity(0.75)
-                                        : (store.phase.isTransitioning ? palette.amber.opacity(0.75) : palette.hairline),
-                                    lineWidth: 1.5
-                                )
-                            )
+        VStack(alignment: .leading, spacing: 12) {
+            statusRow
+            locationRow
+            primaryButton
+            if running {
+                LiveStatsRow(store: store, meter: store.trafficMeter, palette: palette)
+            }
+            alerts
+        }
+        .padding(14)
+        .background(palette.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(running ? palette.emerald.opacity(0.35) : palette.hairline, lineWidth: 1)
+        )
+    }
 
-                        if store.phase.isTransitioning {
-                            ProgressView()
-                                .controlSize(.small)
-                                .tint(palette.amber)
-                        } else {
-                            Image(systemName: "power")
-                                .font(.system(size: 19, weight: .bold))
-                                .foregroundColor(store.status.running ? palette.emerald : palette.textPrimary)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .disabled(store.phase.isTransitioning)
-                .help(store.status.running ? "Disconnect VPN" : "Connect VPN")
+    // MARK: Status
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(FlagHelper.flag(for: store.activeCountryCode))
-                            .font(.system(size: 18))
-
-                        Text(store.activeCountryDisplayName)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(palette.textPrimary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        HStack(spacing: 3) {
-                            if store.isAutoRouting {
-                                Image(systemName: "bolt.fill")
-                                    .font(.system(size: 8.5, weight: .bold))
-                            }
-                            Text(store.activeProviderBadgeText)
-                                .font(.system(size: 10, weight: .semibold))
-                                .lineLimit(1)
-                        }
-                        .foregroundColor(providerBadgeColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(providerBadgeColor.opacity(0.14))
-                        .clipShape(Capsule())
-                        .help(
-                            store.isAutoRouting
-                                ? "Auto routing picks the lowest-latency provider"
-                                : "Pinned provider"
-                        )
-
-                        if store.status.running && !store.status.autoProvider {
-                            Button {
-                                Task {
-                                    await store.connect(
-                                        countryCode: store.activeCountryCode,
-                                        providerId: nil,
-                                        serverId: nil,
-                                        forceAuto: true
-                                    )
-                                }
-                            } label: {
-                                Text("Auto")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundColor(palette.textSecondary)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .overlay(Capsule().stroke(palette.hairline, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(store.phase.isTransitioning)
-                            .help("Switch back to the fastest provider automatically")
-                        }
-                    }
-
-                    if let line = store.activeLocationLine {
-                        HStack(spacing: 4) {
-                            Image(systemName: line.kind == .cities ? "mappin.and.ellipse" : "mappin.circle.fill")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(locationTint(line.kind))
-                            Text(line.text)
-                                .font(.system(size: line.kind == .cities ? 11 : 12, weight: line.kind == .cities ? .regular : .semibold))
-                                .foregroundColor(line.kind == .cities ? palette.textSecondary : palette.textPrimary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            if !line.kind.tag.isEmpty {
-                                Text(line.kind.tag.uppercased())
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundColor(locationTint(line.kind))
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(locationTint(line.kind).opacity(0.14))
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        .help(locationHelp(line))
-                    }
-
-                    Text(store.activeLocationSubtitle)
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+    private var statusRow: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle()
+                    .fill(stateColor.opacity(running || transitioning ? 0.16 : 0.12))
+                Circle()
+                    .stroke(stateColor.opacity(0.45), lineWidth: 1.5)
+                if transitioning && !store.isPreviewMode {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(palette.amber)
+                } else {
+                    Image(systemName: transitioning ? "shield.lefthalf.filled" : (running ? "lock.shield.fill" : "shield.slash.fill"))
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundColor(stateColor)
                 }
             }
+            .frame(width: 44, height: 44)
 
-            Divider().overlay(palette.hairline)
-
-            HStack(spacing: 6) {
-                Image(systemName: store.status.running ? "network.badge.shield.half.filled" : "globe")
-                    .font(.system(size: 11))
-                    .foregroundColor(store.status.running ? palette.emerald : palette.textMuted)
-
-                Text(store.status.running ? "Public IP" : "Status")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(palette.textMuted)
-
-                let ipText = store.status.displayIP
-                Text(ipText.isEmpty ? (store.status.running ? "Verifying..." : "Not connected") : ipText)
-                    .font(.system(size: 11.5, weight: .semibold, design: ipText.isEmpty ? .default : .monospaced))
-                    .foregroundColor(ipText.isEmpty ? palette.textMuted : palette.textPrimary)
-                    .lineLimit(1)
-
-                if store.status.running && !ipText.isEmpty {
-                    Button {
-                        store.copyIPToClipboard()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: store.copiedIP ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 10, weight: .semibold))
-                            if store.copiedIP {
-                                Text("Copied")
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                        }
-                        .foregroundColor(store.copiedIP ? palette.emerald : palette.textSecondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(palette.cardElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy Public IP")
-                }
-
-                Spacer()
-
-                if store.status.running {
-                    Button {
-                        Task { await store.rotate() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("Rotate")
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .foregroundColor(palette.textPrimary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(palette.cardElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(palette.hairline, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.phase.isTransitioning)
-                    .help(store.status.autoProvider ? "Rotate to next fastest provider" : "Rotate to a new server")
-                }
-            }
-
-            if !store.isOneClickEnabled && !store.status.killSwitchBlocked {
-                HStack(spacing: 7) {
-                    Image(systemName: "bolt.shield.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(palette.cyan)
-
-                    Text(store.needsHelperUpdate ? "Helper update available" : "Skip password prompts")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(palette.textSecondary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        Task { await store.enableOneClick() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if store.isConfiguringHelper {
-                                ProgressView()
-                                    .controlSize(.mini)
-                            }
-                            let buttonTitle = store.isConfiguringHelper
-                                ? (store.needsHelperUpdate ? "Updating..." : "Enabling...")
-                                : (store.needsHelperUpdate ? "Update One-Click" : "Enable One-Click")
-                            Text(buttonTitle)
-                                .font(.system(size: 10, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(palette.cyan)
-                        .clipShape(RoundedRectangle(cornerRadius: 5.5))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.isConfiguringHelper)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5.5)
-                .background(palette.cyan.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7)
-                        .stroke(palette.cyan.opacity(0.28), lineWidth: 1)
-                )
-            }
-
-            if store.status.killSwitchBlocked {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(palette.amber)
-
-                    Text("Kill switch active — network blocked. Click Restore Network")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(palette.textPrimary)
-                        .lineLimit(2)
-
-                    Spacer(minLength: 4)
-
-                    Button("Restore Network") {
-                        Task { await store.restoreNetwork() }
-                    }
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(palette.amber)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .buttonStyle(.plain)
-                }
-                .padding(8)
-                .background(palette.amber.opacity(0.14))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8)
-                        .stroke(palette.amber.opacity(0.4), lineWidth: 1)
-                )
-            }
-
-            if let errorMessage = store.lastError, !errorMessage.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.danger)
-                    Text(errorMessage)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(palette.danger)
-                        .lineLimit(2)
-                    Spacer()
-                    Button {
-                        store.lastError = nil
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundColor(palette.textMuted)
+                    Text(title)
+                        .font(.system(size: 17, weight: .bold))
+                        .foregroundColor(running ? palette.emerald : palette.textPrimary)
+                        .lineLimit(1)
+                    if running && killSwitchOn {
+                        Label("Kill switch", systemImage: "lock.fill")
+                            .labelStyle(.titleAndIcon)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(palette.emerald)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.emerald.opacity(0.12))
+                            .clipShape(Capsule())
+                            .help("The firewall blocks traffic if the VPN drops")
                     }
-                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(palette.danger.opacity(0.10))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                HStack(spacing: 5) {
+                    Text(detail)
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if running {
+                        ipButton
+                    }
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+    }
+
+    // MARK: Location
+
+    private var providerLine: String {
+        if running {
+            return store.activeProviderBadgeText
+        }
+        let base = store.isAutoRouting ? "Fastest server" : store.activeProviderDisplayName
+        if let country = store.countries.first(where: {
+            $0.code.caseInsensitiveCompare(store.activeCountryCode) == .orderedSame
+        }) {
+            let count = country.servers == 1 ? "1 server" : "\(country.servers) servers"
+            return "\(base) · \(count)"
+        }
+        return base
+    }
+
+    private var locationRow: some View {
+        HStack(spacing: 10) {
+            Text(FlagHelper.flag(for: store.activeCountryCode))
+                .font(.system(size: 24))
+                .frame(width: 30)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(store.activeCountryDisplayName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(palette.textPrimary)
+                    .lineLimit(1)
+                HStack(spacing: 4) {
+                    if store.isAutoRouting {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(palette.emerald)
+                    }
+                    Text(providerLine)
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.textMuted)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if running {
+                CircleIconButton(
+                    symbol: "arrow.triangle.2.circlepath",
+                    palette: palette,
+                    help: store.status.autoProvider ? "Switch to the next fastest server" : "Switch to a new server"
+                ) {
+                    Task { await store.rotate() }
+                }
+                .disabled(transitioning)
             }
         }
         .padding(10)
-        .background(palette.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 11))
-        .overlay(
-            RoundedRectangle(cornerRadius: 11)
-                .stroke(palette.hairline, lineWidth: 1)
-        )
+        .background(palette.cardElevated.opacity(0.7))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private var ipButton: some View {
+        let ip = store.status.displayIP
+        if !ip.isEmpty {
+            Text("·")
+                .font(.system(size: 12))
+                .foregroundColor(palette.textMuted)
+            Button {
+                store.copyIPToClipboard()
+            } label: {
+                HStack(spacing: 3) {
+                    Text(store.copiedIP ? "Copied" : ip)
+                        .font(.system(size: 11.5, weight: .medium, design: store.copiedIP ? .default : .monospaced))
+                        .lineLimit(1)
+                        .fixedSize()
+                    Image(systemName: store.copiedIP ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 9, weight: .semibold))
+                }
+                .foregroundColor(store.copiedIP ? palette.emerald : palette.textSecondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Your VPN IP address. Click to copy.")
+        }
+    }
+
+    // MARK: Primary action
+
+    private var primaryTitle: String {
+        switch store.phase {
+        case .connecting: return "Connecting…"
+        case .rotating: return "Switching…"
+        case .disconnecting: return "Disconnecting…"
+        case .connected: return "Disconnect"
+        case .disconnected: return running ? "Disconnect" : "Connect"
+        }
+    }
+
+    private var buttonForeground: Color {
+        if transitioning { return palette.amber }
+        return running ? palette.textPrimary : .white
+    }
+
+    private var buttonBackground: Color {
+        if transitioning { return palette.amber.opacity(0.14) }
+        return running ? palette.cardElevated : palette.emerald
+    }
+
+    private var buttonBorder: Color {
+        if transitioning { return palette.amber.opacity(0.4) }
+        return running ? palette.hairline : Color.clear
+    }
+
+    private var primaryButton: some View {
+        Button {
+            Task { await store.toggleConnection() }
+        } label: {
+            HStack(spacing: 7) {
+                if transitioning && !store.isPreviewMode {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(palette.amber)
+                } else if !transitioning {
+                    Image(systemName: "power")
+                        .font(.system(size: 13, weight: .bold))
+                }
+                Text(primaryTitle)
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 38)
+            .foregroundColor(buttonForeground)
+            .background(buttonBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(buttonBorder, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .disabled(transitioning)
+        .help(running ? "Disconnect VPN" : "Connect to \(store.activeCountryDisplayName)")
+    }
+
+    // MARK: Rare alerts
+
+    @ViewBuilder
+    private var alerts: some View {
+        if store.status.killSwitchBlocked {
+            InlineAlert(
+                symbol: "exclamationmark.triangle.fill",
+                message: "Kill switch is blocking all traffic.",
+                tint: palette.amber,
+                palette: palette,
+                actionTitle: "Restore Network",
+                action: { Task { await store.restoreNetwork() } }
+            )
+        } else if !store.isOneClickEnabled && !running && !transitioning {
+            InlineAlert(
+                symbol: "bolt.shield.fill",
+                message: store.needsHelperUpdate ? "One-Click Connect needs an update." : "Skip the password prompt.",
+                tint: palette.cyan,
+                palette: palette,
+                actionTitle: store.isConfiguringHelper ? "Setting up…" : (store.needsHelperUpdate ? "Update" : "Set Up"),
+                action: { Task { await store.enableOneClick() } }
+            )
+            .disabled(store.isConfiguringHelper)
+        }
+
+        if let error = store.lastError, !error.isEmpty {
+            InlineAlert(
+                symbol: "exclamationmark.circle.fill",
+                message: error,
+                tint: palette.danger,
+                palette: palette,
+                actionTitle: nil,
+                action: nil,
+                onDismiss: { store.lastError = nil }
+            )
+        }
+    }
+}
+
+/// ↓ download · ↑ upload · session time, in one quiet line.
+private struct LiveStatsRow: View {
+    @ObservedObject var store: VPNStore
+    @ObservedObject var meter: TrafficMeter
+    let palette: FreeVPNPalette
+
+    var body: some View {
+        HStack(spacing: 0) {
+            stat(symbol: "arrow.down", tint: palette.emerald, text: ByteFormatting.formatRate(meter.downloadBytesPerSec), help: "Download speed")
+            Spacer(minLength: 4)
+            stat(symbol: "arrow.up", tint: palette.cyan, text: ByteFormatting.formatRate(meter.uploadBytesPerSec), help: "Upload speed")
+            Spacer(minLength: 4)
+            stat(symbol: "clock", tint: palette.textMuted, text: ByteFormatting.formatDuration(seconds: store.elapsedSeconds), help: "Time connected")
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private func stat(symbol: String, tint: Color, text: String, help: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(tint)
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium).monospacedDigit())
+                .foregroundColor(palette.textSecondary)
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .help(help)
+    }
+}
+
+/// A one-line notice with an optional action, used for rare states only.
+struct InlineAlert: View {
+    let symbol: String
+    let message: String
+    let tint: Color
+    let palette: FreeVPNPalette
+    let actionTitle: String?
+    let action: (() -> Void)?
+    var onDismiss: (() -> Void)? = nil
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(tint)
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundColor(palette.textPrimary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let actionTitle, let action {
+                Button(actionTitle, action: action)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(tint)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(tint.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+            if let onDismiss {
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(palette.textMuted)
+                        .frame(width: 18, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(tint.opacity(0.25), lineWidth: 1))
+    }
+}
+
+/// Small round icon button used in cards.
+struct CircleIconButton: View {
+    let symbol: String
+    let palette: FreeVPNPalette
+    let help: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(palette.textSecondary)
+                .frame(width: 28, height: 28)
+                .background(palette.cardBackground)
+                .clipShape(Circle())
+                .overlay(Circle().stroke(palette.hairline, lineWidth: 1))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 }

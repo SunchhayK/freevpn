@@ -1115,6 +1115,21 @@ public extension VPNStore {
         return store
     }
 
+    static func previewConnecting() -> VPNStore {
+        let store = previewDisconnected()
+        store.helperStatus = HelperStatusResponse(
+            ok: true,
+            installed: true,
+            upToDate: true,
+            version: "4",
+            helperPath: "",
+            sudoersPath: ""
+        )
+        store.phase = .connecting
+        store.connectingTargetLocation = "Ashburn, Virginia"
+        return store
+    }
+
     static func previewRegions() -> VPNStore {
         let store = previewConnected(expandedCountry: "US")
         store.favoriteCodes = ["US"]

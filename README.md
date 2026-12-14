@@ -2,7 +2,7 @@
 
 A zero-dependency, account-free VPN and proxy suite built on Python 3.11+ standard library and native SwiftUI. Route traffic through free public relays in any supported country across four surfaces:
 
-- **macOS menu bar app (`FreeVPN.app`):** Native SwiftUI app with one-click OpenVPN switching, `pf` kill switch, live telemetry sparklines, global hotkey, Preferences window, offline detection with auto-reconnect, connection history, and built-in diagnostics.
+- **macOS menu bar app (`FreeVPN.app`):** Native SwiftUI app with one-click OpenVPN switching, `pf` kill switch, live speed stats, global hotkey, Preferences window, offline detection with auto-reconnect, connection history, and built-in diagnostics.
 - **Home gateway & Phone PWA (`freevpn-gateway`):** Dockerized Linux OpenVPN + WireGuard + `sing-box` Quick Tunnel gateway with a mobile-first PWA (dark/light themes, multi-language i18n, offline service worker, multi-device QR provisioning, 30-day usage charts, schedules, and leak testing).
 - **Local HTTP & SOCKS5 forward proxy (`us-proxy start`):** Asyncio proxy with automatic upstream failover (Tor, validated public proxy pool, or direct), split-tunnel routing rules, PAC generation, HTTP Basic/SOCKS5 authentication, and live stats.
 - **Full CLI toolkit (`us-proxy`):** Layered TOML configuration, named profiles, shell completions (`bash`/`zsh`/`fish`), provider caching with circuit breakers, Beta-Bernoulli relay reputation scoring, `doctor`, `leaktest`, Prometheus/JSON `metrics`, and remote `gateway-admin`.
@@ -147,8 +147,8 @@ Helper `v4` validates usernames, confines state directories inside `~/.us-proxy`
 
 Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
-- One-click power toggle, live speed sparkline, latency-sorted country & provider picker, and favorites strip.
-- Menu bar live status modes (icon, country code, and optional real-time down/up speed) plus footer version and helper status (`FreeVPN v3.3.1`, `Helper v4`).
+- A focused popover: one status card (Protected / Not protected, location, IP, kill switch) with a single Connect or Disconnect button and live ↓/↑/time stats while connected, then a searchable, latency-sorted location list with a provider menu and favorites. Speed test, refresh, history, settings, One-Click Connect, version (`FreeVPN v3.3.1`, `Helper v4`) and Quit live in the **⋯** menu.
+- Menu bar live status modes (icon, country code, and optional real-time down/up speed).
 - **Preferences window** with five tabs: **General** (Launch at Login, default country/provider, menu bar display, About), **Connection** (macOS notifications, auto-reconnect with exponential backoff on drops or network recovery via `NWPathMonitor`), **Shortcut** (custom global hotkey recorder), **History** (session log and totals), and **Diagnostics** (live `us-proxy doctor --json` checks).
 
 ## Home gateway & Phone PWA (Docker)

@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// Brand on the left, one "more" menu on the right. Everything that is not
+/// connecting or picking a location lives in that menu.
 public struct HeaderView: View {
     @ObservedObject public var store: VPNStore
     public let palette: FreeVPNPalette
@@ -9,104 +11,112 @@ public struct HeaderView: View {
         self.palette = palette
     }
 
-    private var pillColor: Color {
-        if store.phase.isTransitioning {
-            return palette.amber
-        }
-        return store.status.running ? palette.emerald : palette.slate
-    }
-
     public var body: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: store.phase.symbolName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(pillColor)
+        HStack(spacing: 7) {
+            Image(systemName: "shield.lefthalf.filled")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(palette.emerald)
 
-                Text("FreeVPN")
-                    .font(.system(size: 13.5, weight: .bold))
-                    .foregroundColor(palette.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
+            Text("FreeVPN")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundColor(palette.textPrimary)
+                .lineLimit(1)
+                .fixedSize()
 
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(pillColor)
-                    .frame(width: 6, height: 6)
-                Text(store.phase.statusLabel)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(pillColor)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(pillColor.opacity(0.14))
-            .clipShape(Capsule())
+            Spacer(minLength: 8)
 
-            Spacer(minLength: 4)
-
-            if store.status.running {
-                Text(ByteFormatting.formatDuration(seconds: store.elapsedSeconds))
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .foregroundColor(palette.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-
-            HStack(spacing: 4) {
-                HeaderIconButton(symbol: "clock.arrow.circlepath", palette: palette) {
-                    store.openSettings(.history)
-                }
-                .help("Connection history")
-
-                HeaderIconButton(symbol: "gearshape", palette: palette) {
-                    store.openSettings(.general)
-                }
-                .help("Settings")
-
-                Button {
-                    Task { await store.refreshAll() }
+            if store.isPreviewMode {
+                // ImageRenderer draws Menu as a placeholder, so show its label only.
+                moreLabel
+            } else {
+                Menu {
+                    menuItems
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(palette.textSecondary)
-                        .frame(width: 22, height: 22)
-                        .background(palette.cardElevated)
-                        .clipShape(Circle())
-                        .overlay(
-                            Circle().stroke(palette.hairline, lineWidth: 1)
-                        )
+                    moreLabel
                 }
-                .buttonStyle(.plain)
-                .disabled(store.isRefreshing || store.phase.isTransitioning)
-                .help("Refresh status, providers, and servers")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("More")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 11)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 2)
     }
-}
 
-private struct HeaderIconButton: View {
-    let symbol: String
-    let palette: FreeVPNPalette
-    let action: () -> Void
+    private var moreLabel: some View {
+        Image(systemName: "ellipsis")
+            .font(.system(size: 13, weight: .bold))
+            .foregroundColor(palette.textSecondary)
+            .frame(width: 28, height: 28)
+            .background(palette.cardElevated)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(palette.hairline, lineWidth: 1))
+            .contentShape(Circle())
+    }
 
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(palette.textSecondary)
-                .frame(width: 22, height: 22)
-                .background(palette.cardElevated)
-                .clipShape(Circle())
-                .overlay(
-                    Circle().stroke(palette.hairline, lineWidth: 1)
-                )
+    @ViewBuilder
+    private var menuItems: some View {
+        Button(speedTestTitle) {
+            Task { await store.runSpeedTest() }
         }
-        .buttonStyle(.plain)
+        .disabled(store.isRunningSpeedTest)
+
+        Button("Refresh Servers") {
+            Task { await store.refreshAll() }
+        }
+        .disabled(store.isRefreshing || store.phase.isTransitioning)
+
+        Divider()
+
+        Button("Connection History…") {
+            store.openSettings(.history)
+        }
+
+        Button("Settings…") {
+            store.openSettings(.general)
+        }
+        .keyboardShortcut(",", modifiers: .command)
+
+        Divider()
+
+        if store.isOneClickEnabled {
+            Button("Turn Off One-Click Connect") {
+                Task { await store.disableOneClick() }
+            }
+            .disabled(store.isConfiguringHelper)
+        } else {
+            Button(store.needsHelperUpdate ? "Update One-Click Connect…" : "Turn On One-Click Connect…") {
+                Task { await store.enableOneClick() }
+            }
+            .disabled(store.isConfiguringHelper)
+        }
+
+        Divider()
+
+        Text(versionLine)
+
+        Button("Quit FreeVPN") {
+            store.requestQuit()
+        }
+        .keyboardShortcut("q", modifiers: .command)
+    }
+
+    private var speedTestTitle: String {
+        if store.isRunningSpeedTest {
+            return "Testing Speed…"
+        }
+        if let result = store.speedTestResult {
+            return String(format: "Run Speed Test (last %.0f Mbps)", result.downloadMbps)
+        }
+        return "Run Speed Test"
+    }
+
+    private var versionLine: String {
+        if let helper = store.helperStatus?.version, !helper.isEmpty {
+            return "FreeVPN \(AppVersion.display) · Helper v\(helper)"
+        }
+        return "FreeVPN \(AppVersion.display)"
     }
 }
