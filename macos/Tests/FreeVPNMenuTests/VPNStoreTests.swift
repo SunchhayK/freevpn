@@ -319,6 +319,39 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertFalse(store.cancelRequested)
     }
 
+    func testCancelDuringSwitchCountsAsUserDisconnectNotDrop() async {
+        let cli = MockCLIExecutor()
+        let notifier = RecordingNotifier()
+        let clock = TestClock()
+        let store = VPNStore(
+            cli: cli,
+            defaults: makeIsolatedDefaults(),
+            isPreviewMode: true,
+            notifier: notifier,
+            clock: { clock.now }
+        )
+        await store.loadInitialData()
+        store.settings.autoReconnectEnabled = true
+        await store.connect(countryCode: "US")
+        XCTAssertTrue(store.status.running)
+        clock.advance(30)
+
+        await cli.state.setStartDelay(nanos: 300_000_000)
+        let switchTask = Task { await store.connect(countryCode: "JP") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.phase, .connecting)
+        store.cancelConnect()
+        await switchTask.value
+
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        XCTAssertEqual(store.reconnectState, .idle, "a cancel must never schedule an auto-reconnect")
+        XCTAssertEqual(store.history.sessions.count, 1)
+        XCTAssertEqual(store.history.sessions.first?.endReason, .user)
+        let dropped = notifier.events.contains { if case .dropped = $0 { return true } else { return false } }
+        XCTAssertFalse(dropped, "cancel must not be reported as a drop: \(notifier.events)")
+    }
+
     func testCancelWhileConnectingAlsoStopsAutoReconnect() async {
         let cli = MockCLIExecutor()
         let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)

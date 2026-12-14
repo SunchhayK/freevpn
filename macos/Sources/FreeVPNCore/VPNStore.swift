@@ -611,7 +611,9 @@ public final class VPNStore: ObservableObject {
             // The user already said no: tear the tunnel down without ever
             // announcing or recording the connection it briefly made.
             cancelRequested = false
-            transitionIntent = .poll
+            // The stop that follows is the user's doing (also when it ends a
+            // switch's old tunnel), never a drop that should auto-reconnect.
+            transitionIntent = .disconnect
             connectingTargetLocation = ""
             lastError = nil
             if response?.running == true {
@@ -620,6 +622,7 @@ public final class VPNStore: ObservableObject {
                 trafficMeter.reset()
             }
             await refreshStatus(checkEgress: false)
+            transitionIntent = .poll
             return
         }
 

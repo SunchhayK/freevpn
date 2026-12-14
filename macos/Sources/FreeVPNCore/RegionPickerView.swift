@@ -32,10 +32,19 @@ public struct RegionPickerView: View {
                 .font(.system(size: 11.5))
                 .foregroundColor(palette.textMuted)
 
-            TextField("Search locations", text: $store.searchText, prompt: Text("Search locations").foregroundColor(palette.textMuted))
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundColor(palette.textPrimary)
+            ZStack(alignment: .leading) {
+                if store.searchText.isEmpty {
+                    Text("Search locations")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.textMuted)
+                        .allowsHitTesting(false)
+                }
+                TextField("", text: $store.searchText, prompt: Text(""))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.textPrimary)
+                    .accessibilityLabel("Search locations")
+            }
 
             if !store.searchText.isEmpty {
                 Button {
@@ -102,9 +111,9 @@ public struct RegionPickerView: View {
                     store.selectProvider(nil)
                 } label: {
                     if store.selectedProviderId == nil {
-                        Label("Any provider (fastest)", systemImage: "checkmark")
+                        Label("Any (fastest)", systemImage: "checkmark")
                     } else {
-                        Text("Any provider (fastest)")
+                        Text("Any (fastest)")
                     }
                 }
                 Divider()
@@ -127,7 +136,7 @@ public struct RegionPickerView: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
-            .accessibilityLabel("Provider: \(selectedProviderTitle)")
+            .accessibilityLabel(selectedProviderTitle)
             .help("Show and connect through one provider, or let FreeVPN pick the fastest")
     }
 
@@ -191,9 +200,16 @@ private struct CountryRowView: View {
 
     @State private var isHovering = false
 
+    private var isConnectingTarget: Bool {
+        store.phase == .connecting && store.selectedCountryCode.caseInsensitiveCompare(country.code) == .orderedSame
+    }
+
     private var cityLine: String {
+        if isConnectingTarget && !isConnectedCountry {
+            return "Connecting…"
+        }
         if isConnectedCountry {
-            return "Connected"
+            return store.networkOnline ? "Connected" : "Connected · no internet"
         }
         let cities = country.citiesSummary(limit: 2)
         if !cities.isEmpty {

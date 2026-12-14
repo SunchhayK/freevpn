@@ -8,6 +8,7 @@ import SwiftUI
 public struct HeroConnectionCard: View {
     @ObservedObject public var store: VPNStore
     public let palette: FreeVPNPalette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(store: VPNStore, palette: FreeVPNPalette) {
         self.store = store
@@ -57,20 +58,22 @@ public struct HeroConnectionCard: View {
         if offline {
             return "Waiting for a network connection"
         }
-        if store.phase == .disconnecting {
+        switch store.phase {
+        case .disconnecting:
             return "Restoring your normal connection"
+        case .connecting:
+            let target = store.countryName(for: store.selectedCountryCode)
+            return store.connectingTargetLocation.isEmpty ? target : "\(target) · \(store.connectingTargetLocation)"
+        case .rotating:
+            return "\(store.activeCountryDisplayName) · picking another server"
+        case .connected, .disconnected:
+            break
         }
         if running {
             if let line = store.activeLocationLine, line.kind != .cities {
                 return "\(line.text) · \(store.activeProviderBadgeText)"
             }
             return "Verifying your new IP…"
-        }
-        if transitioning {
-            if let line = store.activeLocationLine, line.kind != .cities {
-                return "\(store.activeCountryDisplayName) · \(line.text)"
-            }
-            return store.activeCountryDisplayName
         }
         return "Your IP address and location are visible"
     }
@@ -82,10 +85,10 @@ public struct HeroConnectionCard: View {
         VStack(alignment: .leading, spacing: 12) {
             statusRow
             actionRow
-            if running {
+            if running && !runningOffline {
                 LiveStatsRow(store: store, meter: store.trafficMeter, palette: palette)
             }
-            if store.isRunningSpeedTest || store.speedTestResult != nil {
+            if (store.isRunningSpeedTest || store.speedTestResult != nil) && !runningOffline {
                 speedTestLine
             }
             alerts
@@ -108,7 +111,7 @@ public struct HeroConnectionCard: View {
                     .fill(stateColor.opacity(running || transitioning ? 0.16 : 0.12))
                 Circle()
                     .stroke(stateColor.opacity(0.45), lineWidth: 1.5)
-                if transitioning {
+                if transitioning && !reduceMotion {
                     SpinnerArc(color: palette.amber, lineWidth: 2.5)
                         .frame(width: 20, height: 20)
                 } else {
@@ -137,14 +140,14 @@ public struct HeroConnectionCard: View {
                 }
                 HStack(spacing: 5) {
                     if (running || transitioning) && !runningOffline {
-                        Text(FlagHelper.flag(for: store.activeCountryCode))
+                        Text(FlagHelper.flag(for: store.phase == .connecting ? store.selectedCountryCode : store.activeCountryCode))
                             .font(.system(size: 12))
                     }
                     Text(detail)
                         .font(.system(size: 12))
                         .foregroundColor(palette.textSecondary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .truncationMode(.tail)
                     if running && !runningOffline && store.pinnedProviderId != nil {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 9, weight: .semibold))
@@ -347,15 +350,14 @@ public struct HeroConnectionCard: View {
 struct SpinnerArc: View {
     let color: Color
     let lineWidth: CGFloat
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spinning = false
 
     var body: some View {
         Circle()
             .trim(from: 0.15, to: 0.85)
             .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-            .rotationEffect(.degrees(spinning && !reduceMotion ? 360 : 0))
-            .animation(reduceMotion ? nil : .linear(duration: 0.9).repeatForever(autoreverses: false), value: spinning)
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: spinning)
             .onAppear { spinning = true }
             .accessibilityHidden(true)
     }
