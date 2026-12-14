@@ -52,6 +52,7 @@ enum PreviewRenderer {
             ("offline-connected-light.png", .light, tunnelUpOfflineLight),
             ("switching-dark.png", .dark, VPNStore.previewSwitching()),
             ("switching-light.png", .light, VPNStore.previewSwitching()),
+            ("switching-exposed-dark.png", .dark, VPNStore.previewSwitching(killSwitch: false)),
         ]
 
         var writtenPaths: [String] = []

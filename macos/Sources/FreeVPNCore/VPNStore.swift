@@ -696,25 +696,36 @@ public final class VPNStore: ObservableObject {
         }
     }
 
+    /// Identity of the current tunnel, for results that must not outlive it.
+    private var tunnelKey: String {
+        "\(status.running)|\(status.pid.map(String.init) ?? "-")|\(status.ip)|\(status.server)|\(status.connectedAt ?? 0)"
+    }
+
     public func runSpeedTest() async {
         guard !isRunningSpeedTest, !phase.isTransitioning else { return }
         isRunningSpeedTest = true
         lastError = nil
         defer { isRunningSpeedTest = false }
-        // Remember which tunnel we measured; a result for a tunnel that is
-        // gone by the time it arrives is dropped.
-        let measuredPid = status.pid
-        let measuredRunning = status.running
+        // Remember which tunnel we measured. If it changed while the test
+        // ran, both the result and any error belong to a tunnel that is gone.
+        let measured = tunnelKey
 
+        let outcome: Result<SpeedTestResponse, Error>
         do {
-            let response = try await cli.runJSON(["vpn", "speedtest", "--json"], as: SpeedTestResponse.self)
-            guard status.pid == measuredPid, status.running == measuredRunning, !phase.isTransitioning else { return }
+            outcome = .success(try await cli.runJSON(["vpn", "speedtest", "--json"], as: SpeedTestResponse.self))
+        } catch {
+            outcome = .failure(error)
+        }
+        guard tunnelKey == measured, !phase.isTransitioning else { return }
+
+        switch outcome {
+        case .success(let response):
             if response.ok {
                 speedTestResult = response
             } else if let err = response.error {
                 lastError = err
             }
-        } catch {
+        case .failure(let error):
             lastError = error.localizedDescription
         }
     }
@@ -1180,8 +1191,9 @@ public extension VPNStore {
     }
 
     /// Connected to the US, mid-switch to Japan.
-    static func previewSwitching() -> VPNStore {
+    static func previewSwitching(killSwitch: Bool = true) -> VPNStore {
         let store = previewConnected()
+        store.killSwitchEnabled = killSwitch
         store.phase = .connecting
         store.selectedCountryCode = "JP"
         store.connectingTargetLocation = "Tokyo"

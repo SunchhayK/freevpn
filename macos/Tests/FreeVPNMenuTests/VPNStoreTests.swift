@@ -18,9 +18,15 @@ actor MockCLIState {
     var helperUpToDate = false
     /// Artificial latency for `vpn start`, so tests can act mid-connect.
     var startDelayNanos: UInt64 = 0
+    /// Artificial latency for `vpn speedtest`, so a switch can land mid-test.
+    var speedTestDelayNanos: UInt64 = 0
 
     func setStartDelay(nanos: UInt64) {
         startDelayNanos = nanos
+    }
+
+    func setSpeedTestDelay(nanos: UInt64) {
+        speedTestDelayNanos = nanos
     }
 
     func setHelperState(installed: Bool, upToDate: Bool) {
@@ -225,6 +231,10 @@ final class MockCLIExecutor: CLIExecuting {
             let delay = await state.startDelayNanos
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
         }
+        if arguments.prefix(2) == ["vpn", "speedtest"] {
+            let delay = await state.speedTestDelayNanos
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+        }
         let data = await state.handle(arguments)
         return CLIOutput(exitCode: 0, stdout: data, stderr: Data())
     }
@@ -334,6 +344,25 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertNotNil(store.speedTestResult)
         await store.rotate()
         XCTAssertNil(store.speedTestResult, "rotating replaces the tunnel, so the result goes too")
+    }
+
+    func testSpeedTestResultArrivingAfterASwitchIsDropped() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await store.connect(countryCode: "US")
+
+        await cli.state.setSpeedTestDelay(nanos: 300_000_000)
+        let test = Task { await store.runSpeedTest() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(store.isRunningSpeedTest)
+        await store.connect(countryCode: "JP")   // lands while the test is still running
+        XCTAssertEqual(store.status.country, "JP")
+        await test.value
+
+        XCTAssertNil(store.speedTestResult, "a result measured through the US tunnel must not appear on the JP tunnel")
+        XCTAssertNil(store.lastError)
+        XCTAssertFalse(store.isRunningSpeedTest)
     }
 
     func testCancelDuringSwitchCountsAsUserDisconnectNotDrop() async {

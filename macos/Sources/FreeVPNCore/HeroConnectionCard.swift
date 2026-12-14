@@ -64,8 +64,9 @@ public struct HeroConnectionCard: View {
         case .disconnecting:
             return "Restoring your normal connection"
         case .connecting:
+            // Same shape as the connected line: place first, then what qualifies it.
             let target = store.countryName(for: store.selectedCountryCode)
-            return store.connectingTargetLocation.isEmpty ? target : "\(target) · \(store.connectingTargetLocation)"
+            return store.connectingTargetLocation.isEmpty ? target : "\(store.connectingTargetLocation) · \(target)"
         case .rotating:
             return "\(store.activeCountryDisplayName) · picking another server"
         case .connected, .disconnected:
@@ -253,6 +254,7 @@ public struct HeroConnectionCard: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 38)
                 .foregroundColor(buttonForeground)
+                .saturation(waiting ? 0 : 1)  // greys the flag emoji with the text
                 .background(buttonBackground)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
                 .overlay(
