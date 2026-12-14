@@ -668,6 +668,10 @@ def _gateway_status(gateway: Any) -> Dict[str, Any]:
 def check_gateway_tun(status: Dict[str, Any], iface: str = "tun0") -> CheckResult:
     present = _interface_present(iface)
     running = bool(status.get("running"))
+    if running and status.get("mode") == "home":
+        # The Home Server exit leaves via the gateway's own uplink; tun0 is unused.
+        where = status.get("country_name") or status.get("country") or "?"
+        return PASS, f"Home Server exit active ({where}); {iface} not used", ""
     if running and present:
         where = " ".join(
             str(part)

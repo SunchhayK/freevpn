@@ -1229,3 +1229,525 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         self.assertEqual(ca.call_args.kwargs["country"], "DE")
         ra.assert_called_once()
         self.assertEqual(sync_connect.call_args.kwargs["country"], "FR")
+
+
+# -- Home Server exit (Cambodia / KH) ------------------------------------------
+
+KH_GEO = geo.GeoInfo(
+    ip="103.206.79.2", country="Cambodia", country_code="KH", region="Phnom Penh", city="Phnom Penh"
+)
+HOME_ENV_KEYS = ("FREEVPN_HOME_ENABLE", "FREEVPN_HOME_COUNTRY", "FREEVPN_HOME_CITY", "FREEVPN_HOME_REGION")
+ACCT_LISTING = (
+    "Chain FREEVPN_HOME_ACCT (1 references)\n"
+    "    pkts      bytes target     prot opt in     out     source               destination\n"
+    "      10     1000 RETURN     all  --  wg0    eth0    0.0.0.0/0            0.0.0.0/0\n"
+    "      20    50000 RETURN     all  --  eth0   wg0     0.0.0.0/0            0.0.0.0/0\n"
+    "       3      300 RETURN     0    --  tailscale0 eth0  0.0.0.0/0            0.0.0.0/0\n"
+    "       4     4000 RETURN     0    --  eth0   tailscale0  0.0.0.0/0            0.0.0.0/0\n"
+)
+
+
+class HomeRunner(FakeRunner):
+    """FakeRunner that also answers the FREEVPN_HOME_ACCT listing commands."""
+
+    def __init__(self, pid_file: Path) -> None:
+        super().__init__(pid_file)
+        self.acct_listing = ""
+        self.acct_rules = ""
+
+    def __call__(self, argv, *, input_text=None, timeout=15.0):
+        cmd = [str(x) for x in argv]
+        if cmd == ["iptables", "-nvx", "-L", linux_gateway.HOME_ACCT_CHAIN]:
+            self.commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, self.acct_listing, "")
+        if cmd == ["iptables", "-S", linux_gateway.HOME_ACCT_CHAIN]:
+            self.commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, self.acct_rules, "")
+        return super().__call__(argv, input_text=input_text, timeout=timeout)
+
+
+def clean_home_env(test: unittest.TestCase, **env: str) -> None:
+    """Drop FREEVPN_HOME_* from the environment for one test, then set ``env``."""
+    patcher = mock.patch.dict(os.environ, {})
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    for key in HOME_ENV_KEYS:
+        os.environ.pop(key, None)
+    os.environ.update(env)
+
+
+def make_home_gateway(tmp: str, geo_box=None, **kwargs):
+    """Gateway whose egress lookup reads ``geo_box["info"]`` (KH by default)."""
+    box = geo_box if geo_box is not None else {"info": KH_GEO}
+
+    def lookup(**_kw):
+        info = box["info"]
+        if isinstance(info, BaseException):
+            raise info
+        return info
+
+    runner = HomeRunner(Path(tmp) / "openvpn" / "openvpn.pid")
+    kwargs.setdefault("home_detect", True)
+    gw = linux_gateway.LinuxVpnGateway(data_dir=tmp, runner=runner, geo_lookup=lookup, **kwargs)
+    return gw, runner, box
+
+
+def make_kh_server(provider: str = "vpngate", ip: str = "192.0.2.77"):
+    srv = make_server(provider, ip)
+    srv.country_code = "KH"
+    srv.country_name = "Cambodia"
+    return srv
+
+
+class TestCambodiaGeo(unittest.TestCase):
+    def test_kh_aliases_name_and_region(self):
+        for value in ("KH", "kh", "Cambodia", "cambodia", "KHM", "Kampuchea", "Phnom Penh", " phnom penh "):
+            self.assertEqual(geo.normalize_country(value), "KH", value)
+        self.assertEqual(geo.country_name("KH"), "Cambodia")
+        self.assertEqual(geo.country_region("KH"), "Asia-Pacific")
+        self.assertIn({"code": "KH", "name": "Cambodia"}, geo.list_supported_countries())
+        self.assertTrue(KH_GEO.is_country("cambodia"))
+
+
+class TestHomeServerExit(unittest.TestCase):
+    def setUp(self) -> None:
+        clean_home_env(self)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = self._tmp.name
+
+    def _home_gateway(self, **kwargs):
+        gw, runner, box = make_home_gateway(self.tmp, **kwargs)
+        gw.bootstrap()
+        return gw, runner, box
+
+    def _connect_home(self, gw, **kwargs):
+        # _pid_alive=False: no (fake) OpenVPN pid is ever signalled.
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False), \
+                mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=AssertionError("no OpenVPN")):
+            return gw.connect(**kwargs)
+
+    # -- detection ---------------------------------------------------------
+
+    def test_bootstrap_detects_home_egress(self):
+        gw, _runner, _box = self._home_gateway()
+        info = gw._home_info()
+        self.assertEqual(
+            {k: info[k] for k in ("enabled", "available", "ip", "country", "country_name", "city", "region")},
+            {
+                "enabled": True,
+                "available": True,
+                "ip": "103.206.79.2",
+                "country": "KH",
+                "country_name": "Cambodia",
+                "city": "Phnom Penh",
+                "region": "Phnom Penh",
+            },
+        )
+        st = gw.status()
+        self.assertEqual(st["home_exit"]["country"], "KH")
+        self.assertEqual(st["mode"], "idle")
+
+    def test_env_overrides_detected_values(self):
+        clean_home_env(
+            self, FREEVPN_HOME_COUNTRY="cambodia", FREEVPN_HOME_CITY="Siem Reap", FREEVPN_HOME_REGION="Siem Reap"
+        )
+        gw, _runner, _box = self._home_gateway(geo_box={"info": US_GEO})
+        info = gw._home_info()
+        self.assertEqual((info["country"], info["city"], info["region"]), ("KH", "Siem Reap", "Siem Reap"))
+        self.assertEqual(info["ip"], US_GEO.ip)  # the IP is still detected
+
+    def test_env_country_works_offline(self):
+        clean_home_env(self, FREEVPN_HOME_COUNTRY="KH", FREEVPN_HOME_CITY="Phnom Penh")
+        gw, _runner, _box = self._home_gateway(geo_box={"info": geo.GeoLookupError("offline")})
+        info = gw._home_info()
+        self.assertTrue(info["available"])
+        self.assertEqual((info["country"], info["city"], info["ip"]), ("KH", "Phnom Penh", ""))
+
+    def test_detection_failure_keeps_persisted_values(self):
+        self._home_gateway()  # detects and persists KH
+        gw2, _runner, _box = make_home_gateway(self.tmp, geo_box={"info": geo.GeoLookupError("offline")})
+        gw2.bootstrap()
+        self.assertEqual(gw2._home_info()["country"], "KH")
+        self.assertEqual(gw2._home_info()["ip"], "103.206.79.2")
+
+    def test_disabled_by_env(self):
+        for value in ("0", "false", "no", "off"):
+            clean_home_env(self, FREEVPN_HOME_ENABLE=value, FREEVPN_HOME_COUNTRY="KH")
+            gw, _runner, _box = make_home_gateway(self.tmp)
+            gw.bootstrap()
+            info = gw._home_info()
+            self.assertFalse(info["enabled"], value)
+            self.assertFalse(info["available"], value)
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})):
+            st = gw.connect(provider="home")
+            self.assertFalse(st["running"])
+            self.assertIn("FREEVPN_HOME_ENABLE=0", st["error"])
+            # Auto mode for KH falls back to OpenVPN (none here).
+            st = gw.connect(country="KH")
+        self.assertFalse(st["running"])
+        self.assertEqual(st["error"], "No servers available for KH.")
+        with mock.patch.object(vpn_providers, "list_providers", return_value=[]), \
+                mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})):
+            self.assertEqual(gw.list_providers()["providers"], [])
+
+    def test_fake_runner_does_not_detect_by_default(self):
+        gw, _runner = make_gateway(self.tmp, geo_lookup=lambda **kw: KH_GEO)
+        gw.bootstrap()
+        self.assertFalse(gw._home_info()["available"])
+
+    def test_unknown_location_rejects_explicit_home(self):
+        gw, _runner, _box = self._home_gateway(geo_box={"info": geo.GeoLookupError("offline")})
+        st = gw.connect(provider="home")
+        self.assertFalse(st["running"])
+        self.assertFalse(st["connecting"])
+        self.assertIn("FREEVPN_HOME_COUNTRY", st["error"])
+
+    # -- connect -----------------------------------------------------------
+
+    def _assert_home_firewall(self, commands):
+        chain = linux_gateway.HOME_ACCT_CHAIN
+        self.assertIn(["iptables", "-N", chain], commands)
+        self.assertIn(["iptables", "-I", "FORWARD", "1", "-j", chain], commands)
+        for spec in (("wg0", "eth0"), ("eth0", "wg0"), ("tailscale0", "eth0"), ("eth0", "tailscale0")):
+            self.assertIn(["iptables", "-A", chain, "-i", spec[0], "-o", spec[1], "-j", "RETURN"], commands)
+        self.assertIn(["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"], commands)
+        self.assertIn(["iptables", "-A", "FORWARD", "-i", "tailscale0", "-o", "eth0", "-j", "ACCEPT"], commands)
+        self.assertIn(["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", "eth0", "-j", "MASQUERADE"], commands)
+        self.assertIn(
+            ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "eth0", "-j", "ACCEPT"],
+            commands,
+        )
+        self.assertNotIn(
+            ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100",
+             "-j", "REJECT", "--reject-with", "icmp-net-prohibited"],
+            commands,
+        )
+        self.assertFalse([c for c in commands if c[0].endswith("openvpn")])
+
+    def _assert_home_status(self, st, *, auto=False):
+        self.assertTrue(st["running"])
+        self.assertFalse(st["connecting"])
+        self.assertFalse(st["disconnecting"])
+        self.assertEqual(st["mode"], "home")
+        self.assertEqual((st["provider"], st["provider_name"]), ("home", "Home Server"))
+        self.assertEqual((st["country"], st["country_name"]), ("KH", "Cambodia"))
+        self.assertEqual((st["ip"], st["city"], st["region"]), ("103.206.79.2", "Phnom Penh", "Phnom Penh"))
+        self.assertEqual(st["server"], "103.206.79.2")
+        self.assertEqual(st["tunnel_if"], "eth0")
+        self.assertIsNone(st["pid"])
+        self.assertIsNone(st["error"])
+        self.assertEqual(st["egress"], linux_gateway.EGRESS_US)  # "verified" in the egress vocabulary
+        self.assertEqual(st["auto_provider"], auto)
+        self.assertEqual(st["requested_provider"], "" if auto else "home")
+
+    def test_connect_provider_home_with_killswitch_armed(self):
+        gw, runner, _box = self._home_gateway()
+        self.assertTrue(gw._killswitch)
+        runner.commands.clear()
+        st = self._connect_home(gw, country="US", provider="home")  # country is ignored
+        self._assert_home_status(st)
+        self._assert_home_firewall(runner.commands)
+        # Still running with no OpenVPN pid or tun0.
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            again = gw.status(check_egress=True)
+        self._assert_home_status(again)
+        sessions = gw.history()["sessions"]
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual((sessions[0]["country"], sessions[0]["provider"]), ("KH", "home"))
+        self.assertIsNone(sessions[0]["ended_at"])
+
+    def test_auto_mode_kh_uses_home_exit(self):
+        gw, runner, _box = self._home_gateway()
+        runner.commands.clear()
+        for country in ("KH", "Cambodia", "phnom penh"):
+            st = self._connect_home(gw, country=country, provider="auto")
+            self._assert_home_status(st, auto=True)
+        self._assert_home_firewall(runner.commands)
+
+    def test_server_id_home_direct(self):
+        gw, _runner, _box = self._home_gateway()
+        st = self._connect_home(gw, country="KH", server_id=linux_gateway.HOME_SERVER_ID)
+        self.assertEqual(st["mode"], "home")
+
+    def test_connect_async_home(self):
+        gw, _runner, _box = self._home_gateway()
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            snap = gw.connect_async(country="US", provider="home")
+            self.assertTrue(snap["connecting"])
+            self.assertEqual(snap["country"], "KH")
+            self.assertIn("Home Server", snap["status_detail"])
+            gw._async_thread.join(5)
+        self._assert_home_status(gw.status())
+
+    def test_egress_mismatch_is_reported_not_fatal(self):
+        clean_home_env(self, FREEVPN_HOME_COUNTRY="KH")
+        gw, _runner, box = self._home_gateway()
+        box["info"] = geo.GeoInfo(ip="103.206.79.2", country_code="TH", city="Bangkok")
+        st = self._connect_home(gw, country="KH")
+        self.assertTrue(st["running"])
+        self.assertEqual(st["country"], "KH")
+        self.assertEqual(st["egress"], linux_gateway.EGRESS_NOT_US)
+        self.assertIn("TH", st["egress_detail"])
+        self.assertEqual(st["city"], "Phnom Penh")  # the wrong lookup is not remembered
+
+    def test_watchdog_scheduler_and_rotate_in_home_mode(self):
+        gw, runner, _box = self._home_gateway()
+        self._connect_home(gw, provider="home")
+        runner.commands.clear()
+        with mock.patch.object(gw, "_watchdog_failover", side_effect=AssertionError("failover")), \
+                mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=AssertionError("no OpenVPN")):
+            self.assertEqual(gw._watchdog_tick(), "home")
+            gw.update_schedule({"auto_rotate_minutes": 5})
+            self.assertEqual(gw._scheduler_tick(now=time.time() + 3600), "home")
+            res = gw.rotate()
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["rotated"])
+            self.assertIn("single direct exit", res["message"])
+            self._assert_home_status(res)
+            res = gw.rotate_async()
+            self.assertIn("single direct exit", res["message"])
+            self.assertFalse(res["connecting"])
+            self.assertIsNone(gw._async_thread)
+            self._assert_home_status(gw.rotate(country="KH", provider="home"))
+        self.assertFalse([c for c in runner.commands if c[0].endswith("openvpn")])
+        self.assertEqual(len(gw.history()["sessions"]), 1)
+
+    def test_killswitch_toggle_keeps_home_passthrough(self):
+        gw, runner, _box = self._home_gateway()
+        self._connect_home(gw, provider="home", killswitch=False)
+        runner.commands.clear()
+        st = gw.set_killswitch(True)
+        self.assertTrue(st["running"])
+        self.assertIn(["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"], runner.commands)
+
+    # -- switching ---------------------------------------------------------
+
+    def test_switch_vpn_to_home_to_vpn_and_disconnect(self):
+        gw, runner, box = self._home_gateway()
+        us_srv = make_server("riseup", "198.51.100.10")
+
+        # VPN (US) first: the kill switch is armed (not user-disconnected).
+        box["info"] = US_GEO
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch([us_srv])), \
+                mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                mock.patch.object(gw, "_stop_openvpn_process"):
+            st = gw.connect(country="US", timeout=5.0)
+        self.assertTrue(st["running"])
+        self.assertEqual((st["mode"], st["provider"], st["tunnel_if"]), ("vpn", "riseup", "tun0"))
+        self.assertFalse(gw._user_disconnected)
+
+        # VPN -> Home: OpenVPN is stopped and eth0 opens despite the kill switch.
+        box["info"] = KH_GEO
+        runner.commands.clear()
+        st = self._connect_home(gw, country="KH")
+        self._assert_home_status(st, auto=True)
+        self._assert_home_firewall(runner.commands)
+        self.assertFalse(gw.pid_file.exists())
+
+        # Home -> VPN (US).
+        box["info"] = US_GEO
+        runner.commands.clear()
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch([us_srv])), \
+                mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                mock.patch.object(gw, "_stop_openvpn_process"):
+            st = gw.connect(country="US", timeout=5.0)
+            self.assertTrue(st["running"])
+            self.assertEqual((st["mode"], st["provider"], st["country"]), ("vpn", "riseup", "US"))
+            self.assertIsNone(st["error"])
+            self.assertTrue([c for c in runner.commands if c[0].endswith("openvpn")])
+            self.assertEqual(gw._watchdog_tick(), "healthy")
+
+        # Back to Home, then Disconnect.
+        box["info"] = KH_GEO
+        self._assert_home_status(self._connect_home(gw, provider="home"))
+        runner.commands.clear()
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            st = gw.disconnect()
+        self.assertFalse(st["running"])
+        self.assertEqual(st["mode"], "idle")
+        self.assertEqual((st["ip"], st["region"], st["tunnel_if"]), ("", "", ""))
+        # Intentional disconnect keeps the normal passthrough.
+        self.assertIn(["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"], runner.commands)
+        self.assertEqual(gw._watchdog_tick(), "idle")
+
+        sessions = gw.history()["sessions"]
+        self.assertEqual(
+            [(s["country"], s["provider"], s["end_reason"]) for s in reversed(sessions)],
+            [
+                ("US", "riseup", "switch"),
+                ("KH", "home", "switch"),
+                ("US", "riseup", "switch"),
+                ("KH", "home", "disconnect"),
+            ],
+        )
+
+    def test_failed_vpn_dial_from_home_keeps_passthrough(self):
+        gw, runner, box = self._home_gateway()
+        self._connect_home(gw, provider="home")
+        runner.commands.clear()
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})):
+            st = gw.connect(country="JP")
+        self.assertFalse(st["running"])
+        self.assertEqual(st["mode"], "idle")
+        self.assertIn(["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"], runner.commands)
+
+    def test_phone_auto_connect_and_boot_auto_connect_use_home(self):
+        gw, _runner, _box = self._home_gateway()
+        gw._state["country"] = "KH"
+        gw._requested_provider = None
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            gw._phone_auto_connect()
+            gw._async_thread.join(5)
+        self._assert_home_status(gw.status(), auto=True)
+
+        gw2, _runner2, _box2 = make_home_gateway(tempfile.mkdtemp(dir=self.tmp))
+        gw2.update_schedule({"auto_connect": {"enabled": True, "country": "KH", "provider": "home"}})
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            gw2.bootstrap()
+            gw2._async_thread.join(5)
+        self._assert_home_status(gw2.status())
+
+    # -- byte accounting ---------------------------------------------------
+
+    def test_egress_bytes_and_usage_in_home_mode(self):
+        gw, runner, _box = self._home_gateway()
+        with mock.patch.object(linux_gateway, "_read_sys_net_bytes", return_value=(999_999, 999_999)):
+            self.assertEqual(gw._egress_bytes(), (999_999, 999_999))  # VPN mode reads tun0
+            self._connect_home(gw, provider="home")
+            # Home mode: acct chain + Quick Tunnel/relay bytes, never tun0/eth0.
+            self.assertEqual(gw._egress_bytes(), (0, 0))
+            runner.acct_listing = ACCT_LISTING
+            gw.record_tunnel_activity(70, 700)  # phone sent 70 B, received 700 B
+            self.assertEqual(gw._egress_bytes(), (50_000 + 4_000 + 700, 1_000 + 300 + 70))
+            gw._sample_usage()
+            st = gw.status()
+        self.assertEqual((st["bytes_in"], st["bytes_out"]), (54_700, 1_370))
+        session = gw.history()["sessions"][0]
+        self.assertEqual((session["rx_bytes"], session["tx_bytes"]), (54_700, 1_370))
+        self.assertEqual(gw.usage(days=1)["today"], {"rx": 54_700, "tx": 1_370})
+
+    def test_acct_chain_rules_added_once(self):
+        gw, runner, _box = self._home_gateway()
+        chain = linux_gateway.HOME_ACCT_CHAIN
+        runner.acct_rules = "-N {0}\n".format(chain) + "".join(
+            f"-A {chain} {' '.join(spec)}\n" for spec in gw._home_acct_specs()
+        )
+        runner.commands.clear()
+        self._connect_home(gw, provider="home")
+        self.assertFalse([c for c in runner.commands if c[:3] == ["iptables", "-A", chain]])
+        # The FORWARD jump is re-inserted (deduplicated) after every flush.
+        self.assertIn(["iptables", "-D", "FORWARD", "-j", chain], runner.commands)
+        self.assertIn(["iptables", "-I", "FORWARD", "1", "-j", chain], runner.commands)
+
+    # -- listings ----------------------------------------------------------
+
+    def test_list_providers_includes_home(self):
+        gw, _runner, _box = self._home_gateway()
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "1.1.1.1")], {})):
+            providers = gw.list_providers()["providers"]
+        self.assertEqual(
+            {k: providers[0][k] for k in ("id", "name", "description", "requires_auth", "available",
+                                          "server_count", "country_count", "error")},
+            {
+                "id": "home",
+                "name": "Home Server",
+                "description": "Direct exit through this gateway (Cambodia)",
+                "requires_auth": False,
+                "available": True,
+                "server_count": 1,
+                "country_count": 1,
+                "error": None,
+            },
+        )
+        self.assertIn("riseup", [p["id"] for p in providers])
+
+    def test_list_countries_adds_or_merges_home_row(self):
+        gw, _runner, _box = self._home_gateway()
+        us_row = {"code": "US", "name": "United States", "region": "Americas", "servers": 9,
+                  "providers": ["riseup"], "best_ping_ms": 80, "best_speed_mbps": None,
+                  "provider_details": [{"id": "riseup", "name": "RiseupVPN", "servers": 9}],
+                  "best_provider": "riseup", "latency_measured": False}
+        with mock.patch.object(vpn_providers, "list_all_countries", return_value=([us_row], {})):
+            rows = gw.list_countries()["countries"]
+        self.assertEqual([r["code"] for r in rows], ["KH", "US"])
+        kh = rows[0]
+        self.assertEqual(
+            {k: kh[k] for k in ("name", "region", "servers", "providers", "best_provider",
+                                "best_ping_ms", "latency_measured", "is_home")},
+            {"name": "Cambodia", "region": "Asia-Pacific", "servers": 1, "providers": ["home"],
+             "best_provider": "home", "best_ping_ms": 0, "latency_measured": True, "is_home": True},
+        )
+        self.assertEqual(kh["provider_details"][0]["id"], "home")
+
+        kh_row = {"code": "KH", "name": "Cambodia", "region": "Asia-Pacific", "servers": 2,
+                  "providers": ["vpngate"], "best_ping_ms": 40, "best_speed_mbps": 12.0,
+                  "provider_details": [{"id": "vpngate", "name": "VPNGate", "servers": 2}],
+                  "best_provider": "vpngate", "latency_measured": False}
+        with mock.patch.object(vpn_providers, "list_all_countries", return_value=([us_row, kh_row], {})):
+            rows = gw.list_countries()["countries"]
+        self.assertEqual([r["code"] for r in rows], ["KH", "US"])
+        self.assertEqual(rows[0]["servers"], 3)
+        self.assertEqual(rows[0]["providers"], ["home", "vpngate"])
+        self.assertEqual([d["id"] for d in rows[0]["provider_details"]], ["home", "vpngate"])
+        self.assertEqual(rows[0]["best_speed_mbps"], 12.0)
+
+        # provider=home lists only the home country; another provider hides it.
+        with mock.patch.object(vpn_providers, "list_all_countries", side_effect=AssertionError("no fetch")):
+            self.assertEqual([r["code"] for r in gw.list_countries(provider="home")["countries"]], ["KH"])
+        with mock.patch.object(vpn_providers, "list_all_countries", return_value=([us_row], {})):
+            self.assertEqual([r["code"] for r in gw.list_countries(provider="riseup")["countries"]], ["US"])
+
+    def test_list_servers_has_synthetic_home_entry_without_probing(self):
+        prober = mock.Mock(side_effect=AssertionError("home is never probed"))
+        gw, _runner, _box = self._home_gateway(prober=prober)
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=AssertionError("no fetch")):
+            res = gw.list_servers(country="KH", provider="home", probe=True)
+        self.assertEqual(len(res["servers"]), 1)
+        home = res["servers"][0]
+        self.assertEqual(
+            {k: home[k] for k in ("id", "provider", "provider_name", "ip", "country_code", "city", "ping_ms")},
+            {"id": "home:direct", "provider": "home", "provider_name": "Home Server", "ip": "103.206.79.2",
+             "country_code": "KH", "city": "Phnom Penh", "ping_ms": 0},
+        )
+        self.assertEqual(res["providers"][0]["id"], "home")
+
+        kh_srv = make_kh_server()
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch([kh_srv])):
+            probed = gw.probe_country("KH")
+        self.assertEqual([s["id"] for s in probed["servers"]], ["home:direct", kh_srv.id])
+        self.assertEqual((probed["best_provider"], probed["best_ping_ms"]), ("home", 0))
+        self.assertEqual(prober.call_args_list[0].args[0], kh_srv.ip)
+
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch([])):
+            self.assertEqual(gw.list_servers(country="JP")["servers"], [])
+            self.assertEqual(gw.list_servers(country="JP", provider="home")["servers"], [])
+
+    def test_render_direct_ovpn_points_to_other_methods(self):
+        gw, _runner, _box = self._home_gateway()
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch([])):
+            for kwargs in ({"country": "KH", "provider": "home"}, {"country": "KH"},
+                           {"country": "KH", "server_id": "home:direct"}):
+                res = gw.render_direct_ovpn(**kwargs)
+                self.assertFalse(res["ok"])
+                self.assertIn("Apple Network Relay, Quick Tunnel, or WireGuard", res["error"])
+            self.assertEqual(gw.render_direct_ovpn(country="JP")["error"], "No servers available for JP.")
+        # A real KH relay still gets its .ovpn in Auto mode.
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fake_fetch([make_kh_server("riseup")])):
+            self.assertTrue(gw.render_direct_ovpn(country="KH")["ok"])
+
+    def test_pinned_provider_in_home_country_uses_openvpn(self):
+        gw, _runner, _box = self._home_gateway()
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})) as fetch:
+            st = gw.connect(country="KH", provider="vpngate")
+        fetch.assert_called_once_with(country="KH", provider="vpngate")
+        self.assertFalse(st["running"])
+        self.assertNotEqual(gw._state.get("mode"), "home")
+
+    def test_favorite_label_and_prepare_phone(self):
+        gw, _runner, _box = self._home_gateway()
+        self.assertEqual(gw._favorite_label("KH", "home"), "Cambodia - Home Server")
+        self._connect_home(gw, provider="home")
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            res = gw.prepare_phone("https://vpn.example.com", connect=True)
+        self.assertEqual(res["vpn"], "running")

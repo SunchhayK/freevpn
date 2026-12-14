@@ -63,6 +63,8 @@ public struct FreeVPNPalette: Sendable {
             return amber
         case "vpnbook":
             return Color(red: 0.984, green: 0.443, blue: 0.522)  // #FB7185
+        case "home", "home_server", "home-server":
+            return Color(red: 0.506, green: 0.549, blue: 0.973)  // #818CF8
         default:
             return slate
         }

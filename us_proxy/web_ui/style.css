@@ -13,6 +13,7 @@
   --danger: #f87171;
   --violet: #a78bfa;
   --rose: #fb7185;
+  --indigo: #818cf8;
   --on-accent: #062116;
   --danger-text: #fecaca;
   --bar-bg: rgba(11, 16, 23, 0.9);
@@ -44,6 +45,7 @@
   --danger: #b91c1c;
   --violet: #6d28d9;
   --rose: #be123c;
+  --indigo: #4338ca;
   --on-accent: #ffffff;
   --danger-text: #7f1d1d;
   --bar-bg: rgba(244, 246, 250, 0.92);
@@ -643,6 +645,7 @@ html, body {
 .mini-tag.vpngate-mirror { background: rgba(34, 211, 238, 0.12); color: var(--cyan); }
 .mini-tag.coopvpn { background: rgba(251, 191, 36, 0.14); color: var(--amber); }
 .mini-tag.vpnbook { background: rgba(251, 113, 133, 0.14); color: var(--rose); }
+.mini-tag.home { background: rgba(129, 140, 248, 0.14); color: var(--indigo); }
 .mini-tag.fastest { box-shadow: inset 0 0 0 1px currentColor; }
 
 .ping-badge {

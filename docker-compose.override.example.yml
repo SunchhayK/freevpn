@@ -26,6 +26,13 @@ services:
       # FREEVPN_RELAY_LISTEN_PORT: "8443"  # port freevpn-relay listens on
       # FREEVPN_RELAY_CERT: "/certs/relay.crt"
       # FREEVPN_RELAY_KEY: "/certs/relay.key"
+      # Home Server exit: phones and Macs can pick this gateway's own country
+      # (e.g. Cambodia, KH) and leave straight out its home internet. The
+      # location is detected at boot; set these to pin it, or turn it off.
+      # FREEVPN_HOME_ENABLE: "1"            # "0" hides the Home Server exit
+      # FREEVPN_HOME_COUNTRY: "KH"
+      # FREEVPN_HOME_CITY: "Phnom Penh"
+      # FREEVPN_HOME_REGION: "Phnom Penh"
     # Publish the web UI on loopback only, e.g. behind a reverse proxy.
     # ports: !override
     #   - "51820:51820/udp"

@@ -114,6 +114,7 @@ SUPPORTED_COUNTRIES: Dict[str, str] = {
     "IL": "Israel",
     "SA": "Saudi Arabia",
     "PH": "Philippines",
+    "KH": "Cambodia",
 }
 
 #: Geographic region grouping for each country code.
@@ -166,6 +167,7 @@ COUNTRY_REGIONS: Dict[str, str] = {
     "TW": "Asia-Pacific",
     "NZ": "Asia-Pacific",
     "PH": "Asia-Pacific",
+    "KH": "Asia-Pacific",
     # Middle East & Africa
     "AE": "Middle East & Africa",
     "IR": "Middle East & Africa",
@@ -298,6 +300,10 @@ COUNTRY_ALIASES: Dict[str, str] = {
     "sau": "SA",
     "philippines": "PH",
     "phl": "PH",
+    "cambodia": "KH",
+    "khm": "KH",
+    "kampuchea": "KH",
+    "phnom penh": "KH",
 }
 # Every full country name is also an alias for its own code.
 COUNTRY_ALIASES.update({name.lower(): code for code, name in SUPPORTED_COUNTRIES.items()})

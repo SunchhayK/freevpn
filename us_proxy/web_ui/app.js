@@ -5,6 +5,7 @@
     riseup: "RiseupVPN",
     coopvpn: "CoopVPN",
     vpnbook: "VPNBook",
+    home: "Home Server",
   };
   const POLL_IDLE_MS = 2500;
   const POLL_BUSY_MS = 1000;
@@ -136,6 +137,16 @@
   }
 
   // Auto routing is on unless the gateway reports a pinned provider.
+  // The gateway's own internet exit (provider "home"), when it offers one.
+  function homeExit(st) {
+    const h = (st || state.status || {}).home_exit;
+    return h && h.available && h.country ? h : null;
+  }
+
+  function isHomeMode(st) {
+    return Boolean(st && st.running && (st.mode === "home" || st.provider === "home"));
+  }
+
   function isAutoMode(st) {
     return st.auto_provider !== false && !st.requested_provider;
   }
@@ -586,6 +597,7 @@
     $("rotateBtn").title = running && !autoMode
       ? `Rotate to another ${activeName} server`
       : "Rotate to the next fastest provider";
+    const homeMode = isHomeMode(st);
 
     if (isDisconnecting) {
       $("activeSubtitle").textContent = st.status_detail || t("hero.stopping");
@@ -677,14 +689,15 @@
       $("deviceNoticeText").textContent = t("notice.failed");
       noticeEl.className = "device-notice error";
       $("noticeSetupBtn").hidden = true;
-      $("noticeRotateBtn").hidden = false;
+      // The Home Server exit has no other server to rotate to.
+      $("noticeRotateBtn").hidden = homeMode;
       noticeEl.hidden = false;
     } else {
       noticeEl.hidden = true;
     }
     $("noticeRecheckBtn").disabled = Boolean(state.verifyInflight || state.verifyRetryTimer);
     $("verifyBtn").hidden = !noticeEl.hidden; // the notice carries its own Re-check
-    $("rotateBtn").hidden = !running || busy;
+    $("rotateBtn").hidden = !running || busy || homeMode;
 
     const now = Date.now() / 1000;
     if (running) {
@@ -973,9 +986,11 @@
             return `<span class="mini-tag ${cls}${fast}">${escapeHtml(d.name || providerLabel(d.id))}</span>`;
           })
           .join("");
-        const ping = c.best_ping_ms
-          ? `<span class="ping-badge ${pingClass(c.best_ping_ms)}" title="${c.latency_measured ? "Measured from the gateway" : "Reported by the provider"}">${escapeHtml(fmtPing(c.best_ping_ms))}</span>`
-          : "";
+        const ping = c.is_home
+          ? `<span class="mini-tag home" title="Direct exit through the home server">Home</span>`
+          : c.best_ping_ms
+            ? `<span class="ping-badge ${pingClass(c.best_ping_ms)}" title="${c.latency_measured ? "Measured from the gateway" : "Reported by the provider"}">${escapeHtml(fmtPing(c.best_ping_ms))}</span>`
+            : "";
 
         row.innerHTML = `
           <span class="flag">${flagOf(c.code)}</span>
@@ -1269,6 +1284,11 @@
       items.push({ country: f.country, provider: f.provider || null, label: f.label || "", fav: true });
     });
     const available = state.countries.length ? new Set(state.countries.map((c) => c.code)) : null;
+    // The home server's own country (e.g. Cambodia) is always one tap away.
+    const home = homeExit(state.status);
+    if (home && !items.some((i) => i.country === home.country && !i.provider)) {
+      items.push({ country: home.country, provider: null, label: "", fav: false, home: true });
+    }
     QUICK_COUNTRIES.forEach((code) => {
       if (available && !available.has(code)) return;
       if (items.some((i) => i.country === code && !i.provider)) return;
@@ -1299,10 +1319,14 @@
         (!f.provider || (!isAutoMode(st) && st.provider === f.provider));
       chip.className = "quick-pill" + (active ? " active" : "") + (f.fav ? " fav" : "");
       chip.disabled = Boolean(state.action);
-      const prov = f.provider ? `<span class="fav-prov">${escapeHtml(providerLabel(f.provider))}</span>` : "";
+      const prov = f.provider
+        ? `<span class="fav-prov">${escapeHtml(providerLabel(f.provider))}</span>`
+        : f.home ? `<span class="fav-prov">Home</span>` : "";
       chip.innerHTML = `<span class="flag" aria-hidden="true">${flagOf(f.country)}</span>` +
         `<span class="fav-name">${escapeHtml(short)}</span>${prov}`;
-      const label = f.provider ? `${fullName}, ${providerLabel(f.provider)}` : fullName;
+      const label = f.provider
+        ? `${fullName}, ${providerLabel(f.provider)}`
+        : f.home ? `${fullName}, ${providerLabel("home")}` : fullName;
       chip.setAttribute("aria-label", f.fav ? t("fav.connect", { label }) : t("list.connectTo", { country: label }));
       if (active) chip.setAttribute("aria-current", "true");
       chip.onclick = () => connectCountry(f.country, f.provider || null);

@@ -20,6 +20,13 @@ final class CountryHelpersTests: XCTestCase {
         XCTAssertEqual(RegionGroup.normalize("Antarctica"), .other)
     }
 
+    func testHomeServerProviderName() {
+        XCTAssertEqual(CountryFilter.providerDisplayName(id: "home", providers: []), "Home Server")
+        XCTAssertEqual(CountryFilter.providerDisplayName(id: "HOME", providers: []), "Home Server")
+        XCTAssertEqual(FlagHelper.flag(for: "KH"), "🇰🇭")
+        XCTAssertEqual(RegionGroup.normalize("Asia-Pacific"), .asiaPacific)
+    }
+
     func testFilteringAndGrouping() {
         let providers = [
             ProviderInfo(id: "vpngate", name: "VPNGate"),

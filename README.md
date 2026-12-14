@@ -166,6 +166,16 @@ Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
 Tailscale exit node remains available as an opt-in legacy mode (`FREEVPN_ENABLE_TAILSCALE=1`).
 
+### Home Server exit (your own country)
+
+The gateway can also be an exit itself. Pick the home server's own country (for a gateway in Phnom Penh, **Cambodia (`KH`)**) or the **Home Server** provider, and traffic from Apple Network Relay, Quick Tunnel, WireGuard and Tailscale leaves straight out the home internet connection instead of an OpenVPN relay.
+
+- **Location.** At boot, while no OpenVPN tunnel is up, the gateway looks up its own public IP, country, city and region. `FREEVPN_HOME_COUNTRY`, `FREEVPN_HOME_CITY` and `FREEVPN_HOME_REGION` override what it finds, which helps when a geolocation database places the IP in the wrong country. `FREEVPN_HOME_ENABLE=0` hides the exit.
+- **Picking it.** The home country gets a quick pill on the PWA home screen and leads the country list with a **Home** tag. In Auto mode, tapping that country uses the home exit; pin a provider such as VPNGate to use an OpenVPN relay in the same country instead. From a terminal: `./us-proxy gateway-admin connect -c KH` or `--provider home`.
+- **Behavior.** The status shows `mode: "home"`, provider `home` and the home IP. The kill switch does not block it, because `eth0` is the chosen exit. Rotate is a no-op (there is one direct route), and the watchdog never fails over to OpenVPN. Switching between Home and any OpenVPN country, or disconnecting, works like any other switch.
+- **Data usage.** Session history and usage count WireGuard/Tailscale bytes through a dedicated `FREEVPN_HOME_ACCT` iptables chain plus Quick Tunnel and Apple Network Relay bytes, so WireGuard's outer packets and PWA traffic are not double-counted.
+- **Direct OpenVPN** has no `.ovpn` for this exit: use Apple Network Relay, Quick Tunnel or WireGuard.
+
 ### Phone setup in 2 taps
 
 1. **Pair without typing.** Open the PWA on a computer and tap **Set up phone** to get a one-time QR code, or run `./us-proxy gateway-admin pair --origin https://vpn.example.com`. Scan it with the phone camera. The link (`/setup?pair=CODE`) unlocks the PWA on the phone, so nobody types `FREEVPN_TOKEN`. Codes are random, single-use, and expire after 5 minutes by default (30 to 1800 seconds).
@@ -191,7 +201,7 @@ On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**. 
 
 ### Phone PWA features
 
-- **Compact home screen:** the power button, one-tap country pills (favorites plus US, GB, JP, SG, DE) and the country list. Telemetry and tools sit under **Details & tools**, which is collapsed by default on phones.
+- **Compact home screen:** the power button, one-tap country pills (favorites, the Home Server country, plus US, GB, JP, SG, DE) and the country list. Telemetry and tools sit under **Details & tools**, which is collapsed by default on phones.
 - **Home-screen shortcuts:** long-press the installed app icon for **Toggle VPN**, **Connect US**, **Rotate Server** and **Phone Setup**. The same URLs work from iOS Shortcuts, the Action Button or a bookmark: `/?action=toggle`, `/?action=connect&country=JP`, `/?action=disconnect`, `/?action=rotate`, `/setup`. Settings lists them with copy buttons.
 - **Dark & light themes** (`System`, `Light`, `Dark`) and **multi-language i18n** applied live without reloads.
 - **Root-scoped Service Worker (`/sw.js`)** with app-shell caching and an offline banner.
@@ -209,6 +219,7 @@ Configure in `docker-compose.yml` or `docker-compose.override.yml` (see [docker-
 - `FREEVPN_TOKEN`: Bearer token protecting `/api/*` and `/metrics` (the PWA prompts once; `/healthz` stays unauthenticated for container probes).
 - `FREEVPN_WG_LAN` / `FREEVPN_WG_PUBLIC`: WireGuard endpoint presets shown in the setup sheet.
 - `FREEVPN_ENABLE_TAILSCALE=1`: Start `tailscaled` at boot.
+- `FREEVPN_HOME_ENABLE` (default `1`), `FREEVPN_HOME_COUNTRY`, `FREEVPN_HOME_CITY`, `FREEVPN_HOME_REGION`: The Home Server exit and its location (detected at boot when unset). See [Home Server exit](#home-server-exit-your-own-country).
 - `FREEVPN_RELAY_HOST`: Public TLS hostname of the Apple Network Relay (empty disables it). `FREEVPN_RELAY_PORT` (default `443`) is the port in the profile, `FREEVPN_RELAY_LISTEN_PORT` (default `8443`) the container listen port, and `FREEVPN_RELAY_CERT` / `FREEVPN_RELAY_KEY` (default `/certs/relay.crt`, `/certs/relay.key`) the certificate.
 
 ### Remote administration (`gateway-admin`)
@@ -219,6 +230,10 @@ Manage a running gateway from any terminal using the same bearer token:
 export FREEVPN_URL=https://vpn.example.com
 export FREEVPN_TOKEN=your-secret-token
 
+./us-proxy gateway-admin status
+./us-proxy gateway-admin connect -c KH             # Home Server exit (Cambodia)
+./us-proxy gateway-admin connect -c JP --provider riseup --background
+./us-proxy gateway-admin disconnect
 ./us-proxy gateway-admin devices list
 ./us-proxy gateway-admin devices add "Pixel 9" --qr -o pixel9.conf  # saved mode 0600
 ./us-proxy gateway-admin history --limit 20
@@ -330,7 +345,7 @@ For quick one-off sharing to an iPhone or Windows PC on the same Wi-Fi without r
 | `us-proxy vpn-favorites [list\|add\|remove] [--json]` | Manage ordered country/provider VPN shortcuts |
 | `us-proxy vpn-watch [--interval S] [--max-failures N] [--once] [--json]` | Watch the macOS OpenVPN tunnel and auto-rotate on unexpected drops |
 | `us-proxy gateway [--host H] [--port P] [--data-dir DIR]` | Run the Linux WireGuard + OpenVPN + Quick Tunnel gateway and PWA |
-| `us-proxy gateway-admin [--url U] [--token T] devices\|history\|usage\|schedule\|favorites` | Manage a running Linux gateway remotely over HTTP |
+| `us-proxy gateway-admin [--url U] [--token T] status\|connect\|disconnect\|devices\|history\|usage\|schedule\|favorites` | Manage a running Linux gateway remotely over HTTP |
 | `us-proxy doctor [--json] [--offline] [--strict]` | Check host binaries, helper, proxy, firewall, DNS, HTTPS, and clock skew |
 | `us-proxy leaktest [-c CC] [--proxy URL] [--json] [--strict]` | Run IPv4, IPv6, DNS, and WebRTC leak checks |
 | `us-proxy metrics [--format prometheus\|json]` | Print process metrics in Prometheus text or JSON format |
