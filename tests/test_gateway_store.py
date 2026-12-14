@@ -79,8 +79,8 @@ class TestHistoryStore(unittest.TestCase):
             )
             self.assertEqual(
                 sorted(snap["sessions"][1]),
-                sorted(["id", "country", "provider", "server", "started_at", "ended_at",
-                        "duration_s", "rx_bytes", "tx_bytes", "end_reason"]),
+                sorted(["id", "country", "provider", "server", "city", "region", "location",
+                        "started_at", "ended_at", "duration_s", "rx_bytes", "tx_bytes", "end_reason"]),
             )
             self.assertEqual(len(hist.snapshot(limit=1)["sessions"]), 1)
 

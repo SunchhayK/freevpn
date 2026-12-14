@@ -683,10 +683,16 @@ def summarize_country_providers(
             reachable = False
         else:
             reachable = None
+        cities: List[str] = []
+        for srv in group:
+            city = str(getattr(srv, "city", "") or "").strip()
+            if city and city.casefold() not in {c.casefold() for c in cities}:
+                cities.append(city)
         entry = {
             "id": pid,
             "name": _provider_name_of(group[0]),
             "servers": len(group),
+            "cities": cities[:6],
             "best_ping_ms": best_ms if best_tier in (0, 1) else None,
             "measured_ping_ms": measured,
             "reachable": reachable,

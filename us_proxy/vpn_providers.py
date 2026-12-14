@@ -54,6 +54,9 @@ __all__ = [
     "list_providers",
     "fetch_all_servers",
     "list_all_countries",
+    "enrich_locations",
+    "warm_locations",
+    "country_cities",
 ]
 
 DEFAULT_CACHE_DIR = Path.home() / ".us-proxy" / "cache"
@@ -249,6 +252,8 @@ class VpnServer:
     country_code: str = ""
     country_name: str = ""
     city: str = ""
+    #: State, province or area inside the country (e.g. ``"Washington"``).
+    region: str = ""
     score: int = 0
     ping_ms: int = 0
     speed_mbps: float = 0.0
@@ -285,6 +290,11 @@ class VpnServer:
     def is_country(self, country: str = "US") -> bool:
         return self.country_code.upper() == geo.normalize_country(country)
 
+    @property
+    def location(self) -> str:
+        """``"Seattle, Washington"``: city and area, or ``""`` when unknown."""
+        return geo.format_location(self.city, self.region)
+
     def to_dict(self) -> Dict[str, Any]:
         """Public JSON-serializable summary (excludes secrets/certs)."""
         return {
@@ -298,6 +308,8 @@ class VpnServer:
             "country_code": self.country_code,
             "country_name": self.country_name,
             "city": self.city,
+            "region": self.region,
+            "location": self.location,
             "score": int(self.score),
             "ping_ms": int(self.ping_ms),
             "speed_mbps": float(self.speed_mbps),
@@ -1004,6 +1016,96 @@ PROVIDERS: Dict[str, VpnProvider] = {
 }
 
 
+def _location_candidates(servers: Sequence[VpnServer]) -> List[VpnServer]:
+    """Servers still missing a city or area, the city-less ones first."""
+    no_city = [s for s in servers if not s.city and s.ip]
+    no_region = [s for s in servers if s.city and not s.region and s.ip]
+    return no_city + no_region
+
+
+def _apply_location(server: VpnServer, loc: "geo.IpLocation") -> bool:
+    """Fill ``server``'s blank city/region from ``loc``; ``True`` on change.
+
+    A provider-supplied city wins.  The looked-up area is only added when the
+    lookup agrees on the city, so ``Paris`` never gets a Dutch province.
+    """
+    if loc.country_code and server.country_code and loc.country_code.upper() != server.country_code.upper():
+        return False
+    changed = False
+    if not server.city and loc.city:
+        server.city = loc.city
+        changed = True
+        if not server.region and loc.region:
+            server.region = loc.region
+    elif server.city and not server.region and loc.region:
+        if loc.city and loc.city.casefold() == server.city.casefold():
+            server.region = loc.region
+            changed = True
+    return changed
+
+
+def enrich_locations(
+    servers: Sequence[VpnServer],
+    *,
+    network: bool = False,
+    timeout: float = geo.LOCATION_TIMEOUT,
+    max_lookups: int = geo.LOCATION_BATCH_SIZE,
+    cache: Optional["geo.IpLocationCache"] = None,
+) -> int:
+    """Fill blank ``city``/``region`` from the relay location cache.
+
+    VPNGate rows carry no city; Riseup and CoopVPN name the city but not the
+    area.  Without ``network`` only the disk cache is read, which is instant.
+    With it, at most ``max_lookups`` uncached relays are looked up in one
+    batch call, so a listing never waits on hundreds of lookups.  Returns the
+    number of servers changed.
+    """
+    store = cache or geo.LOCATION_CACHE
+    todo = _location_candidates(servers)
+    if not todo:
+        return 0
+    ips = [s.ip for s in todo]
+    if network and max_lookups > 0:
+        wanted = store.missing(ips)[: int(max_lookups)]
+        if wanted:
+            store.lookup(wanted, network=True, timeout=timeout, max_batches=1)
+    found = store.cached(ips)
+    changed = 0
+    for server in todo:
+        loc = found.get(server.ip)
+        if loc is not None and _apply_location(server, loc):
+            changed += 1
+    return changed
+
+
+def warm_locations(
+    servers: Sequence[VpnServer],
+    *,
+    max_batches: int = 3,
+    cache: Optional["geo.IpLocationCache"] = None,
+) -> bool:
+    """Look up uncached relay locations in the background (long-lived processes)."""
+    store = cache or geo.LOCATION_CACHE
+    return store.warm_async([s.ip for s in _location_candidates(servers)], max_batches=max_batches)
+
+
+def country_cities(servers: Sequence[Any], limit: int = 12) -> List[str]:
+    """Distinct city names in ``servers``, most relays first, at most ``limit``."""
+    counts: Dict[str, int] = {}
+    names: Dict[str, str] = {}
+    order: Dict[str, int] = {}
+    for srv in servers:
+        city = str(getattr(srv, "city", "") or "").strip()
+        if not city:
+            continue
+        key = city.casefold()
+        counts[key] = counts.get(key, 0) + 1
+        names.setdefault(key, city)
+        order.setdefault(key, len(order))
+    ranked = sorted(counts, key=lambda key: (-counts[key], order[key]))
+    return [names[key] for key in ranked[: max(0, int(limit))]]
+
+
 def get_provider(provider_id: str) -> VpnProvider:
     """Return the registered :class:`VpnProvider` for ``provider_id``."""
     key = (provider_id or "").strip().lower()
@@ -1121,6 +1223,11 @@ def fetch_all_servers(
 
     if limit is not None and limit > 0:
         merged = merged[:limit]
+    # Cached relay cities only: a listing never waits on a lookup here.
+    try:
+        enrich_locations(merged, network=False)
+    except Exception:
+        pass
     return merged, errors
 
 
@@ -1129,8 +1236,14 @@ def list_all_countries(
     timeout: float = DEFAULT_TIMEOUT,
     use_cache: bool = True,
     probes: Optional[Dict[Tuple[str, int, str], "latency.ProbeResult"]] = None,
+    warm_locations_async: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
     """Aggregate available countries across one or all providers in parallel.
+
+    Each row also lists its known ``cities`` (most relays first).  Cities come
+    from provider metadata and the relay location cache; with
+    ``warm_locations_async`` uncached relays are looked up in the background
+    so a later listing names more of them.
 
     ``probes`` maps ``(ip, port, proto)`` to live latency measurements; when
     omitted the shared :data:`latency.DEFAULT_CACHE` is consulted (no network
@@ -1148,6 +1261,11 @@ def list_all_countries(
         use_cache=use_cache,
     )
     probe_map = latency.DEFAULT_CACHE.snapshot() if probes is None else probes
+    if warm_locations_async:
+        try:
+            warm_locations(servers)
+        except Exception:
+            pass
     groups: Dict[str, List[VpnServer]] = {}
     for s in servers:
         code = s.country_code.strip().upper()
@@ -1167,6 +1285,7 @@ def list_all_countries(
                 "code": code,
                 "name": geo.country_name(code) if code in geo.SUPPORTED_COUNTRIES else (first.country_name or code),
                 "region": geo.country_region(code),
+                "cities": country_cities(group),
                 "servers": len(group),
                 "providers": [d["id"] for d in details],
                 "best_ping_ms": best_ping,

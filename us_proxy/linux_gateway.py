@@ -141,6 +141,10 @@ PREFERRED_AUTO_PROVIDERS = ("riseup", "coopvpn")
 VOLUNTEER_PROVIDERS = ("vpngate", "vpngate-mirror")
 TCP_PROBE_TIMEOUT = 1.5
 TCP_PROBE_MAX = 16
+#: Relay city lookups: one batch of at most this many uncached relays, and a
+#: short timeout, so naming cities never holds up a listing or a connect.
+LOCATION_LOOKUP_MAX = 40
+LOCATION_LOOKUP_TIMEOUT = 2.5
 DIRECT_OVPN_MAX_REMOTES = 6
 #: Device id of the original single iPhone peer (``client_*.key``, ``.2``).
 WG_DEFAULT_DEVICE = "default"
@@ -453,6 +457,9 @@ class LinuxVpnGateway:
             "hostname": "",
             "ip": "",
             "city": "",
+            "region": "",
+            "server_city": "",
+            "server_region": "",
             "egress": EGRESS_DOWN,
             "ping_ms": None,
             "speed_mbps": None,
@@ -2153,22 +2160,30 @@ class LinuxVpnGateway:
             bad_servers=bad,
             provider_explicit=prov is not None,
         )
+        visible = ranked[: max(1, int(limit))]
+        # One bounded batch lookup names the cities of the rows on screen.
+        self._enrich_locations(visible, network=True)
         details = latency.summarize_country_providers(servers, probes=probes)
         return {
             "ok": True,
             "country": target,
             "country_name": geo.country_name(target),
+            "cities": vpn_providers.country_cities(servers),
             "providers": details,
             "best_provider": details[0]["id"] if details else None,
             "best_ping_ms": details[0]["best_ping_ms"] if details else None,
-            "servers": [latency.enrich_server_dict(s, probes) for s in ranked[: max(1, int(limit))]],
+            "servers": [latency.enrich_server_dict(s, probes) for s in visible],
             "provider_errors": errors,
         }
 
     def list_countries(self, *, provider: Optional[str] = None) -> Dict[str, Any]:
         prov = self._normalize_provider(provider)
         countries, errors = vpn_providers.list_all_countries(
-            provider=prov, probes=self._latency_cache.snapshot()
+            provider=prov,
+            probes=self._latency_cache.snapshot(),
+            # The gateway is long-lived, so uncached relay cities are looked
+            # up in the background and show up on the next listing.
+            warm_locations_async=True,
         )
         return {
             "ok": True,
@@ -2240,6 +2255,73 @@ class LinuxVpnGateway:
         payload["probed"] = len(probed)
         payload["probed_countries"] = wanted
         return payload
+
+    # -- relay / egress locations ---------------------------------------------
+
+    @staticmethod
+    def _enrich_locations(
+        servers: Sequence[Any], *, network: bool, timeout: float = LOCATION_LOOKUP_TIMEOUT
+    ) -> None:
+        """Name the city/area of ``servers`` (bounded; never raises)."""
+        try:
+            vpn_providers.enrich_locations(
+                [s for s in servers if isinstance(s, vpn_providers.VpnServer)],
+                network=network,
+                timeout=timeout,
+                max_lookups=LOCATION_LOOKUP_MAX,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _egress_location(info: Optional[geo.GeoInfo]) -> Tuple[str, str]:
+        """``(city, region)`` of the verified exit, looked up when the probe had none."""
+        if info is None:
+            return "", ""
+        city, region = info.city or "", info.region or ""
+        if not city and info.ip:
+            try:
+                loc = geo.ip_location(info.ip, timeout=LOCATION_LOOKUP_TIMEOUT)
+            except Exception:
+                loc = None
+            if loc is not None and (
+                not loc.country_code
+                or not info.country_code
+                or loc.country_code.upper() == info.country_code.upper()
+            ):
+                city, region = loc.city, region or loc.region
+        return city, region
+
+    def _location_fields(self, *, alive: bool, connecting: bool) -> Dict[str, Any]:
+        """City/area keys of :meth:`status` (call with ``self._lock`` held).
+
+        ``city``/``region`` describe the verified exit.  ``server_*`` describe
+        the relay being dialed or in use, so a connecting screen can already
+        say where it is going.  ``location`` is the best of the two and
+        ``location_source`` says which one it came from.
+        """
+        show_server = alive or connecting
+        city = str(self._state.get("city") or "") if alive else ""
+        region = str(self._state.get("region") or "") if alive else ""
+        server_city = str(self._state.get("server_city") or "") if show_server else ""
+        server_region = str(self._state.get("server_region") or "") if show_server else ""
+        egress_location = geo.format_location(city, region)
+        server_location = geo.format_location(server_city, server_region)
+        if egress_location:
+            location, source = egress_location, "egress"
+        elif server_location:
+            location, source = server_location, "server"
+        else:
+            location, source = "", ""
+        return {
+            "city": city,
+            "region": region,
+            "server_city": server_city,
+            "server_region": server_region,
+            "server_location": server_location,
+            "location": location,
+            "location_source": source,
+        }
 
     # -- OpenVPN lifecycle ---------------------------------------------------
 
@@ -2606,6 +2688,8 @@ class LinuxVpnGateway:
                 self._state["error"] = None
                 self._state["country"] = target
                 self._state["country_name"] = geo.country_name(target)
+                self._state["server_city"] = ""
+                self._state["server_region"] = ""
                 self._state["killswitch"] = self._killswitch
                 self._end_session(
                     _end_reason
@@ -2683,6 +2767,12 @@ class LinuxVpnGateway:
                 max_attempts = max(4, len({s.provider for s in ordered}))
                 candidate_batches = self._candidate_batches(ordered, max_attempts=max_attempts)
 
+            # Name each first-choice relay's city up front so the connecting
+            # screen can say where it is dialing (cached, else one short batch).
+            self._enrich_locations(
+                [batch[0] for batch in candidate_batches if batch], network=True
+            )
+
             per_attempt_timeout = (
                 max(5.0, float(timeout))
                 if len(candidate_batches) == 1
@@ -2703,14 +2793,18 @@ class LinuxVpnGateway:
                     if probe is not None and probe.reachable is True and probe.latency_ms
                     else None
                 )
+                target_place = primary.location
                 with self._lock:
+                    self._state["server_city"] = primary.city
+                    self._state["server_region"] = primary.region
+                    where = f" in {target_place}" if target_place else ""
                     if measured_rtt is not None:
                         self._state["status_detail"] = (
-                            f"Connecting to {primary.provider_name} ({measured_rtt} ms)..."
+                            f"Connecting to {primary.provider_name}{where} ({measured_rtt} ms)..."
                         )
                     else:
                         self._state["status_detail"] = (
-                            f"Connecting to {primary.provider_name} "
+                            f"Connecting to {primary.provider_name}{where} "
                             f"({attempt_idx}/{len(candidate_batches)})..."
                         )
 
@@ -2766,6 +2860,7 @@ class LinuxVpnGateway:
                     time.sleep(0.5)
 
                 if pid and _pid_alive(pid) and tun_up and egress_info and egress_info.country_code.upper() == target:
+                    egress_city, egress_region = self._egress_location(egress_info)
                     with self._lock:
                         self._user_disconnected = False
                         self._wd_last_rx = 0
@@ -2787,7 +2882,10 @@ class LinuxVpnGateway:
                                 "server": primary.ip or primary.hostname,
                                 "hostname": primary.hostname or primary.ip,
                                 "ip": egress_info.ip,
-                                "city": egress_info.city,
+                                "city": egress_city,
+                                "region": egress_region,
+                                "server_city": primary.city,
+                                "server_region": primary.region,
                                 "egress": EGRESS_US,
                                 "ping_ms": measured_rtt
                                 or getattr(primary, "ping_ms", None)
@@ -2804,7 +2902,13 @@ class LinuxVpnGateway:
                             }
                         )
                         self._save_state()
-                        self._start_session(target, primary.provider, primary.ip or primary.hostname)
+                        self._start_session(
+                            target,
+                            primary.provider,
+                            primary.ip or primary.hostname,
+                            city=egress_city or primary.city,
+                            region=egress_region if egress_city else primary.region,
+                        )
                     return self.status(check_egress=False)
 
                 self._stop_openvpn_process()
@@ -2829,6 +2933,8 @@ class LinuxVpnGateway:
                         "pid": None,
                         "tunnel_if": "",
                         "egress": EGRESS_DOWN,
+                        "server_city": "",
+                        "server_region": "",
                         "error": last_error,
                     }
                 )
@@ -2859,6 +2965,7 @@ class LinuxVpnGateway:
                         "tunnel_if": "",
                         "ip": "",
                         "city": "",
+                        "region": "",
                         "egress": EGRESS_DOWN,
                         "connected_at": None,
                         "error": None,
@@ -2888,6 +2995,7 @@ class LinuxVpnGateway:
                     "status_detail": "Stopping VPN tunnel...",
                     "ip": "",
                     "city": "",
+                    "region": "",
                     "egress": EGRESS_DOWN,
                     "connected_at": None,
                     "error": None,
@@ -3120,13 +3228,17 @@ class LinuxVpnGateway:
                 except OSError:
                     pass  # accounting is best-effort; never break status/history
 
-    def _start_session(self, country: str, provider: str, server: str) -> None:
+    def _start_session(
+        self, country: str, provider: str, server: str, *, city: str = "", region: str = ""
+    ) -> None:
         # Baseline and session open under one lock so a concurrent scheduler
         # sample cannot see "no active session" and wipe the fresh baseline.
         with self._usage_lock:
             self._usage_last = _read_sys_net_bytes(TUN_INTERFACE)
             try:
-                self._history.start(country=country, provider=provider, server=server)
+                self._history.start(
+                    country=country, provider=provider, server=server, city=city, region=region
+                )
             except OSError:
                 pass  # history is best-effort; never fail a working connection
 
@@ -3328,7 +3440,10 @@ class LinuxVpnGateway:
                 info = self._probe_egress()
                 if info is not None:
                     self._state["ip"] = info.ip
-                    self._state["city"] = info.city
+                    city, region = self._egress_location(info)
+                    if city or not self._state.get("city"):
+                        self._state["city"] = city
+                        self._state["region"] = region
 
             bytes_in, bytes_out = (
                 _read_sys_net_bytes(TUN_INTERFACE) if alive else (0, 0)
@@ -3349,7 +3464,7 @@ class LinuxVpnGateway:
                 "server": self._state.get("server", ""),
                 "hostname": self._state.get("hostname", ""),
                 "ip": self._state.get("ip", "") if alive else "",
-                "city": self._state.get("city", "") if alive else "",
+                **self._location_fields(alive=alive, connecting=connecting),
                 "egress": self._state.get("egress", EGRESS_DOWN) if alive else EGRESS_DOWN,
                 "ping_ms": self._state.get("ping_ms"),
                 "measured_ping_ms": self._state.get("measured_ping_ms"),

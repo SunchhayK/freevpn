@@ -261,6 +261,16 @@ private struct CountryRowView: View {
                                     .foregroundColor(palette.textMuted)
                             }
 
+                            let cities = country.citiesSummary(limit: 3)
+                            if !cities.isEmpty {
+                                Label(cities, systemImage: "mappin.and.ellipse")
+                                    .labelStyle(.titleAndIcon)
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(palette.textSecondary)
+                                    .lineLimit(1)
+                                    .help("Cities: \(country.cities.joined(separator: ", "))")
+                            }
+
                             HStack(spacing: 4) {
                                 // Ordered fastest first; the fastest provider gets an outline.
                                 ForEach(country.providers.prefix(3), id: \.self) { pid in
@@ -472,15 +482,25 @@ private struct CountryRowView: View {
                                 .frame(width: 5, height: 5)
 
                             VStack(alignment: .leading, spacing: 1) {
-                                Text(server.city.isEmpty ? server.hostname : "\(server.city) · \(server.hostname)")
+                                Text(server.location.isEmpty ? server.hostname : server.location)
                                     .font(.system(size: 10, weight: .medium))
                                     .foregroundColor(palette.textPrimary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
 
-                                Text("\(server.providerName) · \(server.proto.uppercased()):\(String(server.port))")
+                                Text(
+                                    [
+                                        server.location.isEmpty ? "" : server.hostname,
+                                        server.providerName,
+                                        "\(server.proto.uppercased()):\(String(server.port))",
+                                    ]
+                                    .filter { !$0.isEmpty }
+                                    .joined(separator: " · ")
+                                )
                                     .font(.system(size: 9))
                                     .foregroundColor(palette.textMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
 
                             Spacer(minLength: 4)

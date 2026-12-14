@@ -111,6 +111,9 @@ public enum CountryFilter {
             if country.region.lowercased().contains(query) {
                 return true
             }
+            if country.cities.contains(where: { $0.lowercased().contains(query) }) {
+                return true
+            }
             return country.providers.contains { pid in
                 pid.lowercased().contains(query)
                     || providerDisplayName(id: pid, providers: providers).lowercased().contains(query)
@@ -213,5 +216,32 @@ public enum ByteFormatting {
         let minutes = (total % 3600) / 60
         let secs = total % 60
         return String(format: "%02d:%02d:%02d", hours, minutes, secs)
+    }
+}
+
+/// Turns place names into "Seattle, Washington" text.
+public enum PlaceFormatter {
+    /// Joins non-empty parts, dropping repeats ("Singapore, Singapore" reads "Singapore").
+    public static func format(_ parts: [String]) -> String {
+        var seen: Set<String> = []
+        var out: [String] = []
+        for raw in parts {
+            let text = raw.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            guard !text.isEmpty else { continue }
+            let key = text.lowercased()
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            out.append(text)
+        }
+        return out.joined(separator: ", ")
+    }
+
+    /// "Tokyo, Osaka +2": the first `limit` names and how many more there are.
+    public static func summary(_ names: [String], limit: Int = 3) -> String {
+        let cleaned = names.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !cleaned.isEmpty else { return "" }
+        let head = cleaned.prefix(max(1, limit)).joined(separator: ", ")
+        let extra = cleaned.count - max(1, limit)
+        return extra > 0 ? "\(head) +\(extra)" : head
     }
 }

@@ -440,7 +440,8 @@
       const flag = el("span", "flag", A.flagOf(s.country));
       flag.setAttribute("aria-hidden", "true");
       const main = el("div", "item-main");
-      const title = el("div", "item-title", countryName(s.country));
+      const place = A.places ? A.places.serverPlace(s) : (s.city || "");
+      const title = el("div", "item-title", place ? `${place} · ${countryName(s.country)}` : countryName(s.country));
       const sub = el("div", "item-sub");
       const bits = [
         s.provider ? A.providerLabel(s.provider) : "",

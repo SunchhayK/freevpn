@@ -123,6 +123,8 @@ public struct CountryProviderInfo: Codable, Identifiable, Sendable, Equatable, H
     public let measuredPingMs: Int?
     public let reachable: Bool?
     public let bestSpeedMbps: Double?
+    /// Cities this provider's relays sit in, when known.
+    public let cities: [String]
 
     public init(
         id: String,
@@ -131,7 +133,8 @@ public struct CountryProviderInfo: Codable, Identifiable, Sendable, Equatable, H
         bestPingMs: Int? = nil,
         measuredPingMs: Int? = nil,
         reachable: Bool? = nil,
-        bestSpeedMbps: Double? = nil
+        bestSpeedMbps: Double? = nil,
+        cities: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -140,10 +143,11 @@ public struct CountryProviderInfo: Codable, Identifiable, Sendable, Equatable, H
         self.measuredPingMs = measuredPingMs
         self.reachable = reachable
         self.bestSpeedMbps = bestSpeedMbps
+        self.cities = cities
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, servers, reachable
+        case id, name, servers, reachable, cities
         case bestPingMs = "best_ping_ms"
         case measuredPingMs = "measured_ping_ms"
         case bestSpeedMbps = "best_speed_mbps"
@@ -158,6 +162,7 @@ public struct CountryProviderInfo: Codable, Identifiable, Sendable, Equatable, H
         measuredPingMs = try container.decodeIfPresent(Int.self, forKey: .measuredPingMs)
         reachable = try container.decodeIfPresent(Bool.self, forKey: .reachable)
         bestSpeedMbps = try container.decodeIfPresent(Double.self, forKey: .bestSpeedMbps)
+        cities = try container.decodeIfPresent([String].self, forKey: .cities) ?? []
     }
 }
 
@@ -173,6 +178,8 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
     public let providerDetails: [CountryProviderInfo]
     public let bestProvider: String?
     public let latencyMeasured: Bool
+    /// Known relay cities in this country, most relays first.
+    public let cities: [String]
 
     public init(
         code: String,
@@ -184,7 +191,8 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
         bestSpeedMbps: Double? = nil,
         providerDetails: [CountryProviderInfo] = [],
         bestProvider: String? = nil,
-        latencyMeasured: Bool = false
+        latencyMeasured: Bool = false,
+        cities: [String] = []
     ) {
         self.code = code
         self.name = name
@@ -196,10 +204,11 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
         self.providerDetails = providerDetails
         self.bestProvider = bestProvider
         self.latencyMeasured = latencyMeasured
+        self.cities = cities
     }
 
     private enum CodingKeys: String, CodingKey {
-        case code, name, region, servers, providers
+        case code, name, region, servers, providers, cities
         case bestPingMs = "best_ping_ms"
         case bestSpeedMbps = "best_speed_mbps"
         case providerDetails = "provider_details"
@@ -219,6 +228,12 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
         providerDetails = try container.decodeIfPresent([CountryProviderInfo].self, forKey: .providerDetails) ?? []
         bestProvider = try container.decodeIfPresent(String.self, forKey: .bestProvider)
         latencyMeasured = try container.decodeIfPresent(Bool.self, forKey: .latencyMeasured) ?? false
+        cities = try container.decodeIfPresent([String].self, forKey: .cities) ?? []
+    }
+
+    /// "Tokyo, Osaka +2": the first few known cities, or "" when none are known.
+    public func citiesSummary(limit: Int = 3) -> String {
+        PlaceFormatter.summary(cities, limit: limit)
     }
 
     /// A copy carrying freshly probed per-provider latency (fastest first).
@@ -234,7 +249,8 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
             bestSpeedMbps: bestSpeedMbps,
             providerDetails: details,
             bestProvider: best.id,
-            latencyMeasured: best.measuredPingMs != nil
+            latencyMeasured: best.measuredPingMs != nil,
+            cities: cities
         )
     }
 }
@@ -292,6 +308,8 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
     public let countryCode: String
     public let countryName: String
     public let city: String
+    /// State, province or area inside the country.
+    public let region: String
     public let score: Int
     public let pingMs: Int?
     public let speedMbps: Double?
@@ -299,6 +317,11 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
     public let uptime: Int
     public let measuredPingMs: Int?
     public let reachable: Bool?
+
+    /// "Seattle, Washington", or "" when the relay's city is unknown.
+    public var location: String {
+        PlaceFormatter.format([city, region])
+    }
 
     public init(
         id: String,
@@ -311,6 +334,7 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
         countryCode: String,
         countryName: String,
         city: String = "",
+        region: String = "",
         score: Int = 0,
         pingMs: Int? = nil,
         speedMbps: Double? = nil,
@@ -329,6 +353,7 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
         self.countryCode = countryCode
         self.countryName = countryName
         self.city = city
+        self.region = region
         self.score = score
         self.pingMs = pingMs
         self.speedMbps = speedMbps
@@ -339,7 +364,7 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, provider, hostname, ip, port, proto, city, score, sessions, uptime, reachable
+        case id, provider, hostname, ip, port, proto, city, region, score, sessions, uptime, reachable
         case providerName = "provider_name"
         case countryCode = "country_code"
         case countryName = "country_name"
@@ -360,6 +385,7 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
         countryCode = try container.decodeIfPresent(String.self, forKey: .countryCode) ?? ""
         countryName = try container.decodeIfPresent(String.self, forKey: .countryName) ?? ""
         city = try container.decodeIfPresent(String.self, forKey: .city) ?? ""
+        region = try container.decodeIfPresent(String.self, forKey: .region) ?? ""
         score = try container.decodeIfPresent(Int.self, forKey: .score) ?? 0
         pingMs = try container.decodeIfPresent(Int.self, forKey: .pingMs)
         speedMbps = try container.decodeIfPresent(Double.self, forKey: .speedMbps)
@@ -406,7 +432,17 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
     public let remote: String
     public let hostname: String
     public let ip: String
+    /// City of the verified exit (empty until it is known).
     public let city: String
+    /// State, province or area of the verified exit.
+    public let region: String
+    /// City / area of the relay being dialed or in use.
+    public let serverCity: String
+    public let serverRegion: String
+    /// Best known "City, Region": the exit's, else the relay's.
+    public let location: String
+    /// Where `location` came from: "egress", "server" or "".
+    public let locationSource: String
     public let egress: String
     public let firewall: Bool
     public let dns: String
@@ -439,6 +475,11 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         hostname: String = "",
         ip: String = "",
         city: String = "",
+        region: String = "",
+        serverCity: String = "",
+        serverRegion: String = "",
+        location: String? = nil,
+        locationSource: String? = nil,
         egress: String = "",
         firewall: Bool = false,
         dns: String = "",
@@ -468,6 +509,18 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         self.hostname = hostname
         self.ip = ip
         self.city = city
+        self.region = region
+        self.serverCity = serverCity
+        self.serverRegion = serverRegion
+        let resolved = VPNStatusResponse.resolveLocation(
+            running: running,
+            city: city,
+            region: region,
+            serverCity: serverCity,
+            serverRegion: serverRegion
+        )
+        self.location = location ?? resolved.text
+        self.locationSource = locationSource ?? resolved.source
         self.egress = egress
         self.firewall = firewall
         self.dns = dns
@@ -487,8 +540,11 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ok, running, pid, country, provider, server, remote, hostname, ip, city
+        case ok, running, pid, country, provider, server, remote, hostname, ip, city, region, location
         case egress, firewall, dns, servers, started, error
+        case serverCity = "server_city"
+        case serverRegion = "server_region"
+        case locationSource = "location_source"
         case countryName = "country_name"
         case providerName = "provider_name"
         case tunnelIf = "tunnel_if"
@@ -517,6 +573,18 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         hostname = try container.decodeIfPresent(String.self, forKey: .hostname) ?? ""
         ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
         city = try container.decodeIfPresent(String.self, forKey: .city) ?? ""
+        region = try container.decodeIfPresent(String.self, forKey: .region) ?? ""
+        serverCity = try container.decodeIfPresent(String.self, forKey: .serverCity) ?? ""
+        serverRegion = try container.decodeIfPresent(String.self, forKey: .serverRegion) ?? ""
+        let resolved = VPNStatusResponse.resolveLocation(
+            running: running,
+            city: city,
+            region: region,
+            serverCity: serverCity,
+            serverRegion: serverRegion
+        )
+        location = try container.decodeIfPresent(String.self, forKey: .location) ?? resolved.text
+        locationSource = try container.decodeIfPresent(String.self, forKey: .locationSource) ?? resolved.source
         egress = try container.decodeIfPresent(String.self, forKey: .egress) ?? ""
         firewall = try container.decodeIfPresent(Bool.self, forKey: .firewall) ?? false
         dns = try container.decodeIfPresent(String.self, forKey: .dns) ?? ""
@@ -539,6 +607,30 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         running && !ip.isEmpty ? ip : ""
     }
 
+    /// "City, Region" of the relay, or "".
+    public var serverLocation: String {
+        PlaceFormatter.format([serverCity, serverRegion])
+    }
+
+    /// The exit's place when known, else the relay's (older CLIs send neither).
+    static func resolveLocation(
+        running: Bool,
+        city: String,
+        region: String,
+        serverCity: String,
+        serverRegion: String
+    ) -> (text: String, source: String) {
+        let exit = running ? PlaceFormatter.format([city, region]) : ""
+        if !exit.isEmpty {
+            return (exit, "egress")
+        }
+        let relay = PlaceFormatter.format([serverCity, serverRegion])
+        if !relay.isEmpty {
+            return (relay, "server")
+        }
+        return ("", "")
+    }
+
     public var killSwitchBlocked: Bool {
         !running && firewall
     }
@@ -557,6 +649,9 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
             hostname: hostname.isEmpty ? previous.hostname : hostname,
             ip: ip.isEmpty ? previous.ip : ip,
             city: city.isEmpty ? previous.city : city,
+            region: city.isEmpty ? previous.region : region,
+            serverCity: serverCity.isEmpty ? previous.serverCity : serverCity,
+            serverRegion: serverCity.isEmpty ? previous.serverRegion : serverRegion,
             egress: egress,
             firewall: firewall,
             dns: dns.isEmpty ? previous.dns : dns,
@@ -708,6 +803,24 @@ public struct HelperStatusResponse: Codable, Sendable, Equatable {
 }
 
 // MARK: - UI & Decode Check Types
+
+/// What the hero's 📍 line is showing.
+public enum LocationLineKind: String, Sendable, Equatable {
+    /// The verified exit's city / area.
+    case exit
+    /// The relay being dialed or in use (exit not located yet).
+    case relay
+    /// Known cities of the selected country, before connecting.
+    case cities
+
+    public var tag: String {
+        switch self {
+        case .exit: return "Exit"
+        case .relay: return "Relay"
+        case .cities: return ""
+        }
+    }
+}
 
 public enum ConnectionPhase: String, Sendable, Equatable {
     case disconnected

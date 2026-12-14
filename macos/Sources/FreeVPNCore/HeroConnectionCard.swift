@@ -24,6 +24,22 @@ public struct HeroConnectionCard: View {
         return palette.providerTint(pid)
     }
 
+    private func locationTint(_ kind: LocationLineKind) -> Color {
+        switch kind {
+        case .exit: return palette.emerald
+        case .relay: return palette.amber
+        case .cities: return palette.textMuted
+        }
+    }
+
+    private func locationHelp(_ line: (text: String, kind: LocationLineKind)) -> String {
+        switch line.kind {
+        case .exit: return "Your traffic exits in \(line.text)"
+        case .relay: return "Connecting through a relay in \(line.text)"
+        case .cities: return "Cities with servers in this country"
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 8) {
             HStack(spacing: 12) {
@@ -116,6 +132,29 @@ public struct HeroConnectionCard: View {
                             .disabled(store.phase.isTransitioning)
                             .help("Switch back to the fastest provider automatically")
                         }
+                    }
+
+                    if let line = store.activeLocationLine {
+                        HStack(spacing: 4) {
+                            Image(systemName: line.kind == .cities ? "mappin.and.ellipse" : "mappin.circle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(locationTint(line.kind))
+                            Text(line.text)
+                                .font(.system(size: line.kind == .cities ? 11 : 12, weight: line.kind == .cities ? .regular : .semibold))
+                                .foregroundColor(line.kind == .cities ? palette.textSecondary : palette.textPrimary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            if !line.kind.tag.isEmpty {
+                                Text(line.kind.tag.uppercased())
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundColor(locationTint(line.kind))
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(locationTint(line.kind).opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        .help(locationHelp(line))
                     }
 
                     Text(store.activeLocationSubtitle)

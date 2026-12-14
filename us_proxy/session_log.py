@@ -184,10 +184,15 @@ class SessionLog:
         server: str = "",
         hostname: str = "",
         server_id: str = "",
+        city: str = "",
+        region: str = "",
         pid: Optional[int] = None,
         started_at: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Record a new open session and return it."""
+        """Record a new open session and return it.
+
+        ``city``/``region`` record where the tunnel exits, when known.
+        """
         try:
             now = float(started_at) if started_at is not None else float(self._clock())
         except (TypeError, ValueError):
@@ -200,6 +205,8 @@ class SessionLog:
             "server": str(server or ""),
             "hostname": str(hostname or ""),
             "server_id": str(server_id or ""),
+            "city": str(city or ""),
+            "region": str(region or ""),
             "pid": pid,
             "started_at": now,
             "ended_at": None,

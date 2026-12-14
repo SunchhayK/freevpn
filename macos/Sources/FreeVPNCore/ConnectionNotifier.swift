@@ -44,6 +44,9 @@ public struct NotificationContent: Equatable, Sendable {
 
     private static func detailLine(_ snap: TunnelSnapshot, ipPrefix: String) -> String {
         var parts: [String] = []
+        if !snap.location.isEmpty {
+            parts.append(snap.location)
+        }
         parts.append(snap.ip.isEmpty ? "\(ipPrefix) pending" : "\(ipPrefix) \(snap.ip)")
         if !snap.providerName.isEmpty {
             parts.append(snap.providerName)
