@@ -209,7 +209,7 @@ private struct CountryRowView: View {
             return "Connecting…"
         }
         if isConnectedCountry {
-            return store.networkOnline ? "Connected" : "Connected · no internet"
+            return store.networkOnline ? "Connected" : "Connected · offline"
         }
         let cities = country.citiesSummary(limit: 2)
         if !cities.isEmpty {
