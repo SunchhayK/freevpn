@@ -101,91 +101,98 @@ public struct FooterView: View {
                 )
             }
 
-            HStack(spacing: 7) {
+            HStack(spacing: 8) {
                 FooterToggle(
-                    title: "Kill Switch (pf)",
+                    title: "Kill Switch",
                     isOn: $store.killSwitchEnabled,
                     tint: palette.emerald,
                     palette: palette
                 )
+                .help("Block all traffic with pf if the tunnel drops")
 
-                FooterToggle(
-                    title: "Bar Speed",
-                    isOn: $store.barSpeedEnabled,
-                    tint: palette.cyan,
-                    palette: palette
-                )
+                Spacer(minLength: 4)
 
-                Spacer(minLength: 2)
+                versionButton
 
-                if store.isOneClickEnabled {
-                    Button {
-                        showOneClickChoice.toggle()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "bolt.shield.fill")
-                                .font(.system(size: 9.5, weight: .semibold))
-                            Text("One-Click")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        .foregroundColor(palette.emerald)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3.5)
-                        .background(palette.emerald.opacity(0.12))
-                        .clipShape(Capsule())
-                        .overlay(
-                            Capsule().stroke(palette.emerald.opacity(0.28), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(store.isConfiguringHelper)
-                    .help("One-Click passwordless helper active — click to manage")
-                }
-
-                Button {
+                FooterTextButton(title: "Quit", palette: palette) {
                     store.requestQuit()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "power.circle")
-                            .font(.system(size: 10))
-                        Text("Quit")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                    }
-                    .foregroundColor(palette.textSecondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(palette.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(palette.hairline, lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
+                .help("Quit FreeVPN")
             }
-
-            HStack(spacing: 6) {
-                Text("FreeVPN \(AppVersion.display)")
-                    .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                    .foregroundColor(palette.textMuted)
-
-                Spacer()
-
-                if let helperVersion = store.helperStatus?.version, !helperVersion.isEmpty {
-                    Text("Helper v\(helperVersion)")
-                        .font(.system(size: 9.5, weight: .medium).monospacedDigit())
-                        .foregroundColor(palette.textMuted)
-                }
-            }
-            .padding(.top, 1)
+            .frame(height: 24)
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
         .padding(.bottom, 8)
-        .padding(.top, 2)
+    }
+
+    private var helperNeedsAttention: Bool {
+        !store.isOneClickEnabled || store.needsHelperUpdate
+    }
+
+    private var versionHelp: String {
+        var lines = ["FreeVPN \(AppVersion.display)"]
+        if let helper = store.helperStatus, helper.installed {
+            let version = helper.version.isEmpty ? "?" : helper.version
+            lines.append(store.needsHelperUpdate ? "Helper v\(version) · update available" : "Helper v\(version)")
+            if store.isOneClickEnabled {
+                lines.append("Click to manage the One-Click helper")
+            }
+        } else {
+            lines.append("One-Click helper not installed")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Quiet version label. A small amber dot flags a missing or outdated
+    /// helper; when the helper is active, clicking offers to remove it.
+    private var versionButton: some View {
+        Button {
+            if store.isOneClickEnabled {
+                showOneClickChoice.toggle()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if helperNeedsAttention {
+                    Circle()
+                        .fill(palette.amber)
+                        .frame(width: 5, height: 5)
+                }
+                Text(AppVersion.display)
+                    .font(.system(size: 10.5).monospacedDigit())
+                    .foregroundColor(palette.textMuted)
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isConfiguringHelper)
+        .help(versionHelp)
+    }
+}
+
+private struct FooterTextButton: View {
+    let title: String
+    let palette: FreeVPNPalette
+    let action: () -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(isHovering ? palette.textPrimary : palette.textSecondary)
+                .padding(.horizontal, 8)
+                .frame(height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isHovering ? palette.cardElevated : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
     }
 }
 
@@ -199,7 +206,7 @@ private struct FooterToggle: View {
         Button {
             isOn.toggle()
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 ZStack(alignment: isOn ? .trailing : .leading) {
                     Capsule()
                         .fill(isOn ? tint : palette.cardElevated)
@@ -213,7 +220,7 @@ private struct FooterToggle: View {
                         .padding(2)
                 }
                 Text(title)
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundColor(palette.textSecondary)
                     .lineLimit(1)
                     .fixedSize()

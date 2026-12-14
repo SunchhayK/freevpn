@@ -38,7 +38,7 @@ public struct FreeVPNPalette: Sendable {
                 windowBackground: Color(red: 0.051, green: 0.067, blue: 0.090), // #0D1117
                 cardBackground: Color(red: 0.082, green: 0.106, blue: 0.141),   // #151B24
                 cardElevated: Color(red: 0.114, green: 0.145, blue: 0.196),     // #1D2532
-                hairline: Color.white.opacity(0.08),
+                hairline: Color.white.opacity(0.07),
                 textPrimary: Color(red: 0.945, green: 0.961, blue: 0.976),      // #F1F5F9
                 textSecondary: Color(red: 0.580, green: 0.639, blue: 0.722),    // #94A3B8
                 textMuted: Color(red: 0.392, green: 0.455, blue: 0.545),        // #64748B
@@ -49,6 +49,13 @@ public struct FreeVPNPalette: Sendable {
                 danger: Color(red: 0.973, green: 0.443, blue: 0.443)            // #F87171
             )
         }
+    }
+
+    /// Green under 60 ms, amber under 140 ms, red above.
+    public func latencyTint(_ pingMs: Int) -> Color {
+        if pingMs <= 60 { return emerald }
+        if pingMs <= 140 { return amber }
+        return danger
     }
 
     public func providerTint(_ providerId: String) -> Color {
