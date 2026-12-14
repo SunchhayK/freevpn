@@ -346,7 +346,7 @@ public struct HeroConnectionCard: View {
                 if let seconds = stuckSeconds(at: context.date) {
                     InlineAlert(
                         symbol: "clock.badge.exclamationmark",
-                        message: "Taking longer than usual (\(seconds) s). You can stop and reconnect.",
+                        message: "Taking longer than usual (\(seconds) s).",
                         tint: palette.amber,
                         palette: palette,
                         actionTitle: "Disconnect",
