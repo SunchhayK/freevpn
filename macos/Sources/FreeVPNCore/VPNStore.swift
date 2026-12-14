@@ -231,13 +231,13 @@ public final class VPNStore: ObservableObject {
         if let pid = selectedProviderId, !pid.isEmpty {
             return CountryFilter.providerDisplayName(id: pid, providers: providers)
         }
-        return "Auto (Fastest)"
+        return "Any provider"
     }
 
-    /// Hero badge text: "Auto · CoopVPN" in Auto mode, the provider when pinned.
+    /// Hero detail suffix: the provider in use, marked when the user pinned it.
     public var activeProviderBadgeText: String {
         if status.running {
-            return status.autoProvider ? "Auto · \(activeProviderDisplayName)" : activeProviderDisplayName
+            return status.autoProvider ? activeProviderDisplayName : "\(activeProviderDisplayName) · pinned"
         }
         return activeProviderDisplayName
     }
@@ -540,10 +540,12 @@ public final class VPNStore: ObservableObject {
         await performConnect(countryCode: countryCode, providerId: providerId, serverId: serverId, forceAuto: forceAuto)
     }
 
-    /// Undo an in-flight connect once the start command returns.
+    /// Undo an in-flight connect once the start command returns, and stop any
+    /// auto-reconnect loop so the next attempt does not run.
     public func cancelConnect() {
         guard phase == .connecting else { return }
         cancelRequested = true
+        cancelAutoReconnect()
     }
 
     private func performConnect(
@@ -878,6 +880,11 @@ extension VPNStore {
         reconnectTarget = nil
         if reconnectState != .idle {
             reconnectState = .idle
+        }
+        // An attempt already running cannot be aborted mid-handshake; undo it
+        // as soon as it returns instead of letting the tunnel come up.
+        if isAutoReconnecting && phase == .connecting {
+            cancelRequested = true
         }
     }
 

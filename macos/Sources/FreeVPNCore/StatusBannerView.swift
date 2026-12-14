@@ -50,7 +50,8 @@ public struct StatusBannerView: View {
 
             Spacer(minLength: 4)
 
-            if store.reconnectState.isActive {
+            // While an attempt runs, the hero's Cancel is the one control.
+            if store.reconnectState.isActive && !store.phase.isTransitioning {
                 Button("Cancel") {
                     store.cancelAutoReconnect()
                 }

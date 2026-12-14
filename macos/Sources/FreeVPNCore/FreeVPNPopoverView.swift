@@ -69,9 +69,9 @@ private struct QuitChoiceBanner: View {
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
-                .background(palette.danger)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .frame(height: 28)
+                .background(palette.dangerFill)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 Button("Keep VPN & Quit") {
                     store.keepTunnelAndQuit()
@@ -80,15 +80,15 @@ private struct QuitChoiceBanner: View {
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(palette.textPrimary)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 6)
+                .frame(height: 28)
                 .background(palette.cardElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.hairline, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.hairline, lineWidth: 1))
             }
         }
         .padding(10)
         .background(palette.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.danger.opacity(0.35), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.danger.opacity(0.35), lineWidth: 1))
     }
 }

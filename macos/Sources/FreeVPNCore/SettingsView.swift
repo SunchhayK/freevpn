@@ -151,7 +151,7 @@ struct GeneralSettingsPane: View {
                     }
                 }
                 Picker("Default provider", selection: $settings.defaultProviderId) {
-                    Text("Auto (Fastest)").tag(String?.none)
+                    Text("Any provider (fastest)").tag(String?.none)
                     if let pid = settings.defaultProviderId,
                        !store.providers.contains(where: { $0.id == pid }) {
                         Text(CountryFilter.providerDisplayName(id: pid, providers: [])).tag(String?.some(pid))

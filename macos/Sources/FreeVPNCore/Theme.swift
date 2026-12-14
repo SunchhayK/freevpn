@@ -17,6 +17,8 @@ public struct FreeVPNPalette: Sendable {
     public let buttonFill: Color
     /// Favorite star fill. An icon, so it can stay brighter than amber text.
     public let favorite: Color
+    /// Destructive button fill: white text reads at 4.8:1 on it in both modes.
+    public let dangerFill: Color
 
     public static func forColorScheme(_ scheme: ColorScheme) -> FreeVPNPalette {
         switch scheme {
@@ -28,14 +30,15 @@ public struct FreeVPNPalette: Sendable {
                 hairline: Color.black.opacity(0.08),
                 textPrimary: Color(red: 0.059, green: 0.090, blue: 0.165),      // #0F172A
                 textSecondary: Color(red: 0.278, green: 0.333, blue: 0.412),    // #475569
-                textMuted: Color(red: 0.392, green: 0.455, blue: 0.545),        // #64748B
+                textMuted: Color(red: 0.333, green: 0.384, blue: 0.459),        // #556275 (4.6:1 on hover tint)
                 emerald: Color(red: 0.016, green: 0.471, blue: 0.341),          // #047857 (5.5:1 on white)
                 cyan: Color(red: 0.012, green: 0.412, blue: 0.631),             // #0369A1
                 amber: Color(red: 0.706, green: 0.325, blue: 0.035),            // #B45309
                 slate: Color(red: 0.392, green: 0.455, blue: 0.545),            // #64748B
                 danger: Color(red: 0.863, green: 0.149, blue: 0.149),           // #DC2626
                 buttonFill: Color(red: 0.016, green: 0.471, blue: 0.341),       // #047857
-                favorite: Color(red: 0.851, green: 0.467, blue: 0.024)          // #D97706
+                favorite: Color(red: 0.851, green: 0.467, blue: 0.024),         // #D97706
+                dangerFill: Color(red: 0.863, green: 0.149, blue: 0.149)        // #DC2626
             )
         case .dark:
             fallthrough
@@ -46,15 +49,16 @@ public struct FreeVPNPalette: Sendable {
                 cardElevated: Color(red: 0.114, green: 0.145, blue: 0.196),     // #1D2532
                 hairline: Color.white.opacity(0.08),
                 textPrimary: Color(red: 0.945, green: 0.961, blue: 0.976),      // #F1F5F9
-                textSecondary: Color(red: 0.580, green: 0.639, blue: 0.722),    // #94A3B8
-                textMuted: Color(red: 0.510, green: 0.565, blue: 0.647),        // #8290A5 (4.8:1 on cards)
+                textSecondary: Color(red: 0.659, green: 0.702, blue: 0.769),    // #A8B3C4
+                textMuted: Color(red: 0.486, green: 0.541, blue: 0.627),        // #7C8AA0 (4.5:1 on cards)
                 emerald: Color(red: 0.063, green: 0.725, blue: 0.506),          // #10B981
                 cyan: Color(red: 0.220, green: 0.741, blue: 0.973),             // #38BDF8
                 amber: Color(red: 0.961, green: 0.620, blue: 0.043),            // #F59E0B
                 slate: Color(red: 0.392, green: 0.455, blue: 0.545),            // #64748B
                 danger: Color(red: 0.973, green: 0.443, blue: 0.443),           // #F87171
                 buttonFill: Color(red: 0.016, green: 0.471, blue: 0.341),       // #047857
-                favorite: Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
+                favorite: Color(red: 0.961, green: 0.620, blue: 0.043),         // #F59E0B
+                dangerFill: Color(red: 0.863, green: 0.149, blue: 0.149)        // #DC2626
             )
         }
     }

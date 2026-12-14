@@ -195,7 +195,7 @@ private struct CountryRowView: View {
         if isConnectedCountry {
             return "Connected"
         }
-        let cities = country.citiesSummary(limit: 3)
+        let cities = country.citiesSummary(limit: 2)
         if !cities.isEmpty {
             return cities
         }
@@ -269,7 +269,7 @@ private struct CountryRowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(fav || isHovering ? 1 : 0)
+                .opacity(fav || isHovering ? 1 : 0.35)
                 .accessibilityLabel(fav ? "Remove \(country.name) from favorites" : "Add \(country.name) to favorites")
                 .help(fav ? "Remove from favorites" : "Add to favorites")
 

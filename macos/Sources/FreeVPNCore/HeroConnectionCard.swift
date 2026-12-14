@@ -17,23 +17,25 @@ public struct HeroConnectionCard: View {
     private var running: Bool { store.status.running }
     private var transitioning: Bool { store.phase.isTransitioning }
     private var offline: Bool { !store.networkOnline && !running && !transitioning }
+    /// Tunnel is up but the Mac has no network underneath it.
+    private var runningOffline: Bool { running && !store.networkOnline && !transitioning }
     /// Auto-reconnect is counting down or waiting for the network.
     private var reconnectPending: Bool { store.reconnectState.isActive && !running && !transitioning }
 
     private var stateColor: Color {
         if offline { return palette.textMuted }
-        if transitioning { return palette.amber }
+        if transitioning || runningOffline { return palette.amber }
         return running ? palette.emerald : palette.textMuted
     }
 
     private var stateSymbol: String {
-        if offline { return "wifi.slash" }
+        if offline || runningOffline { return "wifi.slash" }
         if transitioning { return "shield.lefthalf.filled" }
         return running ? "lock.shield.fill" : "shield.slash.fill"
     }
 
     private var title: String {
-        if offline { return "No internet" }
+        if offline || runningOffline { return "No internet" }
         switch store.phase {
         case .connected: return "Protected"
         case .connecting: return "Connecting…"
@@ -49,17 +51,26 @@ public struct HeroConnectionCard: View {
             // The banner above carries the specifics.
             return "Auto-reconnect is on"
         }
+        if runningOffline {
+            return "The VPN tunnel is still up. Waiting for the network."
+        }
         if offline {
             return "Waiting for a network connection"
         }
         if store.phase == .disconnecting {
             return "Restoring your normal connection"
         }
-        if running || transitioning {
+        if running {
             if let line = store.activeLocationLine, line.kind != .cities {
-                return line.kind == .exit ? line.text : "Via \(line.text)"
+                return "\(line.text) · \(store.activeProviderBadgeText)"
             }
-            return running ? "Verifying your new IP…" : "Finding the fastest server"
+            return "Verifying your new IP…"
+        }
+        if transitioning {
+            if let line = store.activeLocationLine, line.kind != .cities {
+                return "\(store.activeCountryDisplayName) · \(line.text)"
+            }
+            return "\(store.activeCountryDisplayName) · finding the fastest server"
         }
         return "Your IP address and location are visible"
     }
@@ -98,9 +109,8 @@ public struct HeroConnectionCard: View {
                 Circle()
                     .stroke(stateColor.opacity(0.45), lineWidth: 1.5)
                 if transitioning {
-                    ProgressView()
-                        .controlSize(.small)
-                        .tint(palette.amber)
+                    SpinnerArc(color: palette.amber, lineWidth: 2.5)
+                        .frame(width: 20, height: 20)
                 } else {
                     Image(systemName: stateSymbol)
                         .font(.system(size: 18, weight: .semibold))
@@ -114,13 +124,13 @@ public struct HeroConnectionCard: View {
                 HStack(spacing: 6) {
                     Text(title)
                         .font(.system(size: 17, weight: .bold))
-                        .foregroundColor(running ? palette.emerald : palette.textPrimary)
+                        .foregroundColor(running && !runningOffline ? palette.emerald : palette.textPrimary)
                         .lineLimit(1)
                     if running && killSwitchOn {
                         Label("Kill switch on", systemImage: "lock.fill")
                             .labelStyle(.titleAndIcon)
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(palette.emerald.opacity(0.85))
+                            .foregroundColor(palette.emerald)
                             .padding(.top, 3)
                             .help("The firewall blocks all traffic if the VPN drops. Change this in Settings.")
                     }
@@ -149,8 +159,7 @@ public struct HeroConnectionCard: View {
     private var primaryTitle: String {
         switch store.phase {
         case .connecting: return store.cancelRequested ? "Cancelling…" : "Cancel"
-        case .rotating: return "Switching…"
-        case .disconnecting: return "Disconnecting…"
+        case .rotating, .disconnecting: return "One moment…"
         case .connected: return "Disconnect"
         case .disconnected:
             if running { return "Disconnect" }
@@ -169,22 +178,23 @@ public struct HeroConnectionCard: View {
 
     /// Cancel looks like the quiet secondary button; Switching/Disconnecting
     /// stay amber so a disabled wait is visibly different from an action.
+    /// Quiet (secondary) look for everything that is not the one primary action.
+    private var quietButton: Bool { canCancel || reconnectPending || offline || running }
+
     private var buttonForeground: Color {
-        if canCancel || reconnectPending { return palette.textPrimary }
-        if transitioning { return palette.amber }
-        return running ? palette.textPrimary : .white
+        if offline { return palette.textMuted }
+        if transitioning && !canCancel { return palette.amber }
+        return quietButton ? palette.textPrimary : .white
     }
 
     private var buttonBackground: Color {
-        if canCancel || reconnectPending { return palette.cardElevated }
-        if transitioning { return palette.amber.opacity(0.14) }
-        return running ? palette.cardElevated : palette.buttonFill
+        if transitioning && !canCancel { return palette.amber.opacity(0.14) }
+        return quietButton ? palette.cardElevated : palette.buttonFill
     }
 
     private var buttonBorder: Color {
-        if canCancel || reconnectPending { return palette.textMuted.opacity(0.35) }
-        if transitioning { return palette.amber.opacity(0.4) }
-        return running ? palette.textMuted.opacity(0.35) : Color.clear
+        if transitioning && !canCancel { return palette.amber.opacity(0.4) }
+        return quietButton ? palette.textMuted.opacity(0.35) : Color.clear
     }
 
     private var actionRow: some View {
@@ -218,7 +228,6 @@ public struct HeroConnectionCard: View {
             }
             .buttonStyle(.plain)
             .disabled((transitioning && !canCancel) || (offline && !reconnectPending))
-            .opacity(offline && !reconnectPending ? 0.55 : 1)
             .help(helpText)
 
             if running {
@@ -285,17 +294,6 @@ public struct HeroConnectionCard: View {
 
     @ViewBuilder
     private var alerts: some View {
-        if running && !store.networkOnline {
-            InlineAlert(
-                symbol: "wifi.slash",
-                message: "No internet connection. Waiting for the network to come back.",
-                tint: palette.amber,
-                palette: palette,
-                actionTitle: nil,
-                action: nil
-            )
-        }
-
         if store.status.killSwitchBlocked {
             InlineAlert(
                 symbol: "exclamationmark.triangle.fill",
@@ -306,7 +304,7 @@ public struct HeroConnectionCard: View {
                 action: { Task { await store.restoreNetwork() } }
             )
         } else if !store.isOneClickEnabled && !running && !transitioning && !offline && !store.oneClickPromptDismissed {
-            // Dismissable for this launch; it stays one click away in the ⋯ menu.
+            // Dismissal persists; the feature stays one click away in the ⋯ menu.
             InlineAlert(
                 symbol: "bolt.shield.fill",
                 message: store.needsHelperUpdate
@@ -334,6 +332,24 @@ public struct HeroConnectionCard: View {
                 onDismiss: { store.lastError = nil }
             )
         }
+    }
+}
+
+/// An amber arc that spins. `ProgressView` ignores `.tint` on macOS and its
+/// grey spinner falls under 3:1 on the state ring.
+struct SpinnerArc: View {
+    let color: Color
+    let lineWidth: CGFloat
+    @State private var spinning = false
+
+    var body: some View {
+        Circle()
+            .trim(from: 0.15, to: 0.85)
+            .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+            .rotationEffect(.degrees(spinning ? 360 : 0))
+            .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: spinning)
+            .onAppear { spinning = true }
+            .accessibilityHidden(true)
     }
 }
 

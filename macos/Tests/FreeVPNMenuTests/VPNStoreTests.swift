@@ -318,6 +318,21 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertFalse(store.cancelRequested)
     }
 
+    func testCancelWhileConnectingAlsoStopsAutoReconnect() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await cli.state.setStartDelay(nanos: 300_000_000)
+
+        let connect = Task { await store.connect(countryCode: "US") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        store.cancelConnect()
+        await connect.value
+
+        XCTAssertEqual(store.reconnectState, .idle)
+        XCTAssertFalse(store.status.running)
+    }
+
     func testRotateAndSpeedTest() async {
         let cli = MockCLIExecutor()
         let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
@@ -468,7 +483,7 @@ final class VPNStoreTests: XCTestCase {
         await store.connect(countryCode: "US")
         XCTAssertTrue(store.status.autoProvider)
         XCTAssertTrue(store.isAutoRouting)
-        XCTAssertEqual(store.activeProviderBadgeText, "Auto · VPNGate")
+        XCTAssertEqual(store.activeProviderBadgeText, "VPNGate")
         await store.rotate()
 
         // Pinning a provider while connected in Auto mode switches the tunnel.
@@ -476,7 +491,7 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertFalse(store.status.autoProvider)
         XCTAssertEqual(store.status.requestedProvider, "riseup")
         XCTAssertEqual(store.pinnedProviderId, "riseup")
-        XCTAssertEqual(store.activeProviderBadgeText, "RiseupVPN")
+        XCTAssertEqual(store.activeProviderBadgeText, "RiseupVPN · pinned")
         await store.rotate()
 
         let recorded = await cli.state.recordedArgs
@@ -516,7 +531,7 @@ final class VPNStoreTests: XCTestCase {
         let cli = MockCLIExecutor()
         let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
         await store.loadInitialData()
-        XCTAssertEqual(store.activeProviderDisplayName, "Auto (Fastest)")
+        XCTAssertEqual(store.activeProviderDisplayName, "Any provider")
 
         await store.toggleExpandedCountry("US")
         XCTAssertEqual(store.providerDetailsByCountry["US"]?.map(\.id), ["riseup", "vpngate"])
