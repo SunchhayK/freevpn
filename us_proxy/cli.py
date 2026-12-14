@@ -146,6 +146,16 @@ def _stats_pid(state: Dict[str, Any]) -> Optional[int]:
     return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
 
+def _stats_reachable(state: Dict[str, Any]) -> bool:
+    """True when *a* us-proxy answers on the recorded port (daemons from
+    3.5.0 and older answer without a PID)."""
+    try:
+        fetch_stats(str(state.get("host") or DEFAULT_HOST), int(state.get("port") or 0))
+    except Exception:  # noqa: BLE001 - unreachable, refused or not a us-proxy
+        return False
+    return True
+
+
 # An argv token that is the proxy itself: ``python -m us_proxy[.cli]``, the
 # ``us-proxy`` launcher (bare or by path) or ``us_proxy/cli.py``.  A plain
 # substring test would match an editor open on ``us_proxy/server.py``.
@@ -161,9 +171,14 @@ def _state_is_proxy(state: Dict[str, Any]) -> bool:
     recycled, so a PID alone is never enough to signal.  A proxy answering on
     the recorded port with the same PID settles it; otherwise the process's
     command line must name the proxy as a whole argv token and its start time
-    must match what the daemon recorded for itself.  Without a recorded start
-    time, or when the OS cannot report one, the answer is no: a wrong "yes"
-    sends SIGTERM to an unrelated process.
+    must match what the daemon recorded for itself.  When the OS cannot
+    report one the answer is no: a wrong "yes" sends SIGTERM to an unrelated
+    process.
+
+    State files written by 3.5.0 and older carry no start time (and those
+    daemons report no PID).  For them the argv match counts only while a
+    proxy still answers on the recorded port, so a stale file whose PID was
+    recycled is refused; the next ``start`` records a start time.
     """
     pid = _state_pid(state)
     if not pid:
@@ -176,7 +191,7 @@ def _state_is_proxy(state: Dict[str, Any]) -> bool:
         return False
     recorded = state.get("proc_start")
     if not recorded:
-        return False
+        return _stats_reachable(state)
     actual = process_start_time(pid)
     return actual is not None and actual == str(recorded)
 

@@ -125,6 +125,33 @@ class InputChainTests(unittest.TestCase):
             self.assertIn("-I OUTPUT 1 -j FREEVPN_OUT\n", text)
             self.assertEqual(gw.status()["firewall_error"], "")
 
+    def test_a_probe_that_cannot_answer_fails_the_refresh_closed(self):
+        # ``-C`` exits 1 for "no such rule"; exit 4 is the xtables lock (or a
+        # broken binary).  Reading that as "absent" would stack a second jump
+        # on every such refresh; instead the refresh fails and the closed
+        # rules go in until the watchdog retries.
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(
+                tmp, fail_match=lambda c: c[1] == "-C" and c[0] == "iptables", fail_with=4
+            )
+            gw.bootstrap()
+            error = gw.status()["firewall_error"]
+            self.assertIn("iptables -C INPUT -j FREEVPN_IN exited 4", error)
+            self.assertIn("closed rules installed", error)
+            # The refresh never reached its restore: every commit on record is
+            # the closed set's, whose probes answered.
+            self.assertEqual(len(runner.failed), 1)
+            texts = restore_texts(runner, "iptables")
+            self.assertTrue(texts)
+            self.assertIn(["iptables", "-P", "FORWARD", "DROP"], runner.commands)
+            # A lock that never clears cannot install the closed set either,
+            # but FORWARD is already policy DROP by then, and the error says so.
+            gw2, _runner2 = make_failing_gateway(
+                tmp, fail_match=lambda c: c[1] == "-C" and c[0] == "iptables", fail_with=4, once=False
+            )
+            gw2.bootstrap()
+            self.assertIn("installing the closed rules failed too", gw2.status()["firewall_error"])
+
     def test_web_port_is_the_configured_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             gw, runner = make_gateway(tmp, web_port=9000)
@@ -208,6 +235,34 @@ class MarkedTrafficPrivateDestinationTests(unittest.TestCase):
     def test_wireguard_subnet_constant_is_in_the_reject_list(self):
         self.assertIn(linux_gateway.WG_SUBNET, linux_gateway.TUNNEL_PRIVATE_V4)
         self.assertEqual(linux_gateway.TUNNEL_PRIVATE_V4[0], "127.0.0.0/8")
+
+
+class XtablesLockWaitTests(unittest.TestCase):
+    """The real runner waits for the xtables lock: another netfilter user in
+    the container must not turn a ``-C`` probe into "jump absent" (and so a
+    duplicate jump) or a restore into the closed ruleset."""
+
+    def test_iptables_commands_get_a_wait(self):
+        self.assertEqual(
+            linux_gateway._with_xtables_wait(["iptables", "-C", "INPUT", "-j", "X"]),
+            ["iptables", "-w", linux_gateway.XTABLES_LOCK_WAIT, "-C", "INPUT", "-j", "X"],
+        )
+        self.assertEqual(
+            linux_gateway._with_xtables_wait(["ip6tables-restore", "--noflush"]),
+            ["ip6tables-restore", "-w", linux_gateway.XTABLES_LOCK_WAIT, "--noflush"],
+        )
+        # Already waiting, or not an xtables tool: untouched.
+        self.assertEqual(linux_gateway._with_xtables_wait(["iptables", "-w", "-L"]), ["iptables", "-w", "-L"])
+        self.assertEqual(linux_gateway._with_xtables_wait(["ip", "route", "show"]), ["ip", "route", "show"])
+        self.assertEqual(linux_gateway._with_xtables_wait([]), [])
+
+    def test_default_runner_applies_it(self):
+        done = subprocess.CompletedProcess(["x"], 0, "", "")
+        with mock.patch.object(linux_gateway.subprocess, "run", return_value=done) as run:
+            linux_gateway._default_runner(["iptables-restore", "--noflush"], input_text="*filter\nCOMMIT\n")
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:3], ["iptables-restore", "-w", linux_gateway.XTABLES_LOCK_WAIT])
+        self.assertEqual(run.call_args.kwargs["input"], "*filter\nCOMMIT\n")
 
 
 class FirewallFailClosedTests(unittest.TestCase):

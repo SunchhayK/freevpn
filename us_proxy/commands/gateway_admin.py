@@ -431,6 +431,11 @@ def _pair(args: argparse.Namespace) -> Any:
 # -- argparse ----------------------------------------------------------------
 
 
+# Windows reports every file as 0o666/0o444 (only the read-only bit exists), so
+# the "others can read it" refusal would reject every token file there.
+_CHECK_TOKEN_FILE_MODE = os.name != "nt"
+
+
 def _read_token_file(path: str) -> str:
     """The token in ``path`` (first non-comment line); refused when others can read it."""
     target = Path(path).expanduser()
@@ -439,7 +444,7 @@ def _read_token_file(path: str) -> str:
         text = target.read_text(encoding="utf-8")
     except OSError as exc:
         raise GatewayAdminError(f"cannot read token file {target}: {exc}") from None
-    if mode & 0o077:
+    if _CHECK_TOKEN_FILE_MODE and mode & 0o077:
         raise GatewayAdminError(
             f"token file {target} is readable by other users (mode {mode:04o}); run: chmod 600 {target}"
         )

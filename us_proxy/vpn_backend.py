@@ -178,7 +178,11 @@ GeoLookup = Callable[..., geo.GeoInfo]
 
 #: A relay's ``ip``/``hostname`` metadata is written into the profile, so it
 #: must be an IP literal or a plain DNS name: anything else (a newline, a
-#: space, a quote) could smuggle a directive past the sanitizer.
+#: space, a quote) could smuggle a directive past the sanitizer.  DNS allows
+#: 253 characters, but OpenVPN refuses config lines over 256 bytes and the
+#: sanitizer drops lines over 240, so a host that long would only ever yield
+#: a profile without its ``remote``; real relay names are far shorter.
+_MAX_ENDPOINT_HOST = 120
 _HOSTNAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
 #: The leak-protection keys ``start`` records and a teardown removes.
 _PROTECTION_KEYS = (
@@ -188,6 +192,7 @@ _PROTECTION_KEYS = (
     "tunnel_if",
     "service",
     "dns_previous",
+    "boot_id",
 )
 #: ``status``/``vpn.state`` warning while the kill switch outlives its tunnel.
 KILLSWITCH_ARMED_DOWN = (
@@ -465,9 +470,32 @@ def _server_label(server: Any) -> str:
     return re.sub(r"[^A-Za-z0-9.:_-]", "?", raw)[:64] or "?"
 
 
+def _boot_id() -> str:
+    """The host's boot time as ``sysctl kern.boottime`` reports it ('' if unknown).
+
+    Recorded next to the kill switch so a state file that survives a reboot
+    is not read as a kill switch that is still loaded: ``pf`` is not enabled
+    at boot and the anchor is gone, whatever ``vpn.state`` says.
+    """
+    try:
+        completed = subprocess.run(
+            ["/usr/sbin/sysctl", "-n", "kern.boottime"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    match = re.search(r"sec\s*=\s*(\d+)", getattr(completed, "stdout", "") or "")
+    return match.group(1) if match else ""
+
+
 def _valid_endpoint_host(value: str) -> bool:
     """True when ``value`` is an IP literal or a plain DNS name."""
     text = str(value or "")
+    if len(text) > _MAX_ENDPOINT_HOST:
+        return False
     try:
         ipaddress.ip_address(text)
         return True
@@ -1250,7 +1278,7 @@ class VpnBackend:
         for endpoint in endpoints:
             lines.append(
                 f"#   remote {endpoint['ip']}:{endpoint['port']} {endpoint['proto']}"
-                + (f"  ({endpoint['hostname']})" if endpoint["hostname"] else "")
+                + (f"  ({endpoint['hostname'][:64]})" if endpoint["hostname"] else "")
             )
         lines.append("")
         for tag in ALL_INLINE_BLOCKS:
@@ -1565,6 +1593,8 @@ class VpnBackend:
         state = self.read_state()
         for key in _PROTECTION_KEYS:
             state.pop(key, None)
+        if state.get("warning") == KILLSWITCH_ARMED_DOWN:
+            state.pop("warning", None)
         self.write_state(state)
 
     def _restore_resolvers(self, state: Dict[str, Any]) -> bool:
@@ -1769,6 +1799,19 @@ class VpnBackend:
             result["dns"] = chosen
 
             if not self.killswitch:
+                if result.get("firewall") or result.get("firewall_cleanup_pending"):
+                    # ``--no-killswitch`` against a tunnel whose anchor is
+                    # loaded (an already-running protected tunnel): off means
+                    # off, so it comes off now rather than being recorded as
+                    # off while it keeps blocking.
+                    try:
+                        self._remove_anchor()
+                    except VpnBackendError:
+                        result["firewall_cleanup_pending"] = True
+                        self.write_state(result)
+                        raise
+                    result.pop("firewall_cleanup_pending", None)
+                    result.pop("boot_id", None)
                 result["firewall"] = False
                 self.write_state(result)
                 return
@@ -1822,6 +1865,9 @@ class VpnBackend:
             result["firewall"] = True
             result.pop("firewall_cleanup_pending", None)
             result["tunnel_if"] = tunnel_if
+            boot_id = _boot_id()
+            if boot_id:
+                result["boot_id"] = boot_id
         except Exception:
             if kept_armed:
                 # The kill switch the user had armed stays loaded and the
@@ -1886,6 +1932,19 @@ class VpnBackend:
             return tunnel_if, relays, firewall.anchor_rules(tunnel_if, relays)
         except ValueError:
             return tunnel_if, relays, ""
+
+    def _remove_anchor(self) -> None:
+        """Take the kill switch off (one privileged step), resolvers untouched."""
+        if self._helper_active():
+            try:
+                privileged_helper.run_killswitch_remove(self.state_dir, _current_user())
+            except privileged_helper.PrivilegedHelperError as exc:
+                raise VpnBackendError(str(exc)) from exc
+            return
+        self._run_privileged(
+            [*firewall.remove_commands(str(self.state_dir)), self._flush_dns_command()],
+            "removing the kill switch",
+        )
 
     def _refresh_kept_anchor(self, tunnel_if: str, relays: Sequence[str]) -> None:
         """Reload the kept anchor for ``tunnel_if``/``relays`` (one privileged step)."""
@@ -2192,11 +2251,23 @@ class VpnBackend:
                     state["session_started_at"] = current.get("started_at")
                 return state
 
+        archived = self.read_state()
+        if archived.get("running") and self.running_pid() is None:
+            # OpenVPN died without a stop being recorded (crash, power loss):
+            # record the loss first, so an anchor it left loaded is carried
+            # into this attempt as kept (widened, then narrowed) instead of
+            # being ignored because the state still says "running".  The keys
+            # are kept whenever an anchor is recorded, whatever the kill-switch
+            # setting: with ``--no-killswitch`` the block below takes it off.
+            self._record_stop(
+                "lost",
+                keep_protection=bool(archived.get("firewall") or archived.get("firewall_cleanup_pending")),
+            )
+            archived = self.read_state()
         if not self.killswitch:
             # ``--no-killswitch`` after a reconnect or crash that left the
             # anchor loaded: the user asked for it off, so it comes off now,
             # before a tunnel it would block is dialed.
-            archived = self.read_state()
             if self._kept_protection(archived):
                 self._teardown_leak_protection(archived)
                 self._drop_protection_keys()
@@ -2651,7 +2722,17 @@ class VpnBackend:
                     "warning": ROLLBACK_INCOMPLETE,
                 }
             )
-            if not keep_firewall and not result.get("firewall_cleanup_pending"):
+            if teardown_state.get("firewall") or teardown_state.get("firewall_cleanup_pending"):
+                # The batch that would have removed the anchor did not run,
+                # so it is still loaded (or may be): keep what the teardown
+                # needs and mark the cleanup pending, so the next ``vpn stop``
+                # removes it instead of finding ``firewall: False``.
+                result["firewall_cleanup_pending"] = True
+                for key in _PROTECTION_KEYS:
+                    if result.get(key) is None and teardown_state.get(key) is not None:
+                        result[key] = teardown_state[key]
+                result["firewall"] = bool(teardown_state.get("firewall")) and keep_firewall
+            else:
                 result["firewall"] = False
             self.write_state(result)
             raise
@@ -3262,9 +3343,18 @@ class VpnBackend:
             result["firewall_cleanup_pending"] = True
             result["warning"] = KILLSWITCH_UNKNOWN
         elif pid is None and archived.get("firewall"):
-            # A reconnect kept the anchor across a tunnel that is still down:
-            # the host is blocked, deliberately, and the user must know why.
-            result["warning"] = KILLSWITCH_ARMED_DOWN
+            if archived.get("boot_id") and archived["boot_id"] != _boot_id():
+                # The Mac rebooted since the anchor was loaded: pf starts
+                # disabled and the resolver override may or may not have
+                # survived, so nothing is verified.  ``vpn stop`` still runs
+                # the removal and restores the saved resolvers.
+                result["firewall_cleanup_pending"] = True
+                result["warning"] = KILLSWITCH_UNKNOWN
+            else:
+                # A reconnect kept the anchor across a tunnel that is still
+                # down: the host is blocked, deliberately, and the user must
+                # know why.
+                result["warning"] = KILLSWITCH_ARMED_DOWN
         if archived.get("dns"):
             result["dns"] = archived["dns"]
         if tunnel_if:

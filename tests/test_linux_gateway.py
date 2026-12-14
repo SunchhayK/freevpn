@@ -1109,6 +1109,29 @@ def recv_until(sock: socket.socket, marker: bytes, timeout: float = 5.0) -> byte
     return buf
 
 
+WS_CLOSE = b"\x88\x02\x03\xe8"  # server->client close frame, status 1000
+WS_PONG = b"\x8a\x00"  # server->client pong (sing-box answers pings for anyone)
+
+
+def vless_header(user_id: bytes, port: int = 443, host: bytes = b"\x01\x01\x01\x01") -> bytes:
+    """VLESS request header: version, user id, no addons, TCP, port, IPv4 address."""
+    return b"\x00" + user_id + b"\x00" + b"\x01" + port.to_bytes(2, "big") + b"\x01" + host
+
+
+def ws_frame(payload: bytes, opcode: int = 0x2, mask: bytes = b"\x00\x00\x00\x00", fin: bool = True) -> bytes:
+    """A masked client->server frame (RFC 6455); a zero mask leaves the payload readable."""
+    first = (0x80 if fin else 0) | opcode
+    n = len(payload)
+    if n < 126:
+        length = bytes([0x80 | n])
+    elif n < 65536:
+        length = b"\xfe" + n.to_bytes(2, "big")
+    else:
+        length = b"\xff" + n.to_bytes(8, "big")
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return bytes([first]) + length + mask + masked
+
+
 class TestTunnelWebEndpoints(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -1137,26 +1160,31 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         return urllib.request.urlopen(urllib.request.Request(self.base + path, headers=hdrs), timeout=5)
 
     def test_ws_upgrade_is_spliced_to_singbox(self):
+        # The phone's VLESS header rides in the upgrade request as early data
+        # (base64url in Sec-WebSocket-Protocol, as sing-box reads it); the
+        # gateway checks the user id there and counts the phone on the 101.
+        early = base64.urlsafe_b64encode(vless_header(uuid.UUID(self.gw.tunnel_uuid()).bytes)).rstrip(b"=")
+        hello, ping = ws_frame(b"HELLO"), ws_frame(b"PING", mask=b"\x01\x02\x03\x04")
         client = socket.create_connection(("127.0.0.1", self.port), timeout=5)
         try:
             # Early payload in the same segment as the headers must not be lost.
             client.sendall(
                 b"GET /ws?ed=2048 HTTP/1.1\r\nHost: vpn.example.com\r\nUpgrade: websocket\r\n"
                 b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: early-data\r\n"
-                b"X-Secret: drop-me\r\n\r\nHELLO"
+                b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + early + b"\r\n"
+                b"X-Secret: drop-me\r\n\r\n" + hello
             )
-            resp = recv_until(client, b"ECHO:HELLO")
+            resp = recv_until(client, b"ECHO:" + hello)
             self.assertTrue(resp.startswith(b"HTTP/1.1 101 Switching Protocols"))
-            self.assertIn(b"ECHO:HELLO", resp)
-            client.sendall(b"PING")
-            self.assertIn(b"ECHO:PING", recv_until(client, b"ECHO:PING"))
+            self.assertIn(b"ECHO:" + hello, resp)
+            client.sendall(ping)
+            self.assertIn(b"ECHO:" + ping, recv_until(client, b"ECHO:" + ping))
 
             head = self.fake_sb.request_head.decode("latin-1")
             self.assertTrue(head.startswith("GET /ws?ed=2048 HTTP/1.1\r\n"))
             for line in ("Host: vpn.example.com", "Upgrade: websocket", "Connection: Upgrade",
                          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version: 13",
-                         "Sec-WebSocket-Protocol: early-data"):
+                         "Sec-WebSocket-Protocol: " + early.decode()):
                 self.assertIn(line, head)
             self.assertNotIn("X-Secret", head)
 
@@ -1172,8 +1200,8 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         stats = self.gw.tunnel_stats()
         self.assertEqual(stats["tunnel_active_conns"], 0)
         self.assertEqual(stats["tunnel_total_conns"], 1)
-        self.assertEqual(stats["tunnel_rx_bytes"], len(b"HELLO") + len(b"PING"))
-        self.assertGreater(stats["tunnel_tx_bytes"], len(b"ECHO:HELLOECHO:PING"))
+        self.assertEqual(stats["tunnel_rx_bytes"], len(hello) + len(ping))
+        self.assertGreater(stats["tunnel_tx_bytes"], len(hello) + len(ping) + 10)
         self.assertTrue(stats["tunnel_connected"])  # recent activity window
 
         # Phone on Quick Tunnel reaches the PWA outside the tunnel: no false warning.

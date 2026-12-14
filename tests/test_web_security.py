@@ -8,6 +8,7 @@ the generated-token default. Everything runs on loopback with a fake runner.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import http.client
 import io
@@ -19,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from email.message import Message
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -27,7 +29,7 @@ from unittest import mock
 from us_proxy import linux_gateway, vpn_providers, web_app
 
 from test_gateway_devices import make_gateway
-from test_linux_gateway import make_server
+from test_linux_gateway import WS_CLOSE, WS_PONG, make_server, vless_header, ws_frame
 
 TOKEN = "s3cret-token"
 WEB_UI = Path(web_app.WEB_UI_DIR)
@@ -98,7 +100,12 @@ class _Upstream:
         self.conns[-1].sendall(data)
 
     def close_last(self) -> None:
-        """sing-box drops a session whose first frame was not a valid VLESS header."""
+        """sing-box drops a session whose first frame was not a valid VLESS
+        header, and like sing-box writes a WebSocket close frame first."""
+        try:
+            self.conns[-1].sendall(WS_CLOSE)
+        except OSError:
+            pass
         try:
             self.conns[-1].shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -271,6 +278,21 @@ class TestPostGuards(SecurityTestCase):
                     "POST", "/api/schedule", body={}, headers={"Origin": origin, "Host": own_host}
                 )
                 self.assertEqual(status, 403, raw)
+        # Reached over https (the proxy says so), a configured name is only
+        # accepted over https: http://vpn.example.com is some other page.
+        # FREEVPN_PUBLIC_URL also fixes the port for its host; an allowlisted
+        # name without a URL accepts any port.
+        for origin, expected in (("https://vpn.example.com", 200), ("http://vpn.example.com", 403),
+                                 ("https://vpn.example.com:4443", 200),
+                                 ("http://public.example.net", 403), ("https://public.example.net", 200),
+                                 ("https://public.example.net:443", 200), ("https://public.example.net:4443", 403),
+                                 ("https://PUBLIC.example.net", 200)):
+            with self.subTest(origin=origin, proxied="https"):
+                status, _h, raw = self.server.request(
+                    "POST", "/api/schedule", body={},
+                    headers={"Origin": origin, "Host": own_host, "X-Forwarded-Proto": "https"},
+                )
+                self.assertEqual(status, expected, raw)
 
     def test_open_endpoints_also_require_json_and_same_origin(self):
         status, _h, _b = self.server.request(
@@ -515,9 +537,9 @@ def _recv_all(sock: socket.socket, timeout: float = 5.0) -> bytes:
 
 
 class TestTunnelSplice(unittest.TestCase):
-    """sing-box upgrades first and authenticates afterwards, so the 101 is no
-    proof of a phone: only the VLESS response that follows the client's first
-    frame is."""
+    """sing-box upgrades first and authenticates afterwards, so neither the 101
+    nor anything it writes back proves a phone: the gateway checks the VLESS
+    user id in the client's own header."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -528,6 +550,7 @@ class TestTunnelSplice(unittest.TestCase):
         self.server = _Server(self._tmp.name, tunnel_ws_port=self.up.port, enable_phone_auto_connect=True)
         self.addCleanup(self.server.close)
         self.gw = self.server.gw
+        self.user_id = uuid.UUID(self.gw.tunnel_uuid()).bytes
         patcher = mock.patch.object(self.gw, "_on_phone_arrival", return_value=False)
         self.arrival = patcher.start()
         self.addCleanup(patcher.stop)
@@ -537,6 +560,14 @@ class TestTunnelSplice(unittest.TestCase):
         c.sendall(b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   b"Sec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n" + extra + b"\r\n" + early)
         return c
+
+    def _upgraded(self, extra: bytes = b"") -> socket.socket:
+        client = self._upgrade(extra)
+        self.addCleanup(client.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        client.settimeout(5)
+        self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
+        return client
 
     def _counts(self) -> Tuple[int, int, bool]:
         stats = self.gw.tunnel_stats()
@@ -548,80 +579,111 @@ class TestTunnelSplice(unittest.TestCase):
             time.sleep(0.02)
 
     def test_bare_upgrade_with_bad_uuid_is_not_a_phone(self):
-        client = self._upgrade()
-        self.addCleanup(client.close)
-        self.assertTrue(self.up.accepted.wait(5))
-        client.settimeout(5)
-        self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
-        client.sendall(b"not a VLESS header")
-        self.assertTrue(self.up.wait_frame())
-        time.sleep(0.2)
-        self.assertEqual(self._counts(), (0, 0, False))
+        client = self._upgraded()
+        time.sleep(0.1)
+        self.assertEqual(self._counts(), (0, 0, False))  # the 101 alone proves nothing
         with mock.patch.object(self.gw, "record_tunnel_disconnect") as disc:
-            self.up.close_last()  # sing-box: bad UUID, no further bytes
-            self.assertEqual(_recv_all(client), b"")  # the splice ended at once
+            client.sendall(ws_frame(vless_header(b"\x00" * 16)))  # a header, but not our id
+            # The gateway drops the session itself; sing-box's close frame
+            # (which it writes on a bad id) must not be mistaken for anything.
+            self.assertEqual(_recv_all(client), b"")
             time.sleep(0.1)
         disc.assert_not_called()
         self.arrival.assert_not_called()
         self.assertEqual(self._counts(), (0, 0, False))
         self.assertEqual(self.gw.tunnel_stats()["tunnel_rx_bytes"], 0)
 
-    def test_session_counts_from_the_vless_response(self):
-        client = self._upgrade()
-        self.addCleanup(client.close)
-        self.assertTrue(self.up.accepted.wait(5))
-        client.settimeout(5)
-        self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
-        time.sleep(0.1)
-        self.assertEqual(self._counts(), (0, 0, False))  # the 101 alone proves nothing
-        client.sendall(b"\x81\x90" + b"V" * 16)  # first frame: VLESS header
+    def test_session_counts_once_the_header_carries_our_id(self):
+        client = self._upgraded()
+        self.assertEqual(self._counts(), (0, 0, False))
+        frame = ws_frame(vless_header(self.user_id), mask=b"\xa1\x02\xc3\x7f")
+        client.sendall(frame)
         self.assertTrue(self.up.wait_frame())
-        time.sleep(0.1)
-        self.assertEqual(self._counts(), (0, 0, False))  # nor does the client's frame
-        self.up.send(b"\x82\x02\x00\x00")  # VLESS response: UUID accepted, destination dialled
-        self.assertEqual(client.recv(4), b"\x82\x02\x00\x00")
         self._wait_active(1)
+        # Counted before sing-box answered anything: a phone that dials a
+        # silent destination (or one the kill switch blocks while the VPN is
+        # still down) is still a phone, and auto-connect must see it.
         self.assertEqual(self._counts(), (1, 1, True))
         self.arrival.assert_called_once()
+        self.assertEqual(self.up.frames[-1], frame)  # relayed untouched
+        self.up.send(b"\x82\x02\x00\x00")  # the VLESS response, whenever it comes
+        self.assertEqual(client.recv(4), b"\x82\x02\x00\x00")
+        self.assertEqual(self._counts(), (1, 1, True))  # counted once
 
         client.close()
         self.up.close_last()  # sing-box drops its side once the phone is gone
         self._wait_active(0)
         stats = self.gw.tunnel_stats()
         self.assertEqual((stats["tunnel_active_conns"], stats["tunnel_total_conns"]), (0, 1))
-        self.assertEqual(stats["tunnel_rx_bytes"], 18)
+        self.assertEqual(stats["tunnel_rx_bytes"], len(frame))
         self.assertGreaterEqual(stats["tunnel_tx_bytes"], len(UPGRADE_101) + 4)
 
-    def test_upstream_bytes_before_any_client_frame_do_not_count(self):
-        client = self._upgrade()
-        self.addCleanup(client.close)
-        self.assertTrue(self.up.accepted.wait(5))
-        client.settimeout(5)
-        self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
-        self.up.send(b"unsolicited")  # nothing legitimate precedes the client's header
-        self.assertEqual(client.recv(11), b"unsolicited")  # still relayed
-        time.sleep(0.1)
+    def test_header_may_arrive_in_pieces_and_after_control_frames(self):
+        client = self._upgraded()
+        header = vless_header(self.user_id)
+        client.sendall(ws_frame(b"", opcode=0x9))  # ping first
+        self.up.send(WS_PONG)  # which sing-box answers for anyone
+        self.assertEqual(client.recv(2), WS_PONG)
+        # Then the header as two frames (text + continuation), the second
+        # frame split across TCP writes mid-user-id.
+        first = ws_frame(header[:5], opcode=0x1, fin=False, mask=b"\x10\x20\x30\x40")
+        second = ws_frame(header[5:], opcode=0x0, mask=b"\x05\x06\x07\x08")
+        client.sendall(first + second[:9])
+        time.sleep(0.15)
         self.assertEqual(self._counts(), (0, 0, False))
-        client.sendall(b"frame")
-        self.assertTrue(self.up.wait_frame())
-        self.up.send(b"reply")
-        self.assertEqual(client.recv(5), b"reply")
+        client.sendall(second[9:])
         self._wait_active(1)
         self.assertEqual(self._counts(), (1, 1, True))
+        self.arrival.assert_called_once()
+
+    def test_early_data_in_the_upgrade_request_authenticates(self):
+        early = base64.urlsafe_b64encode(vless_header(self.user_id) + b"GET / HTTP/1.1").rstrip(b"=")
+        client = self._upgraded(b"Sec-WebSocket-Protocol: " + early + b"\r\n")
+        self._wait_active(1)
+        self.assertEqual(self._counts(), (1, 1, True))  # right after the 101, no frame needed
+        self.arrival.assert_called_once()
+        client.close()
+
+    def test_upstream_bytes_never_count(self):
+        client = self._upgraded()
+        # Nothing sing-box writes is evidence: an unsolicited blob, a pong to
+        # a ping, the close frame it sends on a bad id.
+        self.up.send(b"unsolicited")
+        self.assertEqual(client.recv(11), b"unsolicited")  # still relayed
+        client.sendall(ws_frame(b"", opcode=0x9))
+        self.up.send(WS_PONG)
+        self.assertEqual(client.recv(2), WS_PONG)
+        time.sleep(0.15)
+        self.assertEqual(self._counts(), (0, 0, False))
+        with mock.patch.object(self.gw, "record_tunnel_disconnect") as disc:
+            self.up.close_last()  # close frame, then FIN
+            self.assertEqual(_recv_all(client), WS_CLOSE)
+            time.sleep(0.1)
+        disc.assert_not_called()
+        self.arrival.assert_not_called()
+        self.assertEqual(self._counts(), (0, 0, False))
 
     def test_unauthenticated_splice_hits_the_auth_deadline(self):
         with mock.patch.object(web_app, "WS_AUTH_DEADLINE", 0.3):
-            client = self._upgrade()
-            self.addCleanup(client.close)
-            self.assertTrue(self.up.accepted.wait(5))
-            client.settimeout(5)
-            self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
-            client.sendall(b"frame")  # traffic keeps the idle timer happy, not the deadline
+            client = self._upgraded()
             started = time.monotonic()
-            self.assertEqual(_recv_all(client), b"")
+            # Pings keep the idle timer happy (and get pongs), not the deadline.
+            for _ in range(3):
+                client.sendall(ws_frame(b"", opcode=0x9))
+                self.up.send(WS_PONG)
+                time.sleep(0.05)
+            self.assertEqual(_recv_all(client).replace(WS_PONG, b""), b"")
             self.assertLess(time.monotonic() - started, 3.0)
         self.assertEqual(self._counts(), (0, 0, False))
+        self.arrival.assert_not_called()
         self.assertEqual(web_app.WS_AUTH_DEADLINE, 20.0)
+
+    def test_malformed_client_framing_ends_the_session(self):
+        client = self._upgraded()
+        client.sendall(b"not a WebSocket frame at all")  # 'n' = 0x6e: unmasked, reserved opcode
+        self.assertEqual(_recv_all(client), b"")
+        self.assertEqual(self._counts(), (0, 0, False))
+        self.arrival.assert_not_called()
 
     def test_session_cap_returns_503(self):
         self.server.srv.ws_slots = threading.BoundedSemaphore(1)
@@ -890,10 +952,15 @@ class TestClaimRateLimit(SecurityTestCase):
             self.assertTrue(limiter.blocked("b"))
             now[0] += 30.0
             self.assertEqual([limiter.allow("a") for _ in range(2)], [True, False])
+            self.assertTrue(limiter.blocked("a"))
             for key in "cdefgh":
                 limiter.hit(key)
             self.assertLessEqual(limiter.size(), 3)
-            self.assertFalse(limiter.blocked("a"))  # evicted buckets start fresh
+            # The flood of one-failure keys is what gets forgotten; a client
+            # that is locked out stays locked out.
+            self.assertTrue(limiter.blocked("a"))
+            now[0] += 60.0
+            self.assertFalse(limiter.blocked("a"))  # time, not eviction, refills it
         self.assertEqual(web_app.CLAIM_MAX_KEYS, 1024)
 
     def test_key_is_the_forwarded_client_behind_a_trusted_proxy_only(self):
@@ -903,7 +970,10 @@ class TestClaimRateLimit(SecurityTestCase):
             self.assertEqual(self._claim("x", **{"CF-Connecting-IP": "203.0.113.7"}), 401)
             self.assertEqual(self._claim("x", **{"CF-Connecting-IP": "203.0.113.7"}), 429)
             self.assertEqual(self._claim("x", **{"CF-Connecting-IP": "198.51.100.9"}), 401)
-            self.assertEqual(self._claim("x", **{"X-Forwarded-For": "198.51.100.10, 10.0.0.1"}), 401)
+            # nginx appends the real peer: the forged left-hand hop changes nothing.
+            self.assertEqual(self._claim("x", **{"X-Forwarded-For": "203.0.113.50, 198.51.100.77"}), 401)
+            self.assertEqual(self._claim("x", **{"X-Forwarded-For": "203.0.113.51, 198.51.100.77"}), 429)
+            self.assertEqual(self._claim("x", **{"X-Forwarded-For": "198.51.100.78"}), 401)
             code = self.gw.create_pairing_code()["code"]
             self.assertEqual(self._claim(code, **{"CF-Connecting-IP": "203.0.113.200"}), 200)
         # ... while forwarding headers from an untrusted peer are ignored.
@@ -918,6 +988,25 @@ class TestClaimRateLimit(SecurityTestCase):
         self.assertEqual(handler._client_key(), "203.0.113.7")
         del handler.headers["CF-Connecting-IP"]
         self.assertEqual(handler._client_key(), "198.51.100.10")
+        # Our own proxies on the right are skipped; junk is not an address.
+        handler.headers.replace_header("X-Forwarded-For", "198.51.100.10, 127.0.0.1, ::1")
+        self.assertEqual(handler._client_key(), "198.51.100.10")
+        handler.headers.replace_header("X-Forwarded-For", "evil, 198.51.100.11, [::ffff:127.0.0.1]")
+        self.assertEqual(handler._client_key(), "198.51.100.11")
+        handler.headers.replace_header("X-Forwarded-For", "evil, more evil")
+        self.assertEqual(handler._client_key(), "127.0.0.1")
+        handler.headers["CF-Connecting-IP"] = "not-an-ip"
+        self.assertEqual(handler._client_key(), "127.0.0.1")
+
+    def test_blocked_buckets_survive_a_flood_of_fresh_keys(self):
+        limiter = web_app._RateLimiter(rate=2, period=600.0, max_keys=8)
+        for _ in range(3):
+            limiter.hit("victim")
+        self.assertTrue(limiter.blocked("victim"))
+        for i in range(200):
+            limiter.hit(f"forged-{i}")  # one failure each: not blocked, evictable
+        self.assertLessEqual(limiter.size(), 8)
+        self.assertTrue(limiter.blocked("victim"))
 
 
 # -- #1 generated token default -----------------------------------------------------
@@ -1042,6 +1131,32 @@ class TestTokenRotation(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertNotEqual(data["token"], new)
 
+    def test_concurrent_rotations_leave_memory_and_disk_agreeing(self):
+        results: list = []
+        errors: list = []
+
+        def rotate() -> None:
+            try:
+                results.append(self.srv.rotate_token())
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=rotate) for _ in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(set(results)), 12)
+        self.assertEqual(self.token_file.read_text().strip(), self.srv.auth_token)
+        self.assertIn(self.srv.auth_token, results)
+        leftovers = [
+            p.name for p in self.token_file.parent.iterdir()
+            if p.name.startswith(self.token_file.name) and p.name != self.token_file.name
+        ]
+        self.assertEqual(leftovers, [])
+        self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
+
     def test_rotate_refused_when_the_token_comes_from_the_environment(self):
         self.srv.token_file = None
         status, data = self._post(TOKEN)
@@ -1106,3 +1221,72 @@ class TestLaunchGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVlessGate(unittest.TestCase):
+    """The client-side WebSocket parser behind /ws authentication."""
+
+    USER = bytes(range(16))
+
+    def _gate(self, early: bytes = b"") -> web_app._VlessGate:
+        return web_app._VlessGate(self.USER, early)
+
+    def test_accepts_only_our_id_in_a_data_frame(self):
+        self.assertTrue(self._gate().feed(ws_frame(vless_header(self.USER), mask=b"\x01\x02\x03\x04")))
+        self.assertTrue(self._gate().feed(ws_frame(vless_header(self.USER), opcode=0x1)))  # text frame too
+        self.assertFalse(self._gate().feed(ws_frame(vless_header(b"\xff" * 16))))
+        self.assertFalse(self._gate().feed(ws_frame(b"\x01" + self.USER)))  # wrong version byte
+        self.assertFalse(self._gate().feed(ws_frame(vless_header(self.USER[:-1] + b"\x00"))))
+
+    def test_byte_at_a_time_and_long_frames(self):
+        gate = self._gate()
+        frame = ws_frame(vless_header(self.USER) + b"x" * 300, mask=b"\x9a\x8b\x7c\x6d")  # 2-byte length
+        verdicts = {gate.feed(bytes([b])) for b in frame[:-1]}
+        self.assertEqual(verdicts, {None, True})
+        self.assertTrue(gate.feed(frame[-1:]))
+        gate = self._gate()
+        frame = ws_frame(vless_header(self.USER) + b"y" * 70000)  # 8-byte length
+        self.assertTrue(gate.feed(frame[:60]))
+
+    def test_control_frames_are_skipped_not_believed(self):
+        gate = self._gate()
+        self.assertIsNone(gate.feed(ws_frame(b"", opcode=0x9)))  # ping
+        self.assertIsNone(gate.feed(ws_frame(b"hello", opcode=0xA, mask=b"\x11\x22\x33\x44")))  # pong
+        self.assertIsNone(gate.feed(ws_frame(b"\x03\xe8", opcode=0x8)))  # close
+        self.assertTrue(gate.feed(ws_frame(vless_header(self.USER))))
+        # A ping whose payload happens to be a valid header is still a ping.
+        self.assertIsNone(self._gate().feed(ws_frame(vless_header(self.USER), opcode=0x9)))
+
+    def test_fragmented_header(self):
+        gate = self._gate()
+        header = vless_header(self.USER)
+        self.assertIsNone(gate.feed(ws_frame(header[:3], opcode=0x2, fin=False, mask=b"\x01\x02\x03\x04")))
+        self.assertIsNone(gate.feed(ws_frame(b"", opcode=0x9)))  # interleaved control frame
+        self.assertTrue(gate.feed(ws_frame(header[3:], opcode=0x0, mask=b"\x05\x06\x07\x08")))
+
+    def test_malformed_framing_fails(self):
+        unmasked = bytes([0x82, 26]) + vless_header(self.USER)
+        self.assertFalse(self._gate().feed(unmasked))
+        self.assertFalse(self._gate().feed(ws_frame(vless_header(self.USER), opcode=0x3)))  # reserved
+        self.assertFalse(self._gate().feed(b"GET / HTTP/1.1\r\n"))
+
+    def test_too_much_noise_fails(self):
+        gate = self._gate()
+        ping = ws_frame(b"", opcode=0x9)
+        verdict = None
+        for _ in range(web_app._GATE_MAX_BYTES // len(ping) + 2):
+            verdict = gate.feed(ping)
+            if verdict is not None:
+                break
+        self.assertFalse(verdict)
+
+    def test_early_data(self):
+        self.assertTrue(self._gate(vless_header(self.USER)).verdict)
+        self.assertFalse(self._gate(vless_header(b"\x00" * 16)).verdict)
+        # Short early data is completed by the first frame.
+        gate = self._gate(vless_header(self.USER)[:10])
+        self.assertIsNone(gate.verdict)
+        self.assertTrue(gate.feed(ws_frame(vless_header(self.USER)[10:], mask=b"\x01\x01\x01\x01")))
+        self.assertEqual(web_app._early_data(base64.urlsafe_b64encode(b"\x00abc").decode().rstrip("=")), b"\x00abc")
+        self.assertEqual(web_app._early_data("chat, superchat"), b"")
+        self.assertEqual(web_app._early_data(""), b"")

@@ -4,15 +4,22 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_BUNDLE="${REPO_ROOT}/macos/build/FreeVPN.app"
 APP_BIN="${APP_BUNDLE}/Contents/MacOS/FreeVPNMenu"
+RESOURCES_DIR="${APP_BUNDLE}/Contents/Resources"
 
 if [[ ! -x "${APP_BIN}" ]]; then
   "${REPO_ROOT}/macos/build-app.sh"
 fi
 
-export US_PROXY_CLI="${REPO_ROOT}/us-proxy"
+# The app only runs the CLI shipped inside its bundle (release builds ignore
+# US_PROXY_CLI and never search the filesystem), so refresh that copy from the
+# checkout before every launch: edits to us_proxy/ take effect without a rebuild.
+rm -rf "${RESOURCES_DIR}/us_proxy"
+cp -f "${REPO_ROOT}/us-proxy" "${RESOURCES_DIR}/us-proxy"
+chmod +x "${RESOURCES_DIR}/us-proxy"
+rsync -a --exclude '__pycache__' --exclude '*.pyc' "${REPO_ROOT}/us_proxy" "${RESOURCES_DIR}/"
 
 if [[ $# -gt 0 ]]; then
   exec "${APP_BIN}" "$@"
 else
-  exec open --env "US_PROXY_CLI=${US_PROXY_CLI}" "${APP_BUNDLE}"
+  exec open "${APP_BUNDLE}"
 fi

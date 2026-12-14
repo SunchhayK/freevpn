@@ -568,6 +568,13 @@ class TestAdminDevices(AdminTestCase):
             self.assertIn("chmod 600", err)
             self.assertNotIn("file-secret", err)
             self.assertEqual(fake.requests, [])  # never sent anything
+            # Windows has no POSIX mode bits (every file reads 0o666): no refusal there.
+            with mock.patch.object(gateway_admin, "_CHECK_TOKEN_FILE_MODE", False):
+                code, _out, err, fake = self.run_cli(
+                    ["--token-file", str(path), "devices", "list"], {("GET", "/api/devices"): DEVICES}
+                )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(fake.requests[0]["auth"], "Bearer file-secret")
 
             path.write_text("\n# nothing\n")
             path.chmod(0o600)

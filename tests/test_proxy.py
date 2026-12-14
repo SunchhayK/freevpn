@@ -1117,14 +1117,20 @@ class LeakProtectionHarness(unittest.TestCase):
             self.addCleanup(patch.stop)
         return SimpleNamespace(**recorded)
 
+    BOOTTIME = "{ sec = 1700000000, usec = 0 } Tue Nov 14 22:13:20 2023\n"
+
     def _patch_netstat(self, output=None):
-        """Serve ``netstat -rn -f inet`` and refuse every other subprocess."""
+        """Serve ``netstat -rn -f inet`` (and the boot time) and refuse every other subprocess."""
         text = self.NETSTAT if output is None else output
 
         def run(argv, **kwargs):
             command = list(argv)
             if command[:2] == ["/usr/sbin/netstat", "-rn"]:
                 return SimpleNamespace(returncode=0, stdout=text, stderr="")
+            if command[:2] == ["/usr/sbin/netstat", "-ibn"]:
+                return SimpleNamespace(returncode=0, stdout="", stderr="")  # no counters
+            if command == ["/usr/sbin/sysctl", "-n", "kern.boottime"]:
+                return SimpleNamespace(returncode=0, stdout=self.BOOTTIME, stderr="")
             raise AssertionError(f"unexpected subprocess call: {command}")
 
         patched = mock.patch.object(vpn_backend.subprocess, "run", side_effect=run)
@@ -6237,6 +6243,298 @@ class TestBugfixRegressions(unittest.TestCase):
                 ("dns", ["192.168.1.1"]),
             ],
         )
+
+
+class TestKillSwitchGapsFound(LeakProtectionHarness):
+    """Gaps the adversarial review of the reconnect-keeps-the-anchor work found.
+
+    Each one left ``pf`` rules loaded while ``vpn.state`` said otherwise, or
+    the other way round: a cancelled rollback stop forgetting a loaded anchor,
+    ``--no-killswitch`` recording OFF over a loaded anchor, a crashed tunnel's
+    anchor ignored by the next start, a new ``utun`` never followed, and an
+    armed-down state read as "blocked" after a reboot.
+    """
+
+    ARMED = {
+        "started": True,
+        "running": True,
+        "pid": 4242,
+        "servers": [{"ip": "203.0.113.9", "port": 1194, "proto": "udp"}],
+        "server": "203.0.113.9",
+        "firewall": True,
+        "dns": "1.1.1.1",
+        "service": "Wi-Fi",
+        "dns_previous": ["192.168.1.1"],
+        "tunnel_if": "utun4",
+        "boot_id": "1700000000",
+    }
+
+    @staticmethod
+    def _cancelling(runner_cls=SeamPrivilegedRunner, *, cancel_from=0, cancel_to=None):
+        """A runner whose batches ``cancel_from`` .. ``cancel_to`` are cancelled prompts."""
+
+        class Cancelling(runner_cls):
+            def __call__(self, commands):
+                completed = super().__call__(commands)
+                index = len(self.calls) - 1
+                if index >= cancel_from and (cancel_to is None or index < cancel_to):
+                    return SimpleNamespace(returncode=-128, stdout="", stderr="User canceled. (-128)")
+                return completed
+
+        return Cancelling()
+
+    def test_a_cancelled_rollback_stop_keeps_a_loaded_anchor_pending(self):
+        # An already-running protected tunnel fails its egress check; the
+        # rollback's stop batch (launchctl remove + pfctl -F) is cancelled as
+        # one prompt, so the anchor is still loaded.  It used to be recorded
+        # as ``firewall: False`` and the next ``vpn stop`` left it in place.
+        runner = self._cancelling()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN)
+            backend.pid_file.write_text("4242\n")
+            backend.write_state(dict(self.ARMED))
+            self._patch_dns()
+            self._patch_netstat()
+            with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                with self.assertRaises(vpn_backend.VpnBackendError):
+                    backend._rollback(dict(self.ARMED), "DE rollback: egress is not US")
+                state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+                with mock.patch.object(vpn_backend, "_process_comm", return_value=FAKE_OPENVPN):
+                    status = backend.status(check_egress=False)
+                teardown = backend._leak_teardown_commands(state)
+
+        self.assertEqual(len(runner.calls), 1)
+        self.assertTrue(state["running"])
+        self.assertEqual(state["warning"], vpn_backend.ROLLBACK_INCOMPLETE)
+        # Not verified ON, but not forgotten either: pending, with everything
+        # the removal and the resolver restore need.
+        self.assertIs(state["firewall"], False)
+        self.assertIs(state["firewall_cleanup_pending"], True)
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
+        self.assertEqual(state["service"], "Wi-Fi")
+        self.assertEqual(state["tunnel_if"], "utun4")
+        self.assertEqual(teardown, vpn_backend.firewall.remove_commands(str(backend.state_dir)))
+        self.assertEqual(status["warning"], vpn_backend.KILLSWITCH_UNKNOWN)
+        self.assertIs(status["firewall_cleanup_pending"], True)
+
+    def test_a_cancelled_rollback_stop_of_an_unprotected_tunnel_still_says_off(self):
+        runner = self._cancelling()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN)
+            backend.pid_file.write_text("4242\n")
+            with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                with self.assertRaises(vpn_backend.VpnBackendError):
+                    backend._rollback({"started": True, "running": True, "pid": 4242}, "DE rollback")
+            state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+        self.assertIs(state["firewall"], False)
+        self.assertNotIn("firewall_cleanup_pending", state)
+
+    def test_no_killswitch_on_a_running_protected_tunnel_removes_the_anchor(self):
+        # ``vpn start --no-killswitch`` while a protected tunnel is up takes
+        # the already-running branch, whose leak-protection pass used to write
+        # ``firewall: False`` and leave the anchor loaded.
+        runner = SeamPrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN, killswitch=False)
+            dns = self._patch_dns()
+            self._patch_netstat()
+            result = dict(self.ARMED)
+            with mock.patch.object(backend, "current_remote", return_value=""):
+                backend._apply_leak_protection(result)
+            state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+
+        remove = vpn_backend.firewall.remove_commands(str(backend.state_dir))
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(runner.calls[0][: len(remove)], remove)
+        self.assertIs(result["firewall"], False)
+        self.assertIs(state["firewall"], False)
+        self.assertNotIn("firewall_cleanup_pending", state)
+        self.assertNotIn("boot_id", state)
+        # The tunnel keeps running with its in-tunnel resolver; the ISP's
+        # resolvers come back only with the stop.
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
+        dns.set_resolvers.assert_called_once_with(self.SERVICE, ["1.1.1.1"])
+
+    def test_no_killswitch_removal_that_is_cancelled_stays_pending(self):
+        runner = self._cancelling()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN, killswitch=False)
+            self._patch_dns()
+            self._patch_netstat()
+            result = dict(self.ARMED)
+            with mock.patch.object(backend, "current_remote", return_value=""):
+                with self.assertRaises(vpn_backend.VpnBackendError):
+                    backend._apply_leak_protection(result)
+            state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+        self.assertIs(state["firewall_cleanup_pending"], True)
+        self.assertIs(state["firewall"], True)
+
+    def test_a_crashed_protected_tunnel_is_recorded_lost_before_the_next_start(self):
+        # OpenVPN died with no stop recorded: ``vpn.state`` still says running.
+        # The next start used to ignore the anchor that is still loaded (the
+        # kept-protection lookup skips a "running" state).
+        runner = SeamPrivilegedRunner()
+        seen = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN)
+            backend.write_state(dict(self.ARMED, pid=999999))
+
+            def halt(*args, **kwargs):
+                seen["kept"] = backend._kept_protection(backend.read_state())
+                seen["state"] = backend.read_state()
+                raise vpn_backend.VpnBackendError("halt")
+
+            with mock.patch.object(backend, "_launch_and_verify", side_effect=halt):
+                with self.assertRaises(vpn_backend.VpnBackendError):
+                    backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+
+        self.assertEqual(seen["state"]["stop_reason"], "lost")
+        self.assertFalse(seen["state"]["running"])
+        self.assertEqual(seen["state"]["warning"], vpn_backend.KILLSWITCH_ARMED_DOWN)
+        self.assertIs(seen["kept"]["firewall"], True)
+        self.assertEqual(seen["kept"]["dns_previous"], ["192.168.1.1"])
+        self.assertEqual(seen["kept"]["tunnel_if"], "utun4")
+        self.assertEqual(seen["kept"]["servers"], self.ARMED["servers"])
+        self.assertEqual(runner.calls, [])  # nothing privileged ran before the dial
+
+    def test_a_crashed_tunnel_with_no_killswitch_wanted_loses_its_anchor_first(self):
+        runner = SeamPrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN, killswitch=False)
+            backend.write_state(dict(self.ARMED, pid=999999))
+            dns = self._patch_dns()
+            with mock.patch.object(backend, "_launch_and_verify", side_effect=vpn_backend.VpnBackendError("halt")):
+                with self.assertRaises(vpn_backend.VpnBackendError):
+                    backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+            state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(runner.calls[0][:1], vpn_backend.firewall.remove_commands(str(backend.state_dir)))
+        dns.set_resolvers.assert_called_once_with(self.SERVICE, ["192.168.1.1"])
+        for key in ("firewall", "dns", "dns_previous", "tunnel_if", "service", "boot_id"):
+            self.assertNotIn(key, state)
+
+    def _reconnect_on_a_new_utun(self, runner):
+        """A reconnect whose replacement tunnel lands on utun5, not the kept utun4."""
+        holder = {}
+        anchors = []
+
+        def on_run(batch):
+            text = " ".join(" ".join(command) for command in batch)
+            if "launchctl submit" in text:
+                holder["backend"].pid_file.write_text("4242\n")
+            if "pfctl" in text and "-F rules" not in text:
+                anchors.append(holder["backend"].anchor_file.read_text(encoding="utf-8"))
+
+        runner._on_run = on_run
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, geo_lookup=lambda **kwargs: US_GEO, openvpn=FAKE_OPENVPN)
+            holder["backend"] = backend
+            backend.write_state(
+                {
+                    "running": False,
+                    "stop_reason": "lost",
+                    "firewall": True,
+                    "tunnel_if": "utun4",
+                    "dns": "1.1.1.1",
+                    "service": self.SERVICE,
+                    "dns_previous": ["192.168.1.1"],
+                    "servers": [{"ip": "203.0.113.9", "port": 1194, "proto": "udp"}],
+                    "server": "203.0.113.9",
+                    "boot_id": "1700000000",
+                }
+            )
+            dns = self._patch_dns()
+            self._patch_netstat(self.NETSTAT.replace("utun4", "utun5"))
+            with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                with mock.patch.object(backend, "_wait_for_exit", return_value=True):
+                    with mock.patch.object(backend, "current_remote", return_value=""):
+                        result = backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+            state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+        return backend, result, state, anchors, dns
+
+    def test_a_kept_anchor_follows_the_new_tunnel_interface(self):
+        runner = SeamPrivilegedRunner()
+        backend, result, state, anchors, dns = self._reconnect_on_a_new_utun(runner)
+        install = vpn_backend.firewall.install_commands(str(backend.anchor_file), str(backend.state_dir))
+        # 1. the launch batch widens the kept anchor on the OLD utun;
+        # 2. the new tunnel came up on utun5, so the anchor is re-rendered for
+        #    it (old + new relays) BEFORE the egress check;
+        # 3. the verified tunnel narrows it to its live relay.
+        self.assertEqual(len(runner.calls), 3)
+        self.assertEqual(runner.calls[0][: len(install)], install)
+        self.assertEqual(runner.calls[1], install)
+        self.assertEqual(runner.calls[2], install)
+        self.assertEqual(anchors[0], vpn_backend.firewall.anchor_rules("utun4", ["203.0.113.9", "1.1.1.1"]))
+        self.assertEqual(anchors[1], vpn_backend.firewall.anchor_rules("utun5", ["203.0.113.9", "1.1.1.1"]))
+        self.assertEqual(anchors[2], vpn_backend.firewall.anchor_rules("utun5", ["1.1.1.1"]))
+        self.assertTrue(result["running"])
+        self.assertIs(result["firewall"], True)
+        self.assertEqual(result["tunnel_if"], "utun5")
+        self.assertEqual(state["tunnel_if"], "utun5")
+        self.assertEqual(state["boot_id"], "1700000000")
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])  # never re-captured
+        dns.get_resolvers.assert_not_called()
+
+    def test_a_failed_anchor_refresh_rolls_back_closed(self):
+        # The launch runs, the refresh prompt is cancelled, the rollback's stop runs.
+        runner = self._cancelling(cancel_from=1, cancel_to=2)
+        backend, result, state, anchors, dns = self._reconnect_on_a_new_utun(runner)
+        self.assertFalse(result["running"])
+        self.assertIn("refreshing the kill switch", result["error"])
+        self.assertIs(result["firewall"], True)
+        self.assertEqual(result["warning"], vpn_backend.KILLSWITCH_ARMED_DOWN)
+        self.assertIs(state["firewall"], True)
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
+        self.assertNotIn("-F rules", json.dumps(runner.calls))
+        dns.set_resolvers.assert_not_called()
+
+    def test_status_after_a_reboot_reports_the_kill_switch_as_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(state_dir=tmp, runner=busy_runner)
+            backend.write_state(dict(self.ARMED, running=False, pid=None, warning=vpn_backend.KILLSWITCH_ARMED_DOWN))
+            with mock.patch.object(vpn_backend, "_boot_id", return_value="1700000000"):
+                same_boot = backend.status(check_egress=False)
+            with mock.patch.object(vpn_backend, "_boot_id", return_value="1700099999"):
+                rebooted = backend.status(check_egress=False)
+            with mock.patch.object(vpn_backend, "_boot_id", return_value=""):
+                unknown_host = backend.status(check_egress=False)
+        # Same boot: the anchor is loaded and the host is blocked, as recorded.
+        self.assertEqual(same_boot["warning"], vpn_backend.KILLSWITCH_ARMED_DOWN)
+        self.assertIs(same_boot["firewall"], True)
+        self.assertNotIn("firewall_cleanup_pending", same_boot)
+        # After a reboot pf is off and nothing is verified: say so, and keep
+        # the removal pending so ``vpn stop`` still cleans up.
+        self.assertEqual(rebooted["warning"], vpn_backend.KILLSWITCH_UNKNOWN)
+        self.assertIs(rebooted["firewall_cleanup_pending"], True)
+        # A host that cannot report its boot time keeps the recorded verdict.
+        self.assertEqual(unknown_host["warning"], vpn_backend.KILLSWITCH_UNKNOWN)
+
+    def test_boot_id_parses_sysctl_and_degrades_to_empty(self):
+        done = SimpleNamespace(returncode=0, stdout=self.BOOTTIME, stderr="")
+        with mock.patch.object(vpn_backend.subprocess, "run", return_value=done):
+            self.assertEqual(vpn_backend._boot_id(), "1700000000")
+        with mock.patch.object(vpn_backend.subprocess, "run", side_effect=OSError("no sysctl")):
+            self.assertEqual(vpn_backend._boot_id(), "")
+        with mock.patch.object(vpn_backend.subprocess, "run", return_value=SimpleNamespace(stdout="garbage")):
+            self.assertEqual(vpn_backend._boot_id(), "")
+
+    def test_overlong_relay_hosts_are_skipped_not_written(self):
+        # DNS allows 253 characters; OpenVPN refuses config lines over 256
+        # bytes and the sanitizer drops lines over 240, so such a relay could
+        # only ever yield a profile without its ``remote`` (and be retried
+        # first on every start).
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(state_dir=tmp)
+            long_name = "a" * 121 + ".opengw.net"
+            with self.assertRaises(vpn_backend.VpnBackendError) as caught:
+                backend.server_endpoint(vpn_server(ip="1.1.1.1", hostname=long_name))
+            self.assertIn("invalid hostname", str(caught.exception))
+            ok_name = "b" * 100 + ".opengw.net"
+            endpoint = backend.server_endpoint(vpn_server(ip="1.1.1.1", hostname=ok_name))
+            self.assertEqual(endpoint["hostname"], ok_name)
+            profile = Path(tmp) / "p.ovpn"
+            backend.build_profile([vpn_server(ip="9.9.9.9", hostname=ok_name)], profile)
+            for line in profile.read_text(encoding="utf-8").splitlines():
+                self.assertLessEqual(len(line.encode("utf-8")), 240, line[:60])
 
 
 if __name__ == "__main__":

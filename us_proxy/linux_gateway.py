@@ -260,6 +260,21 @@ class LinuxGatewayError(RuntimeError):
     """Raised when the Linux VPN gateway cannot configure networking or OpenVPN."""
 
 
+_XTABLES_TOOLS = frozenset({"iptables", "ip6tables", "iptables-restore", "ip6tables-restore"})
+XTABLES_LOCK_WAIT = "5"  # seconds to wait for the xtables lock instead of failing
+
+
+def _with_xtables_wait(argv: Sequence[str]) -> List[str]:
+    """Add ``-w`` to iptables commands: another netfilter user in the
+    container (tailscaled reconfiguring) holds the lock for moments at a time,
+    and a ``-C`` probe or restore failing with exit 4 would otherwise be read
+    as "jump absent" or trigger the closed ruleset."""
+    args = list(argv)
+    if args and args[0] in _XTABLES_TOOLS and "-w" not in args[1:] and "--wait" not in args[1:]:
+        return [args[0], "-w", XTABLES_LOCK_WAIT, *args[1:]]
+    return args
+
+
 def _default_runner(
     argv: Sequence[str],
     *,
@@ -267,7 +282,7 @@ def _default_runner(
     timeout: float = 15.0,
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
-        list(argv),
+        _with_xtables_wait(argv),
         input=input_text,
         capture_output=True,
         text=True,
@@ -1537,6 +1552,15 @@ class LinuxVpnGateway:
                 present = self._fw([tool, "-C", parent, "-j", chain], check=False, required=required)
                 if present is not None and present.returncode == 0:
                     lines.append(f"-D {parent} -j {chain}")
+                elif present is not None and present.returncode != 1:
+                    # ``-C`` answers 1 for "no such rule"; anything else (the
+                    # xtables lock, exit 4; a broken binary) is not a verdict,
+                    # and inserting on top of it would stack a second jump.
+                    detail = (present.stderr or present.stdout or "").strip().splitlines()
+                    raise LinuxGatewayError(
+                        f"{tool} -C {parent} -j {chain} exited {present.returncode}"
+                        + (f": {detail[-1]}" if detail else "")
+                    )
                 lines.append(f"-I {parent} 1 -j {chain}")
             lines.extend(" ".join(rule) for rule in self._input_chain_rules(in_chain))
             lines.extend(" ".join(rule) for rule in self._output_chain_rules(out_chain, passthrough=passthrough))
@@ -1981,6 +2005,10 @@ class LinuxVpnGateway:
                 self._profile_key = secrets.token_urlsafe(24)
                 _write_private(key_file, self._profile_key + "\n")
             return self._tunnel_uuid, self._profile_key
+
+    def tunnel_uuid(self) -> str:
+        """The VLESS user id sing-box accepts; the web app checks it on /ws."""
+        return self._ensure_tunnel_secrets()[0]
 
     def verify_profile_key(self, candidate: str) -> bool:
         _uuid, key = self._ensure_tunnel_secrets()

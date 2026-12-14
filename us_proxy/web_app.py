@@ -14,12 +14,14 @@ import json
 import os
 import secrets
 import selectors
+import tempfile
 import socket
 import sys
 import threading
 import time
 import traceback
 import urllib.parse
+import uuid as uuid_mod
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -76,7 +78,7 @@ TICKET_MAX_ACTIVE = 32
 WS_MAX_SESSIONS = 128
 WS_MAX_PER_CLIENT = 8  # concurrent /ws splices per client address
 WS_IDLE_LIMIT = 300.0  # seconds without traffic before a splice is dropped
-#: Seconds a splice may stay unauthenticated (no VLESS response from sing-box).
+#: Seconds a splice may stay unauthenticated (no VLESS header with our user id from the client).
 WS_AUTH_DEADLINE = 20.0
 _WS_SELECT_TIMEOUT = 30.0
 _WS_HEAD_LIMIT = 16 * 1024  # largest HTTP response head accepted from sing-box
@@ -252,6 +254,29 @@ class _DownloadTickets:
             return len(self._live)
 
 
+def _origin_netloc(parts: urllib.parse.SplitResult) -> str:
+    """``host:port`` with the scheme's default port made explicit, lower-cased."""
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    if port is None:
+        port = 443 if parts.scheme == "https" else 80
+    return f"{host}:{port}" if host else ""
+
+
+def _ip_literal(text: str) -> str:
+    """``text`` as a canonical IP address, or "" when it is not one."""
+    candidate = text.strip().strip("[]")
+    if not candidate or len(candidate) > 64:
+        return ""
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return ""
+
+
 class _RateLimiter:
     """Per-key token bucket: ``rate`` events per ``period`` seconds.
 
@@ -273,16 +298,23 @@ class _RateLimiter:
         return min(self.rate, tokens + (now - last) * self.rate / self.period)
 
     def _bound(self, keep: str, now: float) -> None:
+        """Forget refilled buckets first, then the least recently seen ones
+        that still have a token, and only then blocked ones: a flood of
+        made-up keys must not evict (and so unblock) a locked-out client."""
         if len(self._buckets) <= self.max_keys:
             return
         for peer, (left, seen) in list(self._buckets.items()):
             if peer != keep and left + (now - seen) * self.rate / self.period >= self.rate:
                 del self._buckets[peer]
-        while len(self._buckets) > self.max_keys:
-            oldest = min((p for p in self._buckets if p != keep), key=lambda p: self._buckets[p][1], default=None)
-            if oldest is None:
-                break
-            del self._buckets[oldest]
+        for blocked_pass in (False, True):
+            while len(self._buckets) > self.max_keys:
+                candidates = (
+                    p for p in self._buckets if p != keep and (self._tokens(p, now) < 1.0) == blocked_pass
+                )
+                oldest = min(candidates, key=lambda p: self._buckets[p][1], default=None)
+                if oldest is None:
+                    break
+                del self._buckets[oldest]
 
     def blocked(self, key: str) -> bool:
         """True when ``key`` has no token left; spends nothing."""
@@ -341,6 +373,7 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         self.ws_per_client = WS_MAX_PER_CLIENT
         self._ws_clients: Dict[str, int] = {}
         self._ws_clients_lock = threading.Lock()
+        self._rotate_lock = threading.Lock()
         self.claim_limiter = _RateLimiter()
         super().__init__(server_address, GatewayRequestHandler)
 
@@ -373,16 +406,156 @@ class GatewayHTTPServer(ThreadingHTTPServer):
             raise ValueError(
                 "The admin token comes from FREEVPN_TOKEN (or --token); change it there and restart the gateway"
             )
-        new = secrets.token_urlsafe(32)
-        # Write-then-rename: a crash mid-write never leaves a truncated token.
-        tmp = self.token_file.with_name(self.token_file.name + ".tmp")
-        linux_gateway._write_private(tmp, new + "\n")
-        os.replace(tmp, self.token_file)
-        self.auth_token = new
-        return new
+        with self._rotate_lock:
+            new = secrets.token_urlsafe(32)
+            # Write-then-rename through a private temp file unique to this
+            # call: a crash mid-write never leaves a truncated token, and two
+            # rotations cannot swap each other's files or leave memory and
+            # disk disagreeing (the lock orders them).
+            self.token_file.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=self.token_file.name + ".", dir=str(self.token_file.parent))
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, (new + "\n").encode("utf-8"))
+                os.close(fd)
+                fd = -1
+                os.replace(tmp_name, self.token_file)
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            self.auth_token = new
+            return new
 
 
 _SPLICE_CHUNK = 32 * 1024
+_VLESS_HEADER_LEN = 17  # version byte + 16-byte user id
+_GATE_MAX_BYTES = 64 * 1024  # client bytes inspected before an undecided session is refused
+
+
+class _VlessGate:
+    """Decides whether a /ws client is one of our phones.
+
+    sing-box upgrades first and authenticates afterwards, and writes its VLESS
+    response only with the first bytes back from the destination, so neither
+    the 101 nor the timing of upstream bytes says anything about the client
+    (its control frames fooled an earlier version). The gateway holds the one
+    VLESS user id sing-box accepts, so it checks the header itself: the first
+    17 bytes of client payload (early data from the upgrade request, then the
+    unmasked payload of its data frames) must be version 0 and that id.
+
+    ``feed`` mirrors the client->server stream and returns True once the id
+    checked out, False once it cannot (bad id, malformed framing, too much
+    noise) and None while undecided. Control frames are skipped.
+    """
+
+    def __init__(self, user_id: bytes, early_data: bytes = b"") -> None:
+        self._id = bytes(user_id)
+        self._header = early_data[:_VLESS_HEADER_LEN]
+        self._buf = b""  # partial frame header
+        self._remaining = 0  # payload bytes left in the current frame
+        self._mask = b""
+        self._mask_pos = 0
+        self._data_frame = False  # the frame being consumed carries message payload
+        self._message_open = False  # a data message has started (continuations belong to it)
+        self._seen = 0
+        self.verdict: Optional[bool] = None
+        if len(self._header) >= _VLESS_HEADER_LEN:
+            self.verdict = self._check()
+
+    def _check(self) -> bool:
+        head = self._header[:_VLESS_HEADER_LEN]
+        return head[0] == 0 and hmac.compare_digest(head[1:], self._id)
+
+    def feed(self, data: bytes) -> Optional[bool]:
+        if self.verdict is not None:
+            return self.verdict
+        self._seen += len(data)
+        view = memoryview(data)
+        while len(view):
+            if self._remaining:
+                take = min(self._remaining, len(view))
+                chunk = bytes(view[:take])
+                view = view[take:]
+                self._remaining -= take
+                if self._data_frame:
+                    need = _VLESS_HEADER_LEN - len(self._header)
+                    if need > 0:
+                        plain = bytes(
+                            b ^ self._mask[(self._mask_pos + i) % 4] for i, b in enumerate(chunk[:need])
+                        )
+                        self._header += plain
+                    self._mask_pos = (self._mask_pos + take) % 4
+                    if len(self._header) >= _VLESS_HEADER_LEN:
+                        self.verdict = self._check()
+                        return self.verdict
+                continue
+            self._buf += bytes(view)
+            view = view[len(view):]
+            consumed = self._parse_frame_header()
+            if consumed is None:
+                break  # need more bytes for the header
+            if consumed < 0:
+                self.verdict = False
+                return False
+            rest, self._buf = self._buf[consumed:], b""
+            view = memoryview(rest)
+        if self.verdict is None and self._seen > _GATE_MAX_BYTES:
+            self.verdict = False
+        return self.verdict
+
+    def _parse_frame_header(self) -> Optional[int]:
+        """Length of the frame header at the start of ``_buf``; None when
+        incomplete, -1 when it is not a masked client frame we understand."""
+        buf = self._buf
+        if len(buf) < 2:
+            return None
+        opcode = buf[0] & 0x0F
+        if not buf[1] & 0x80:
+            return -1  # client frames must be masked (RFC 6455 §5.1)
+        length = buf[1] & 0x7F
+        pos = 2
+        if length == 126:
+            if len(buf) < 4:
+                return None
+            length = int.from_bytes(buf[2:4], "big")
+            pos = 4
+        elif length == 127:
+            if len(buf) < 10:
+                return None
+            length = int.from_bytes(buf[2:10], "big")
+            pos = 10
+        if len(buf) < pos + 4:
+            return None
+        if opcode in (0x1, 0x2):
+            self._data_frame = self._message_open = True
+        elif opcode == 0x0:
+            self._data_frame = self._message_open  # continuation of the data message, if one started
+        elif opcode in (0x8, 0x9, 0xA):
+            self._data_frame = False  # control frame (may interleave): skip its payload
+        else:
+            return -1
+        self._mask = buf[pos : pos + 4]
+        self._mask_pos = 0
+        self._remaining = length
+        return pos + 4
+
+
+def _early_data(header_value: str) -> bytes:
+    """sing-box reads base64url (unpadded) early data from the upgrade request."""
+    value = (header_value or "").strip()
+    if not value or len(value) > 4096:
+        return b""
+    try:
+        return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except (ValueError, TypeError):
+        return b""
+
+
 _WS_FORWARD_HEADERS = (
     "Host",
     "Upgrade",
@@ -488,11 +661,24 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(origin.strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc or "@" in parsed.netloc:
             return False
-        own = urllib.parse.urlsplit(self._request_origin({})).netloc
-        if bool(own) and parsed.netloc.lower() == own.lower():
+        own_url = urllib.parse.urlsplit(self._request_origin({}))
+        if bool(own_url.netloc) and parsed.netloc.lower() == own_url.netloc.lower():
             return True
+        # A configured name is accepted over https, or over plain http only
+        # when this request itself came in over plain http: a page served
+        # from http://vpn.example.com (a spoofed LAN host) is not the https
+        # gateway's own origin.
+        if parsed.scheme != "https" and parsed.scheme != own_url.scheme:
+            return False
         name = _host_name(parsed.netloc)
-        return bool(name) and name in self._configured_hosts()
+        if not name or name not in self._configured_hosts():
+            return False
+        public = urllib.parse.urlsplit(str(getattr(self.server.gateway, "public_url", "") or ""))
+        if _host_name(public.netloc) == name:
+            # FREEVPN_PUBLIC_URL names the exact origin for this host: scheme
+            # and port included (https://vpn.example.com:4443 is not it).
+            return _origin_netloc(parsed) == _origin_netloc(public)
+        return True
 
     def _client_key(self) -> str:
         """Who to rate-limit: the forwarded client behind a trusted proxy (every
@@ -504,15 +690,39 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         return peer
 
     def _client_ip(self) -> str:
-        cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+        """The forwarded client address, as the proxies in front of us report it.
+
+        ``CF-Connecting-IP`` is overwritten by Cloudflare, so it is taken as is.
+        ``X-Forwarded-For`` is appended to by every hop, so the client-supplied
+        part is on the left; the right-most element that is not one of our
+        own trusted proxies (or loopback) is the address the last trusted hop
+        actually saw. Anything that is not an IP literal is ignored.
+        """
+        cf_ip = _ip_literal(self.headers.get("CF-Connecting-IP") or "")
         if cf_ip:
             return cf_ip
         xff = (self.headers.get("X-Forwarded-For") or "").strip()
         if xff:
-            return xff.split(",")[0].strip()
+            hops = [_ip_literal(h) for h in xff.split(",")]
+            for hop in reversed(hops):
+                if hop and not self._is_trusted_proxy_address(hop):
+                    return hop
         if self.client_address:
             return str(self.client_address[0]).strip()
         return ""
+
+    def _is_trusted_proxy_address(self, text: str) -> bool:
+        if text in _LOOPBACK_ADDRS:
+            return True
+        try:
+            addr = ipaddress.ip_address(text)
+        except ValueError:
+            return False
+        if addr.is_loopback:
+            return True
+        if addr.version == 6 and addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in self.server.trusted_proxies)
 
     def _attach_client_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         client_ip = self._client_ip()
@@ -717,17 +927,20 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             value = self.headers.get(name)
             if value:
                 lines.append(f"{name}: {value}")
-        # A TCP upgrade is not a phone. sing-box writes the HTTP 101 before it
-        # reads the VLESS header, so the 101 proves nothing; it answers again
-        # (the VLESS response) only after the UUID checked out and the
-        # destination was dialled, and on a bad UUID it just closes. So the
-        # session counts (and may auto-connect the VPN) only from the first
-        # upstream byte that follows both the response head and a client byte
-        # (the frame carrying the VLESS header). Early-data sessions, whose
-        # header rides in the upgrade request, are counted one frame later.
+        # A TCP upgrade is not a phone, and neither is anything sing-box
+        # writes back (it upgrades before it authenticates and answers
+        # control frames for anyone). The session counts (and may auto-connect
+        # the VPN) once sing-box accepted the upgrade *and* the client's VLESS
+        # header carries our user id (_VlessGate); a client whose header does
+        # not is dropped at once, and one that never sends it hits
+        # WS_AUTH_DEADLINE.
+        try:
+            user_id = uuid_mod.UUID(gw.tunnel_uuid()).bytes
+        except (AttributeError, ValueError, OSError):
+            user_id = b""
+        gate = _VlessGate(user_id, _early_data(self.headers.get("Sec-WebSocket-Protocol") or ""))
         head = b""  # upstream bytes until the HTTP response head has passed
         head_done = False
-        client_sent = False
         connected = False
         rx = tx = 0
         started = last_io = last_flush = time.monotonic()
@@ -772,7 +985,13 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                     if src is client:
                         dst.sendall(data)
                         rx += len(data)
-                        client_sent = True
+                        verdict = gate.feed(data) if user_id else None
+                        if verdict is False:
+                            open_sides = 0  # not our phone: do not wait for sing-box
+                            break
+                        if verdict and head_done and not connected:
+                            connected = True
+                            gw.record_tunnel_connect()
                         continue
                     payload = data
                     if not head_done:
@@ -793,13 +1012,13 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                         client.sendall(head[: end + 4])
                         tx += end + 4
                         payload, head = head[end + 4 :], b""
+                        if gate.verdict and not connected:
+                            connected = True
+                            gw.record_tunnel_connect()
                         if not payload:
                             continue
                     dst.sendall(payload)
                     tx += len(payload)
-                    if not connected and client_sent:
-                        connected = True
-                        gw.record_tunnel_connect()
                 if connected and (rx or tx) and now - last_flush >= 1.0:
                     gw.record_tunnel_activity(rx, tx)
                     rx = tx = 0

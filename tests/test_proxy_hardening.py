@@ -1009,15 +1009,24 @@ class CliStopIdentityTests(unittest.TestCase):
                 proc.wait()
 
     def test_stop_fails_closed_without_a_recorded_start_time(self) -> None:
-        # A legacy state file (no proc_start) whose PID now belongs to a process
-        # that merely mentions us_proxy on its command line: not the proxy.
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "us_proxy", "fake"])
+        # A legacy state file (no proc_start, written by 3.5.0 or older) whose
+        # PID now belongs to a process that names us-proxy on its command
+        # line, while nothing answers on the recorded port: a recycled PID.
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "us-proxy"])
         try:
             time.sleep(0.3)
             state = self._state(proc)
             state.pop("proc_start", None)
             with mock.patch.object(cli, "_stats_pid", return_value=None):
-                self.assertFalse(cli._state_is_proxy(state))
+                self.assertFalse(cli._state_is_proxy(state))  # the recorded port is free
+                # The same legacy file while the old daemon still answers on
+                # its port: that is the proxy, and ``stop`` must still work.
+                with mock.patch.object(cli, "_stats_reachable", return_value=True) as reach:
+                    self.assertTrue(cli._state_is_proxy(state))
+                reach.assert_called_once_with(state)
+                # A recorded start time is decisive on its own.
+                with mock.patch.object(cli, "_stats_reachable", return_value=True):
+                    self.assertFalse(cli._state_is_proxy(dict(state, proc_start="Thu Jan  1 00:00:00 1970")))
             code, stderr = self._run_stop(state)
             self.assertEqual(code, 1)
             self.assertIn("Stale state file", stderr)
