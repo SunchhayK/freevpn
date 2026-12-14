@@ -147,7 +147,7 @@ Helper `v4` validates usernames, confines state directories inside `~/.us-proxy`
 
 Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
-- A focused popover: one status card (Protected / Not protected, location, IP, kill switch) with a single Connect or Disconnect button and live ↓/↑/time stats while connected, then a searchable, latency-sorted location list with a provider menu and favorites. Speed test, refresh, history, settings, One-Click Connect, version (`FreeVPN v3.3.1`, `Helper v4`) and Quit live in the **⋯** menu.
+- A focused popover: one status card (Protected / Not protected, exit location, kill switch) with a single full-width button that names its target ("Connect to 🇺🇸 United States", Disconnect, Cancel while connecting, Stop Reconnecting), a switch-server button and a ↓/↑/IP line while connected, then a searchable, latency-sorted location list with an "Any provider" menu, favorites and per-country provider/server details. Speed test, refresh, history, settings, One-Click Connect, session time, version (`FreeVPN v3.3.1`, `Helper v4`) and Quit live in the **⋯** menu.
 - Menu bar live status modes (icon, country code, and optional real-time down/up speed).
 - **Preferences window** with five tabs: **General** (Launch at Login, default country/provider, menu bar display, About), **Connection** (macOS notifications, auto-reconnect with exponential backoff on drops or network recovery via `NWPathMonitor`), **Shortcut** (custom global hotkey recorder), **History** (session log and totals), and **Diagnostics** (live `us-proxy doctor --json` checks).
 
