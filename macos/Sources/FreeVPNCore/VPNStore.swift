@@ -41,6 +41,8 @@ public final class VPNStore: ObservableObject {
     @Published public var showQuitChoice: Bool = false
     @Published public private(set) var reconnectState: ReconnectState = .idle
     @Published public private(set) var networkOnline: Bool = true
+    /// Hides the "skip the password prompt" notice until the next launch.
+    @Published public var oneClickPromptDismissed: Bool = false
     /// City / area of the server the user picked, while its connect is running.
     @Published public private(set) var connectingTargetLocation: String = ""
 

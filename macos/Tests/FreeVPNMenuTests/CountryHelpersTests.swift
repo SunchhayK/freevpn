@@ -53,8 +53,10 @@ final class CountryHelpersTests: XCTestCase {
 
         // Group with favorites
         let grouped = CountryFilter.groupByRegion(countries: countries, favoriteCodes: ["NL"])
-        XCTAssertEqual(grouped.map(\.group), [.favorites, .americas, .europe, .asiaPacific])
+        // NL moves into Favorites and leaves Europe, so it is listed once.
+        XCTAssertEqual(grouped.map(\.group), [.favorites, .americas, .asiaPacific])
         XCTAssertEqual(grouped.first?.countries.map(\.code), ["NL"])
+        XCTAssertEqual(grouped.flatMap { $0.countries.map(\.code) }.filter { $0 == "NL" }.count, 1)
     }
 
     func testFormattingHelpers() {

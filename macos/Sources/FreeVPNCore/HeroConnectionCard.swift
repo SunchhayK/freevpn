@@ -16,13 +16,21 @@ public struct HeroConnectionCard: View {
 
     private var running: Bool { store.status.running }
     private var transitioning: Bool { store.phase.isTransitioning }
+    private var offline: Bool { !store.networkOnline && !running && !transitioning }
 
     private var stateColor: Color {
-        if transitioning { return palette.amber }
+        if transitioning || offline { return palette.amber }
         return running ? palette.emerald : palette.textMuted
     }
 
+    private var stateSymbol: String {
+        if offline { return "wifi.slash" }
+        if transitioning { return "shield.lefthalf.filled" }
+        return running ? "lock.shield.fill" : "shield.slash.fill"
+    }
+
     private var title: String {
+        if offline { return "Offline" }
         switch store.phase {
         case .connected: return "Protected"
         case .connecting: return "Connecting…"
@@ -33,6 +41,9 @@ public struct HeroConnectionCard: View {
     }
 
     private var detail: String {
+        if offline {
+            return "Waiting for a network connection"
+        }
         if store.phase == .disconnecting {
             return "Restoring your normal connection"
         }
@@ -82,7 +93,7 @@ public struct HeroConnectionCard: View {
                         .controlSize(.small)
                         .tint(palette.amber)
                 } else {
-                    Image(systemName: transitioning ? "shield.lefthalf.filled" : (running ? "lock.shield.fill" : "shield.slash.fill"))
+                    Image(systemName: stateSymbol)
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(stateColor)
                 }
@@ -231,7 +242,7 @@ public struct HeroConnectionCard: View {
 
     private var buttonBorder: Color {
         if transitioning { return palette.amber.opacity(0.4) }
-        return running ? palette.hairline : Color.clear
+        return running ? palette.textMuted.opacity(0.35) : Color.clear
     }
 
     private var primaryButton: some View {
@@ -262,8 +273,9 @@ public struct HeroConnectionCard: View {
             .contentShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
-        .disabled(transitioning)
-        .help(running ? "Disconnect VPN" : "Connect to \(store.activeCountryDisplayName)")
+        .disabled(transitioning || offline)
+        .opacity(offline ? 0.55 : 1)
+        .help(offline ? "Reconnect to a network first" : (running ? "Disconnect VPN" : "Connect to \(store.activeCountryDisplayName)"))
     }
 
     // MARK: Rare alerts
@@ -279,14 +291,16 @@ public struct HeroConnectionCard: View {
                 actionTitle: "Restore Network",
                 action: { Task { await store.restoreNetwork() } }
             )
-        } else if !store.isOneClickEnabled && !running && !transitioning {
+        } else if !store.isOneClickEnabled && !running && !transitioning && !offline && !store.oneClickPromptDismissed {
+            // Dismissable for this launch; it stays one click away in the ⋯ menu.
             InlineAlert(
                 symbol: "bolt.shield.fill",
                 message: store.needsHelperUpdate ? "One-Click Connect needs an update." : "Skip the password prompt.",
                 tint: palette.cyan,
                 palette: palette,
                 actionTitle: store.isConfiguringHelper ? "Setting up…" : (store.needsHelperUpdate ? "Update" : "Set Up"),
-                action: { Task { await store.enableOneClick() } }
+                action: { Task { await store.enableOneClick() } },
+                onDismiss: { store.oneClickPromptDismissed = true }
             )
             .disabled(store.isConfiguringHelper)
         }

@@ -137,7 +137,8 @@ public enum CountryFilter {
             buckets[.favorites] = favoritesList.sorted { $0.name < $1.name }
         }
 
-        for country in countries {
+        // A favorite lives in Favorites only, so the list never shows it twice.
+        for country in countries where !normalizedFavorites.contains(country.code.uppercased()) {
             let group = RegionGroup.normalize(country.region)
             buckets[group, default: []].append(country)
         }

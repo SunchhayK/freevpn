@@ -11,7 +11,7 @@ public struct StatusBannerView: View {
     }
 
     private var isVisible: Bool {
-        store.reconnectState != .idle || !store.networkOnline
+        store.reconnectState != .idle
     }
 
     public var body: some View {
