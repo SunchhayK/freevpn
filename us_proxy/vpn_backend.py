@@ -139,6 +139,8 @@ EGRESS_DOWN = "DOWN"
 START_TIMEOUT = 45.0
 STOP_TIMEOUT = 20.0
 POLL_INTERVAL = 1.0
+#: Relay/exit city lookups never wait longer than this (cached for days after).
+LOCATION_LOOKUP_TIMEOUT = 2.5
 SOCKET_STOP_TIMEOUT = 5.0
 
 #: launchd job that supervises OpenVPN for us (see ``_launch_commands``).
@@ -469,6 +471,46 @@ def _server_ping_ms(server: Any) -> Optional[int]:
         val = getattr(server, "ping")
         return int(val) if val is not None else None
     return None
+
+
+def _server_location(server: Any, *, network: bool = False) -> Tuple[str, str]:
+    """``(city, region)`` of a relay: provider metadata, then the location cache.
+
+    Only a :class:`vpn_providers.VpnServer` can be enriched; a legacy VPNGate
+    row reports what it carries (no city).
+    """
+    if isinstance(server, vpn_providers.VpnServer):
+        if not server.city or not server.region:
+            with contextlib.suppress(Exception):
+                vpn_providers.enrich_locations(
+                    [server], network=network, timeout=LOCATION_LOOKUP_TIMEOUT, max_lookups=1
+                )
+        return server.city, server.region
+    return str(getattr(server, "city", "") or ""), str(getattr(server, "region", "") or "")
+
+
+def location_fields(data: Dict[str, Any]) -> Dict[str, str]:
+    """Formatted ``location``/``server_location`` keys for a state or status dict.
+
+    ``location`` is the verified exit's ``"City, Region"`` when known, else the
+    relay's; ``location_source`` says which (``egress``/``server``/``""``).
+    """
+    running = bool(data.get("running"))
+    egress_location = (
+        geo.format_location(data.get("city"), data.get("region")) if running else ""
+    )
+    server_location = geo.format_location(data.get("server_city"), data.get("server_region"))
+    if egress_location:
+        location, source = egress_location, "egress"
+    elif server_location:
+        location, source = server_location, "server"
+    else:
+        location, source = "", ""
+    return {
+        "server_location": server_location,
+        "location": location,
+        "location_source": source,
+    }
 
 
 def _server_label(server: Any) -> str:
@@ -841,6 +883,11 @@ class VpnBackend:
                 server=str(result.get("server") or ""),
                 hostname=str(result.get("hostname") or ""),
                 server_id=str(result.get("server_id") or ""),
+                city=str(result.get("city") or result.get("server_city") or ""),
+                region=str(
+                    (result.get("region") if result.get("city") else result.get("server_region"))
+                    or ""
+                ),
                 pid=result.get("pid"),
                 started_at=result.get("connected_at") or None,
             )
@@ -1830,12 +1877,25 @@ class VpnBackend:
                 }
             else:
                 matched = info.country_code.upper() == target
+                city, region = info.city, info.region
+                if matched and not city and info.ip:
+                    # The trace endpoint names only the country; the location
+                    # cache (or one short lookup) names the exit's city.
+                    loc = None
+                    with contextlib.suppress(Exception):
+                        loc = geo.ip_location(info.ip, timeout=LOCATION_LOOKUP_TIMEOUT)
+                    if loc is not None and (
+                        not loc.country_code
+                        or loc.country_code.upper() == info.country_code.upper()
+                    ):
+                        city, region = loc.city, region or loc.region
                 last = {
                     "egress": EGRESS_US if matched else EGRESS_NOT_US,
                     "ip": info.ip,
                     "country": info.country,
                     "country_code": info.country_code,
-                    "city": info.city,
+                    "city": city,
+                    "region": region,
                 }
                 if target != "US":
                     last["target_country"] = target
@@ -2188,6 +2248,11 @@ class VpnBackend:
             )
 
         endpoints = [self.server_endpoint(server) for server in usable]
+        # Cached, else one short lookup: the tunnel is not up yet, so this is
+        # the moment to name the relay's city for the connecting screen.
+        server_city, server_region = _server_location(
+            primary, network=self._runner is osascript_runner
+        )
         probe = probes.get(latency.server_probe_key(primary)) if probes else None
         measured_rtt: Optional[int] = (
             int(probe.latency_ms)
@@ -2206,6 +2271,8 @@ class VpnBackend:
             "provider": _server_provider_id(primary),
             "provider_name": _server_provider_name(primary),
             "server_id": str(getattr(primary, "id", "") or ""),
+            "server_city": server_city,
+            "server_region": server_region,
             "ping_ms": measured_rtt or _server_ping_ms(primary),
             "measured_ping_ms": measured_rtt,
             "speed_mbps": getattr(primary, "speed_mbps", None),
@@ -2271,6 +2338,7 @@ class VpnBackend:
                 return self._rollback(result, str(exc), demote=False)
             self._open_session(result)
 
+        result.update(location_fields(result))
         self.write_state(result)
         return result
 
@@ -2900,6 +2968,9 @@ class VpnBackend:
             "country": "",
             "country_code": "",
             "city": "",
+            "region": "",
+            "server_city": str(archived.get("server_city") or "") if pid is not None else "",
+            "server_region": str(archived.get("server_region") or "") if pid is not None else "",
             "egress": EGRESS_DOWN,
         }
         # The kill switch and the in-tunnel resolver are recorded by ``start``,
@@ -2913,16 +2984,18 @@ class VpnBackend:
         if tunnel_if:
             result["tunnel_if"] = tunnel_if
         if pid is None:
+            result.update(location_fields(result))
             return result
         if target != "US":
             result["target_country"] = target
         if check_egress:
             result.update(self._verify_egress(timeout, target_country=target))
         elif archived.get("pid") == pid:
-            for key in ("ip", "country", "country_code", "city", "egress"):
+            for key in ("ip", "country", "country_code", "city", "region", "egress"):
                 val = archived.get(key)
                 if val:
                     result[key] = val
+        result.update(location_fields(result))
         return result
 
     def speedtest(self, timeout: float = 15.0) -> Dict[str, Any]:

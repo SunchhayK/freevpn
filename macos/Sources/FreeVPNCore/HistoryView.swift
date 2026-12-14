@@ -123,6 +123,13 @@ private struct HistoryRow: View {
                 HStack(spacing: 6) {
                     Text(session.countryName.isEmpty ? session.countryCode : session.countryName)
                         .font(.system(size: 12.5, weight: .semibold))
+                    if let place = session.location, !place.isEmpty {
+                        Label(place, systemImage: "mappin.and.ellipse")
+                            .labelStyle(.titleAndIcon)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
                     if !session.providerName.isEmpty || !session.provider.isEmpty {
                         Text(session.providerName.isEmpty ? session.provider : session.providerName)
                             .font(.system(size: 10, weight: .medium))

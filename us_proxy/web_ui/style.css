@@ -378,6 +378,46 @@ html, body {
 }
 .provider-badge.switchable::after { content: " → Auto"; color: var(--text-sec); }
 
+.hero-location {
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.hero-location[hidden] { display: none; }
+.hero-location-pin { font-size: 12px; flex: none; }
+.hero-location-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hero-location.cities { font-weight: 500; color: var(--text-sec); font-size: 12.5px; }
+.hero-location-tag {
+  flex: none;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--text-sec);
+  background: var(--hairline);
+}
+.hero-location-tag:empty { display: none; }
+.hero-location.exit .hero-location-tag {
+  color: var(--emerald);
+  background: rgba(52, 211, 153, 0.14);
+}
+.hero-location.relay .hero-location-tag {
+  color: var(--amber);
+  background: rgba(251, 191, 36, 0.14);
+}
+
 .hero-sub {
   margin-top: 4px;
   font-size: 12px;
@@ -624,6 +664,15 @@ html, body {
   color: var(--text-muted);
 }
 
+.country-cities {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--text-sec);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .country-tags {
   display: flex;
   flex-wrap: wrap;
@@ -756,6 +805,14 @@ html, body {
   white-space: nowrap;
 }
 .route-count { color: var(--text-muted); font-weight: 600; }
+.route-city {
+  font-size: 10.5px;
+  color: var(--text-sec);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .route-sub {
   display: flex;
   align-items: center;

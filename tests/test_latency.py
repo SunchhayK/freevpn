@@ -278,7 +278,7 @@ class TestSummaries(unittest.TestCase):
         rows = latency.summarize_country_providers(rise + coop + vg + dead, probes=probes)
         self.assertEqual([r["id"] for r in rows], ["coopvpn", "riseup", "vpngate", "vpngate-mirror"])
         self.assertEqual(rows[0], {
-            "id": "coopvpn", "name": "CoopVPN", "servers": 1, "best_ping_ms": 22,
+            "id": "coopvpn", "name": "CoopVPN", "servers": 1, "cities": [], "best_ping_ms": 22,
             "measured_ping_ms": 22, "reachable": True, "best_speed_mbps": None,
         })
         self.assertEqual((rows[1]["servers"], rows[1]["best_ping_ms"], rows[1]["reachable"]), (2, 31, True))

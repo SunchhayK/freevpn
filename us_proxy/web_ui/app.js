@@ -369,6 +369,13 @@
   // tunnel, so ask one and compare with the gateway's VPN IP.
 
   const V = window.FreeVPNVerify || null;
+  // City / area labels (static/places.js); plain fallbacks keep the UI working without it.
+  const P = window.FreeVPNPlaces || {
+    formatPlace: (...parts) => parts.filter(Boolean).join(", "),
+    serverPlace: (row) => (row && (row.location || row.city)) || "",
+    statusPlace: (st) => ({ text: (st && st.running && st.city) || "", source: st && st.running && st.city ? "egress" : "" }),
+    citiesSummary: (cities) => (Array.isArray(cities) ? cities.slice(0, 3).join(", ") : ""),
+  };
   const VERIFY_TIMEOUT_MS = 4000;
   const VERIFY_REFRESH_MS = 22000; // background re-check while running and visible
   const VERIFY_ERROR_RETRY_MS = 8000;
@@ -502,6 +509,41 @@
     return { code, name: (st.running && st.country_name) || (countryObj && countryObj.name) || code };
   }
 
+  // "📍 Seattle, Washington" under the country name: the verified exit once
+  // connected, the relay being dialed while connecting, and the country's
+  // known cities before connecting.
+  function renderActiveLocation(place, { running, isConnecting, isDisconnecting, countryObj }) {
+    const el = $("activeLocation");
+    let text = "";
+    let title = "";
+    let kind = "";
+    if (isDisconnecting) {
+      text = "";
+    } else if (place.text) {
+      text = place.text;
+      kind = place.source === "egress" ? "exit" : "relay";
+      title = place.source === "egress"
+        ? t("place.exitIn", { place: place.text })
+        : t("place.relayIn", { place: place.text });
+    } else if (!running && !isConnecting && countryObj) {
+      const cities = P.citiesSummary(countryObj.cities, 3);
+      if (cities) {
+        text = cities;
+        kind = "cities";
+        title = t("place.cities", { cities: (countryObj.cities || []).join(", ") });
+      }
+    }
+    el.hidden = !text;
+    el.className = "hero-location" + (kind ? " " + kind : "");
+    $("activeLocationText").textContent = text;
+    $("activeLocationTag").textContent = kind === "exit"
+      ? t("place.exit")
+      : kind === "relay"
+        ? t("place.relay")
+        : "";
+    el.title = title;
+  }
+
   function renderStatus() {
     const st = state.status;
     const running = Boolean(st.running);
@@ -529,6 +571,9 @@
     const code = (running && st.country) ? st.country : state.selectedCountry;
     const countryObj = state.countries.find((c) => c.code === code);
     const countryName = (running && st.country_name) || (countryObj && countryObj.name) || code;
+    // Where the tunnel exits (verified) or which relay city it is dialing.
+    const place = P.statusPlace({ ...st, connecting: isConnecting || Boolean(st.connecting) });
+    const placeCountry = place.text ? P.formatPlace(place.text, countryName) : countryName;
 
     const visualState = protection.visual;
     $("brandIcon").className = "brand-icon " + visualState;
@@ -548,7 +593,7 @@
                 : t("status.unprotected");
     $("statusText").textContent = statusLabel;
     // Announce state changes once (not on every 2.5 s poll).
-    const spoken = deviceVerified ? t("hero.connectedTo", { country: countryName }) : statusLabel;
+    const spoken = deviceVerified ? t("hero.connectedTo", { country: placeCountry }) : statusLabel;
     if (spoken !== state.lastAnnounced) {
       if (state.lastAnnounced) announce(spoken);
       state.lastAnnounced = spoken;
@@ -578,6 +623,7 @@
 
     $("activeFlag").textContent = flagOf(code);
     $("activeCountry").textContent = countryName;
+    renderActiveLocation(place, { running, isConnecting, isDisconnecting, countryObj });
     const autoMode = running ? isAutoMode(st) : state.selectedProvider === "all";
     const activeName = st.provider_name || providerLabel(st.provider);
     const badge = $("activeProvider");
@@ -604,9 +650,10 @@
     } else if (isConnecting && st.status_detail) {
       $("activeSubtitle").textContent = st.status_detail;
     } else if (isConnecting) {
-      $("activeSubtitle").textContent = t("hero.connectingTo", { country: countryName });
+      $("activeSubtitle").textContent = t("hero.connectingTo", { country: placeCountry });
     } else if (running) {
-      const subParts = [st.city, st.hostname].filter(Boolean);
+      // The city / area has its own line above; this one names the relay.
+      const subParts = [place.text ? "" : st.city, st.hostname].filter(Boolean);
       $("activeSubtitle").textContent = subParts.join(" · ") || st.server || t("hero.connected");
     } else if (countryObj) {
       const fastest = countryObj.best_provider
@@ -844,6 +891,7 @@
         c.name.toLowerCase().includes(q) ||
         c.code.toLowerCase().includes(q) ||
         (c.region || "").toLowerCase().includes(q) ||
+        (c.cities || []).some((city) => String(city).toLowerCase().includes(q)) ||
         (c.providers || []).some((p) => p.toLowerCase().includes(q) || providerLabel(p).toLowerCase().includes(q))
       );
     });
@@ -905,8 +953,10 @@
           ? `<span class="ping-badge ${pingClass(d.best_ping_ms)}">${escapeHtml(fmtPing(d.best_ping_ms))}</span>`
           : '<span class="ping-badge">--</span>';
       const count = d.servers ? ` <span class="route-count">(${escapeHtml(d.servers)})</span>` : "";
+      const provCities = P.citiesSummary(d.cities, 2);
       chip.innerHTML = `
         <span class="route-name">${escapeHtml(d.name || providerLabel(d.id))}${count}</span>
+        ${provCities ? `<span class="route-city">📍 ${escapeHtml(provCities)}</span>` : ""}
         <span class="route-sub">${ping}${idx === 0 && d.best_ping_ms ? ' <span class="fastest-tag">fastest</span>' : ""}</span>
       `;
       chip.title = `Connect to ${c.name} using ${d.name || providerLabel(d.id)} only`;
@@ -974,7 +1024,8 @@
           ? `Connect to ${c.name} using the fastest provider`
           : `Connect to ${c.name} using ${providerLabel(state.selectedProvider)}`;
         const pingText = c.best_ping_ms ? `, ${fmtPing(c.best_ping_ms)}` : "";
-        row.setAttribute("aria-label", t("list.connectTo", { country: c.name }) + pingText);
+        const cityText = (c.cities || []).length ? ` (${(c.cities || []).slice(0, 3).join(", ")})` : "";
+        row.setAttribute("aria-label", t("list.connectTo", { country: c.name }) + cityText + pingText);
         if (isSel) row.setAttribute("aria-current", "true");
 
         const details = countryProviderDetails(c);
@@ -992,10 +1043,15 @@
             ? `<span class="ping-badge ${pingClass(c.best_ping_ms)}" title="${c.latency_measured ? "Measured from the gateway" : "Reported by the provider"}">${escapeHtml(fmtPing(c.best_ping_ms))}</span>`
             : "";
 
+        const citiesText = P.citiesSummary(c.cities, 3);
+        const cities = citiesText
+          ? `<div class="country-cities" title="${escapeHtml(t("place.cities", { cities: (c.cities || []).join(", ") }))}">📍 ${escapeHtml(citiesText)}</div>`
+          : "";
         row.innerHTML = `
           <span class="flag">${flagOf(c.code)}</span>
           <div class="country-main">
             <div class="country-title">${escapeHtml(c.name)} <span class="country-count">${escapeHtml(c.servers)}</span></div>
+            ${cities}
             <div class="country-tags">${tags}</div>
           </div>
           ${ping}
@@ -1064,10 +1120,11 @@
                 : s.ping_ms
                   ? `<span class="ping-badge ${pingClass(s.ping_ms)}">${escapeHtml(fmtPing(s.ping_ms))}</span>`
                   : "";
+              const srvPlace = P.serverPlace(s);
               item.innerHTML = `
                 <div>
-                  <div><strong>${escapeHtml(s.hostname || s.ip)}</strong></div>
-                  <div class="server-meta">${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())}:${escapeHtml(s.port)}${s.measured_ping_ms ? " · measured" : ""}</div>
+                  <div><strong>${escapeHtml(srvPlace || s.hostname || s.ip)}</strong></div>
+                  <div class="server-meta">${srvPlace ? escapeHtml(s.hostname || s.ip) + " · " : ""}${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())}:${escapeHtml(s.port)}${s.measured_ping_ms ? " · measured" : ""}</div>
                 </div>
                 ${rtt}
               `;
@@ -2217,6 +2274,7 @@
     fmtBytes,
     flagOf,
     providerLabel,
+    places: P,
     announce,
     showError,
     copyText,

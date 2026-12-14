@@ -13,12 +13,15 @@ import http.client
 import ipaddress
 import re
 import json
+import os
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -42,6 +45,12 @@ __all__ = [
     "CONSENSUS_SOURCES",
     "get_geo_consensus",
     "parse_asn",
+    "IpLocation",
+    "IpLocationCache",
+    "LOCATION_CACHE",
+    "format_location",
+    "lookup_ip_locations",
+    "ip_location",
 ]
 
 DEFAULT_TIMEOUT = 5.0
@@ -975,3 +984,367 @@ def is_country_ip(
     except GeoLookupError:
         return False
     return info.is_country(target)
+
+
+# ---------------------------------------------------------------------------
+# relay city / area lookups (cached, batched, bounded)
+# ---------------------------------------------------------------------------
+
+#: ip-api.com's batch endpoint takes up to 100 addresses per POST (free tier,
+#: HTTP only, 15 requests a minute), so one call covers a whole visible list.
+IP_API_BATCH_URL = (
+    "http://ip-api.com/batch?fields=status,message,country,countryCode,regionName,city,query"
+)
+LOCATION_BATCH_SIZE = 100
+LOCATION_TIMEOUT = 3.0
+#: Relay addresses rarely move, so a found city is kept for two weeks.
+LOCATION_CACHE_TTL = 14 * 86400.0
+#: An address the service could not place is retried after a day.
+LOCATION_NEGATIVE_TTL = 86400.0
+#: After a failed batch call (offline, rate limited) no call is made for a while.
+LOCATION_FAILURE_BACKOFF = 120.0
+LOCATION_CACHE_MAX_ENTRIES = 5000
+#: Set to any non-empty value except ``0`` to keep relay lookups cache-only.
+NO_REMOTE_LOCATIONS_ENV = "US_PROXY_NO_REMOTE_GEO"
+#: Overrides the on-disk cache file (tests point it at a temporary directory).
+LOCATION_CACHE_ENV = "US_PROXY_GEO_CACHE"
+DEFAULT_LOCATION_CACHE_PATH = Path.home() / ".us-proxy" / "cache" / "ip_locations.json"
+
+_LOCATION_META_KEY = "_meta"
+
+LocationFetcher = Callable[[Sequence[str], float], List[Dict[str, Any]]]
+
+
+def format_location(*parts: Optional[str]) -> str:
+    """Join place names into ``"Seattle, Washington"`` style text.
+
+    Blank parts are dropped, as is any part that repeats an earlier one
+    (``"Singapore, Singapore"`` reads as ``"Singapore"``).
+    """
+    seen: List[str] = []
+    out: List[str] = []
+    for part in parts:
+        text = " ".join(str(part or "").split())
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.append(key)
+        out.append(text)
+    return ", ".join(out)
+
+
+@dataclass(frozen=True)
+class IpLocation:
+    """Where one address sits: city and region (state/province) plus country."""
+
+    ip: str
+    city: str = ""
+    region: str = ""
+    country: str = ""
+    country_code: str = ""
+
+    @property
+    def location(self) -> str:
+        return format_location(self.city, self.region)
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = asdict(self)
+        data["location"] = self.location
+        return data
+
+
+def _remote_locations_disabled() -> bool:
+    value = os.environ.get(NO_REMOTE_LOCATIONS_ENV, "").strip().lower()
+    return bool(value) and value not in ("0", "false", "no")
+
+
+def _lookupable_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return addr.is_global
+
+
+def _fetch_location_batch(ips: Sequence[str], timeout: float) -> List[Dict[str, Any]]:
+    """POST ``ips`` to ip-api.com's batch endpoint; raises :class:`GeoLookupError`."""
+    body = json.dumps(list(ips)).encode("utf-8")
+    request = urllib.request.Request(
+        IP_API_BATCH_URL,
+        data=body,
+        method="POST",
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.build_opener().open(request, timeout=timeout) as response:
+            payload = response.read()
+    except urllib.error.HTTPError as exc:
+        raise GeoLookupError(f"ip-api.com batch returned HTTP {exc.code}") from exc
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+        raise GeoLookupError(f"ip-api.com batch unreachable: {exc}") from exc
+    try:
+        data = json.loads(payload.decode("utf-8", "replace"))
+    except ValueError as exc:
+        raise GeoLookupError(f"ip-api.com batch returned invalid JSON: {exc}") from exc
+    if not isinstance(data, list):
+        raise GeoLookupError("ip-api.com batch returned an unexpected payload")
+    return [row for row in data if isinstance(row, dict)]
+
+
+class IpLocationCache:
+    """Disk-backed city/region cache for relay addresses.
+
+    Reads never touch the network.  :meth:`lookup` fills misses with at most
+    ``max_batches`` batch calls of :data:`LOCATION_BATCH_SIZE` addresses, and
+    a failed call (offline, rate limited) backs off before the next one, so a
+    slow or blocked service costs one short timeout, not one per request.
+    """
+
+    def __init__(
+        self,
+        path: Optional[Path | str] = None,
+        *,
+        fetcher: Optional[LocationFetcher] = None,
+        ttl: float = LOCATION_CACHE_TTL,
+        negative_ttl: float = LOCATION_NEGATIVE_TTL,
+        clock: Callable[[], float] = time.time,
+        remote: Optional[bool] = None,
+    ) -> None:
+        self._explicit_path = Path(path).expanduser() if path else None
+        self._fetcher = fetcher or _fetch_location_batch
+        self.ttl = float(ttl)
+        self.negative_ttl = float(negative_ttl)
+        self._clock = clock
+        self._remote = remote
+        self._lock = threading.RLock()
+        self._entries: Optional[Dict[str, Dict[str, Any]]] = None
+        self._loaded_from: Optional[Path] = None
+        self._backoff_until = 0.0
+        self._warm_thread: Optional[threading.Thread] = None
+
+    @property
+    def path(self) -> Path:
+        if self._explicit_path is not None:
+            return self._explicit_path
+        override = os.environ.get(LOCATION_CACHE_ENV, "").strip()
+        return Path(override).expanduser() if override else DEFAULT_LOCATION_CACHE_PATH
+
+    @property
+    def remote_enabled(self) -> bool:
+        if self._remote is not None:
+            return bool(self._remote)
+        return not _remote_locations_disabled()
+
+    # -- storage -----------------------------------------------------------
+
+    def _load(self) -> Dict[str, Dict[str, Any]]:
+        path = self.path
+        if self._entries is not None and self._loaded_from == path:
+            return self._entries
+        entries: Dict[str, Dict[str, Any]] = {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        if isinstance(raw, dict):
+            meta = raw.get(_LOCATION_META_KEY)
+            if isinstance(meta, dict):
+                # CLI runs are short-lived, so a failed call's back-off is
+                # kept on disk; otherwise every poll would wait out a timeout.
+                try:
+                    self._backoff_until = max(self._backoff_until, float(meta.get("backoff_until") or 0))
+                except (TypeError, ValueError):
+                    pass
+            for ip, entry in raw.items():
+                if isinstance(ip, str) and ip != _LOCATION_META_KEY and isinstance(entry, dict):
+                    entries[ip] = entry
+        self._entries = entries
+        self._loaded_from = path
+        return entries
+
+    def _save(self, entries: Dict[str, Dict[str, Any]]) -> None:
+        if len(entries) > LOCATION_CACHE_MAX_ENTRIES:
+            newest = sorted(entries.items(), key=lambda item: -float(item[1].get("at") or 0))
+            entries.clear()
+            entries.update(newest[:LOCATION_CACHE_MAX_ENTRIES])
+        path = self.path
+        document: Dict[str, Any] = dict(entries)
+        if self._backoff_until > self._clock():
+            document[_LOCATION_META_KEY] = {"backoff_until": self._backoff_until}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(document, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass  # the cache is an optimisation; never fail a listing over it
+
+    def _fresh(self, entry: Dict[str, Any], now: float) -> bool:
+        try:
+            stored = float(entry.get("at") or 0)
+        except (TypeError, ValueError):
+            return False
+        ttl = self.ttl if entry.get("city") or entry.get("region") else self.negative_ttl
+        return now - stored <= ttl
+
+    @staticmethod
+    def _to_location(ip: str, entry: Dict[str, Any]) -> IpLocation:
+        return IpLocation(
+            ip=ip,
+            city=str(entry.get("city") or ""),
+            region=str(entry.get("region") or ""),
+            country=str(entry.get("country") or ""),
+            country_code=str(entry.get("country_code") or ""),
+        )
+
+    # -- queries -----------------------------------------------------------
+
+    def get(self, ip: str) -> Optional[IpLocation]:
+        """Cached location for ``ip`` (``None`` when unknown or stale)."""
+        found = self.cached([ip])
+        return found.get(ip)
+
+    def cached(self, ips: Sequence[str]) -> Dict[str, IpLocation]:
+        """Fresh cached locations with a city or region, keyed by address."""
+        with self._lock:
+            entries = self._load()
+            now = self._clock()
+            out: Dict[str, IpLocation] = {}
+            for ip in ips:
+                entry = entries.get(ip)
+                if entry and self._fresh(entry, now) and (entry.get("city") or entry.get("region")):
+                    out[ip] = self._to_location(ip, entry)
+            return out
+
+    def missing(self, ips: Sequence[str]) -> List[str]:
+        """Public addresses in ``ips`` with no fresh entry (hit or miss), in order."""
+        with self._lock:
+            entries = self._load()
+            now = self._clock()
+            out: List[str] = []
+            seen = set()
+            for ip in ips:
+                ip = str(ip or "").strip()
+                if not ip or ip in seen or not _lookupable_ip(ip):
+                    continue
+                seen.add(ip)
+                entry = entries.get(ip)
+                if entry is None or not self._fresh(entry, now):
+                    out.append(ip)
+            return out
+
+    def lookup(
+        self,
+        ips: Sequence[str],
+        *,
+        network: bool = True,
+        timeout: float = LOCATION_TIMEOUT,
+        max_batches: int = 1,
+    ) -> Dict[str, IpLocation]:
+        """Locations for ``ips``: cache first, then up to ``max_batches`` calls."""
+        wanted = [str(ip or "").strip() for ip in ips if str(ip or "").strip()]
+        if network and self.remote_enabled and max_batches > 0:
+            # ``missing`` also loads any back-off a previous process saved.
+            todo = self.missing(wanted)[: LOCATION_BATCH_SIZE * int(max_batches)]
+            for start in range(0, len(todo), LOCATION_BATCH_SIZE):
+                if self._clock() < self._backoff_until:
+                    break
+                chunk = todo[start : start + LOCATION_BATCH_SIZE]
+                try:
+                    rows = self._fetcher(chunk, timeout)
+                except Exception:
+                    with self._lock:
+                        self._backoff_until = self._clock() + LOCATION_FAILURE_BACKOFF
+                        self._save(self._load())
+                    break
+                self._store(chunk, rows)
+        return self.cached(wanted)
+
+    def _store(self, asked: Sequence[str], rows: Sequence[Dict[str, Any]]) -> None:
+        with self._lock:
+            entries = self._load()
+            now = self._clock()
+            answered = set()
+            for row in rows:
+                ip = str(row.get("query") or "").strip()
+                if not ip:
+                    continue
+                answered.add(ip)
+                if row.get("status") != "success":
+                    entries[ip] = {"at": now}
+                    continue
+                entries[ip] = {
+                    "at": now,
+                    "city": str(row.get("city") or "").strip(),
+                    "region": str(row.get("regionName") or "").strip(),
+                    "country": str(row.get("country") or "").strip(),
+                    "country_code": str(row.get("countryCode") or "").strip().upper(),
+                }
+            for ip in asked:
+                if ip not in answered and ip not in entries:
+                    entries[ip] = {"at": now}
+            self._save(entries)
+
+    def warm_async(self, ips: Sequence[str], *, max_batches: int = 3) -> bool:
+        """Look up uncached ``ips`` on a daemon thread; ``False`` when nothing to do.
+
+        At most one warm-up runs at a time, so repeated listings never stack
+        background calls against the free service's rate limit.
+        """
+        if not self.remote_enabled:
+            return False
+        todo = self.missing(ips)[: LOCATION_BATCH_SIZE * max(1, int(max_batches))]
+        if not todo:
+            return False
+        with self._lock:
+            if self._warm_thread is not None and self._warm_thread.is_alive():
+                return False
+            if self._clock() < self._backoff_until:
+                return False
+            thread = threading.Thread(
+                target=self.lookup,
+                args=(todo,),
+                kwargs={"network": True, "max_batches": max_batches},
+                name="freevpn-geo-warm",
+                daemon=True,
+            )
+            self._warm_thread = thread
+        thread.start()
+        return True
+
+    def clear(self) -> None:
+        """Forget everything held in memory (the disk file is left alone)."""
+        with self._lock:
+            self._entries = None
+            self._loaded_from = None
+            self._backoff_until = 0.0
+
+
+#: Shared cache used by provider listings, the gateway and the macOS backend.
+LOCATION_CACHE = IpLocationCache()
+
+
+def lookup_ip_locations(
+    ips: Sequence[str],
+    *,
+    network: bool = True,
+    timeout: float = LOCATION_TIMEOUT,
+    max_batches: int = 1,
+) -> Dict[str, IpLocation]:
+    """City/region for each address in ``ips`` that can be placed (see :class:`IpLocationCache`)."""
+    return LOCATION_CACHE.lookup(ips, network=network, timeout=timeout, max_batches=max_batches)
+
+
+def ip_location(
+    ip: Optional[str], *, network: bool = True, timeout: float = LOCATION_TIMEOUT
+) -> Optional[IpLocation]:
+    """City/region for one address, or ``None``."""
+    if not ip:
+        return None
+    return lookup_ip_locations([ip], network=network, timeout=timeout).get(str(ip).strip())

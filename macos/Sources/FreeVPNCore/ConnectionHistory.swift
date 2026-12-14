@@ -17,6 +17,8 @@ public struct ConnectionSession: Codable, Identifiable, Equatable, Sendable {
     public let providerName: String
     public let server: String
     public let ip: String
+    /// "City, Region" the session exited in; nil in entries saved before it was recorded.
+    public let location: String?
     public let startedAt: Date
     public let endedAt: Date
     public let bytesIn: UInt64
@@ -31,6 +33,7 @@ public struct ConnectionSession: Codable, Identifiable, Equatable, Sendable {
         providerName: String = "",
         server: String = "",
         ip: String = "",
+        location: String? = nil,
         startedAt: Date,
         endedAt: Date,
         bytesIn: UInt64 = 0,
@@ -44,6 +47,7 @@ public struct ConnectionSession: Codable, Identifiable, Equatable, Sendable {
         self.providerName = providerName
         self.server = server
         self.ip = ip
+        self.location = (location?.isEmpty ?? true) ? nil : location
         self.startedAt = startedAt
         self.endedAt = max(startedAt, endedAt)
         self.bytesIn = bytesIn
@@ -106,6 +110,7 @@ public struct ActiveSession: Equatable, Sendable {
             providerName: snapshot.providerName,
             server: snapshot.server,
             ip: snapshot.ip,
+            location: snapshot.location,
             startedAt: startedAt,
             endedAt: endedAt,
             bytesIn: bytesIn,

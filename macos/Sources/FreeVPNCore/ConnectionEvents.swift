@@ -8,6 +8,8 @@ public struct TunnelSnapshot: Equatable, Sendable {
     public let providerName: String
     public let server: String
     public let ip: String
+    /// "City, Region" of the exit (or the relay when the exit is unknown).
+    public let location: String
 
     public init(
         countryCode: String,
@@ -15,7 +17,8 @@ public struct TunnelSnapshot: Equatable, Sendable {
         provider: String = "",
         providerName: String = "",
         server: String = "",
-        ip: String = ""
+        ip: String = "",
+        location: String = ""
     ) {
         self.countryCode = countryCode.uppercased()
         self.countryName = countryName
@@ -23,6 +26,7 @@ public struct TunnelSnapshot: Equatable, Sendable {
         self.providerName = providerName
         self.server = server
         self.ip = ip
+        self.location = location
     }
 
     public init(status: VPNStatusResponse) {
@@ -32,8 +36,14 @@ public struct TunnelSnapshot: Equatable, Sendable {
             provider: status.provider,
             providerName: status.providerName,
             server: status.server,
-            ip: status.ip
+            ip: status.ip,
+            location: status.location
         )
+    }
+
+    /// "Seattle, Washington, United States" or the country label alone.
+    public var placeLabel: String {
+        location.isEmpty ? countryLabel : PlaceFormatter.format([location, countryLabel])
     }
 
     /// "United States (US)" or just the code when the name is unknown.

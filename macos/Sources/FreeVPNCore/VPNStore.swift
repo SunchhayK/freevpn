@@ -41,6 +41,8 @@ public final class VPNStore: ObservableObject {
     @Published public var showQuitChoice: Bool = false
     @Published public private(set) var reconnectState: ReconnectState = .idle
     @Published public private(set) var networkOnline: Bool = true
+    /// City / area of the server the user picked, while its connect is running.
+    @Published public private(set) var connectingTargetLocation: String = ""
 
     public let trafficMeter: TrafficMeter
     public let isPreviewMode: Bool
@@ -164,9 +166,35 @@ public final class VPNStore: ObservableObject {
         return activeCountryCode == "US" ? "United States" : activeCountryCode
     }
 
+    /// The 📍 line under the country name: the verified exit once connected,
+    /// the relay while connecting, and the country's known cities before.
+    public var activeLocationLine: (text: String, kind: LocationLineKind)? {
+        if phase == .disconnecting {
+            return nil
+        }
+        if status.running {
+            if !status.location.isEmpty {
+                return (status.location, status.locationSource == "egress" ? .exit : .relay)
+            }
+            return nil
+        }
+        if phase.isTransitioning {
+            if !connectingTargetLocation.isEmpty {
+                return (connectingTargetLocation, .relay)
+            }
+            return nil
+        }
+        if let found = countries.first(where: { $0.code.caseInsensitiveCompare(activeCountryCode) == .orderedSame }) {
+            let cities = found.citiesSummary(limit: 3)
+            return cities.isEmpty ? nil : (cities, .cities)
+        }
+        return nil
+    }
+
     public var activeLocationSubtitle: String {
         if status.running {
-            let parts = [status.city, status.hostname].filter { !$0.isEmpty }
+            // The city / area has its own line; this one names the relay host.
+            let parts = [status.location.isEmpty ? status.city : "", status.hostname].filter { !$0.isEmpty }
             if !parts.isEmpty {
                 return parts.joined(separator: " · ")
             }
@@ -540,7 +568,13 @@ public final class VPNStore: ObservableObject {
 
         phase = .connecting
         transitionIntent = .connect
-        defer { transitionIntent = .poll }
+        connectingTargetLocation = serverId.flatMap { sid in
+            serversByCountry[normalizedCode]?.first(where: { $0.id == sid })?.location
+        } ?? ""
+        defer {
+            transitionIntent = .poll
+            connectingTargetLocation = ""
+        }
         var args = ["vpn", "start", "--country", normalizedCode]
         if let pid = pinned {
             args.append(contentsOf: ["--provider", pid])
@@ -840,7 +874,9 @@ extension VPNStore {
             return
         }
 
-        if current.running, let session = activeSession, session.snapshot.ip.isEmpty, !current.ip.isEmpty {
+        if current.running, let session = activeSession,
+           (session.snapshot.ip.isEmpty && !current.ip.isEmpty)
+            || (session.snapshot.location.isEmpty && !current.location.isEmpty) {
             activeSession?.snapshot = TunnelSnapshot(status: current)
         }
 
@@ -997,7 +1033,10 @@ public extension VPNStore {
             remote: "198.51.100.42",
             hostname: "vpn-us-east-04.opengw.net",
             ip: "198.51.100.42",
-            city: "Ashburn, VA",
+            city: "Ashburn",
+            region: "Virginia",
+            serverCity: "Ashburn",
+            serverRegion: "Virginia",
             egress: "US",
             firewall: true,
             dns: "1.1.1.1",
@@ -1103,24 +1142,24 @@ public extension VPNStore {
         [
             CountryInfo(code: "US", name: "United States", region: "Americas", servers: 42, providers: ["vpngate", "riseup", "coopvpn"], bestPingMs: 28, bestSpeedMbps: 118.4,
                         providerDetails: sampleDetails([("vpngate", "VPNGate", 31, 28), ("riseup", "RiseupVPN", 6, 34), ("coopvpn", "CoopVPN", 5, 49)]),
-                        bestProvider: "vpngate", latencyMeasured: true),
+                        bestProvider: "vpngate", latencyMeasured: true, cities: ["Ashburn", "New York", "Seattle", "Miami"]),
             CountryInfo(code: "CA", name: "Canada", region: "Americas", servers: 14, providers: ["riseup", "vpngate"], bestPingMs: 36, bestSpeedMbps: 92.0,
                         providerDetails: sampleDetails([("riseup", "RiseupVPN", 4, 36), ("vpngate", "VPNGate", 10, 51)]),
-                        bestProvider: "riseup", latencyMeasured: true),
+                        bestProvider: "riseup", latencyMeasured: true, cities: ["Montreal", "Toronto"]),
             CountryInfo(code: "JP", name: "Japan", region: "Asia-Pacific", servers: 38, providers: ["vpngate", "vpngate-mirror"], bestPingMs: 112, bestSpeedMbps: 145.2,
                         providerDetails: sampleDetails([("vpngate", "VPNGate", 30, 112), ("vpngate-mirror", "VPNGate Mirror", 8, 126)]),
-                        bestProvider: "vpngate", latencyMeasured: true),
+                        bestProvider: "vpngate", latencyMeasured: true, cities: ["Tokyo", "Osaka"]),
             CountryInfo(code: "SG", name: "Singapore", region: "Asia-Pacific", servers: 11, providers: ["coopvpn", "vpngate"], bestPingMs: 88, bestSpeedMbps: 86.5,
                         providerDetails: sampleDetails([("coopvpn", "CoopVPN", 3, 88), ("vpngate", "VPNGate", 8, 97)]),
-                        bestProvider: "coopvpn", latencyMeasured: true),
+                        bestProvider: "coopvpn", latencyMeasured: true, cities: ["Singapore"]),
             CountryInfo(code: "CH", name: "Switzerland", region: "Europe", servers: 9, providers: ["coopvpn", "vpngate"], bestPingMs: 74, bestSpeedMbps: 102.0,
                         providerDetails: sampleDetails([("coopvpn", "CoopVPN", 4, 74), ("vpngate", "VPNGate", 5, 81)]),
-                        bestProvider: "coopvpn", latencyMeasured: true),
+                        bestProvider: "coopvpn", latencyMeasured: true, cities: ["Zurich"]),
             CountryInfo(code: "NL", name: "Netherlands", region: "Europe", servers: 16, providers: ["riseup", "coopvpn", "vpngate"], bestPingMs: 68, bestSpeedMbps: 110.5,
                         providerDetails: sampleDetails([("riseup", "RiseupVPN", 5, 68), ("coopvpn", "CoopVPN", 3, 72), ("vpngate", "VPNGate", 8, 90)]),
-                        bestProvider: "riseup", latencyMeasured: true),
-            CountryInfo(code: "DE", name: "Germany", region: "Europe", servers: 19, providers: ["vpngate", "vpngate-mirror"], bestPingMs: 71, bestSpeedMbps: 95.8),
-            CountryInfo(code: "AE", name: "United Arab Emirates", region: "Middle East & Africa", servers: 4, providers: ["vpngate"], bestPingMs: 142, bestSpeedMbps: 54.0),
+                        bestProvider: "riseup", latencyMeasured: true, cities: ["Amsterdam"]),
+            CountryInfo(code: "DE", name: "Germany", region: "Europe", servers: 19, providers: ["vpngate", "vpngate-mirror"], bestPingMs: 71, bestSpeedMbps: 95.8, cities: ["Frankfurt", "Berlin"]),
+            CountryInfo(code: "AE", name: "United Arab Emirates", region: "Middle East & Africa", servers: 4, providers: ["vpngate"], bestPingMs: 142, bestSpeedMbps: 54.0, cities: ["Dubai"]),
         ]
     }
 
@@ -1136,7 +1175,8 @@ public extension VPNStore {
                 proto: "udp",
                 countryCode: code,
                 countryName: "United States",
-                city: "Ashburn, VA",
+                city: "Ashburn",
+                region: "Virginia",
                 score: 980_000,
                 pingMs: 28,
                 speedMbps: 118.4,
@@ -1155,7 +1195,8 @@ public extension VPNStore {
                 proto: "tcp",
                 countryCode: code,
                 countryName: "United States",
-                city: "New York, NY",
+                city: "New York",
+                region: "New York",
                 score: 840_000,
                 pingMs: 34,
                 speedMbps: 96.0,

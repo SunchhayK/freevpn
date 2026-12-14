@@ -125,7 +125,7 @@ def _cmd_history(args: argparse.Namespace) -> int:
         print("No VPN sessions recorded yet.")
         return 0
     print(
-        f"{'STARTED':<17} {'COUNTRY':<7} {'PROVIDER':<12} {'SERVER':<16} "
+        f"{'STARTED':<17} {'COUNTRY':<7} {'LOCATION':<20} {'PROVIDER':<12} {'SERVER':<16} "
         f"{'DURATION':>9} {'RX':>9} {'TX':>9}  END"
     )
     now = time.time()
@@ -138,9 +138,11 @@ def _cmd_history(args: argparse.Namespace) -> int:
             except (TypeError, ValueError):
                 duration = None
         provider = str(entry.get("provider_name") or entry.get("provider") or "-")
+        place = geo.format_location(entry.get("city"), entry.get("region")) or "-"
         print(
             f"{_format_time(entry.get('started_at')):<17} "
             f"{str(entry.get('country') or '-'):<7} "
+            f"{place[:20]:<20} "
             f"{provider[:12]:<12} "
             f"{str(entry.get('server') or '-')[:16]:<16} "
             f"{format_duration(duration):>9} "

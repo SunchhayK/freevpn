@@ -22,6 +22,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .geo import format_location as _format_location
+
 __all__ = [
     "HISTORY_MAX_SESSIONS",
     "USAGE_KEEP_DAYS",
@@ -154,6 +156,8 @@ _SESSION_FIELDS = (
     "country",
     "provider",
     "server",
+    "city",
+    "region",
     "started_at",
     "ended_at",
     "duration_s",
@@ -207,6 +211,9 @@ class HistoryStore(_JsonDocument):
         out["duration_s"] = int(max(0.0, (_as_float(ended, now) if ended else now) - started))
         out["rx_bytes"] = _as_int(session.get("rx_bytes"))
         out["tx_bytes"] = _as_int(session.get("tx_bytes"))
+        out["city"] = str(session.get("city") or "")
+        out["region"] = str(session.get("region") or "")
+        out["location"] = _format_location(out["city"], out["region"])
         return out
 
     def _close(self, *, ended_at: float, reason: str) -> Optional[Dict[str, Any]]:
@@ -225,8 +232,19 @@ class HistoryStore(_JsonDocument):
         with self.lock:
             return dict(self._active) if self._active else None
 
-    def start(self, *, country: str, provider: str, server: str) -> Dict[str, Any]:
-        """Open a new session, closing any still-open one as ``"switch"``."""
+    def start(
+        self,
+        *,
+        country: str,
+        provider: str,
+        server: str,
+        city: str = "",
+        region: str = "",
+    ) -> Dict[str, Any]:
+        """Open a new session, closing any still-open one as ``"switch"``.
+
+        ``city``/``region`` record where the session exited, when known.
+        """
         with self.lock:
             now = self._clock()
             if self._active is not None:
@@ -236,6 +254,8 @@ class HistoryStore(_JsonDocument):
                 "country": str(country or ""),
                 "provider": str(provider or ""),
                 "server": str(server or ""),
+                "city": str(city or ""),
+                "region": str(region or ""),
                 "started_at": now,
                 "updated_at": now,
                 "ended_at": None,

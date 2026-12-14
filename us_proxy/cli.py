@@ -31,7 +31,9 @@ from .geo import (
     GeoInfo,
     GeoLookupError,
     country_name,
+    format_location,
     get_geo,
+    lookup_ip_locations,
     normalize_country,
 )
 from .pool import ProxyPool
@@ -58,11 +60,13 @@ from .vpn_backend import (
     EGRESS_US,
     VpnBackend,
     VpnBackendError,
+    location_fields,
 )
 from . import latency
 from .vpn_providers import (
     PROVIDERS,
     VpnProviderError,
+    enrich_locations,
     fetch_all_servers,
     get_provider,
     list_all_countries,
@@ -854,20 +858,35 @@ def _cmd_vpn_countries(args: argparse.Namespace) -> int:
         print("No countries with active OpenVPN servers were reported right now.")
         return 0
     if probe:
-        print(f"{'Code':<6}{'Country':<24}{'Servers':>8}{'Ping':>9}  Fastest")
-        print("-" * 64)
+        print(f"{'Code':<6}{'Country':<24}{'Servers':>8}{'Ping':>9}  {'Fastest':<16}Cities")
+        print("-" * 80)
         for row in countries:
             ping = f"{row['best_ping_ms']} ms" if row.get("best_ping_ms") else "--"
             best = row.get("best_provider") or ""
-            print(f"{row['code']:<6}{row['name']:<24}{row['servers']:>8}{ping:>9}  {best}")
+            print(
+                f"{row['code']:<6}{row['name']:<24}{row['servers']:>8}{ping:>9}  "
+                f"{best:<16}{_cities_text(row.get('cities'))}"
+            )
         return 0
-    print(f"{'Code':<6}{'Country':<24}{'Region':<22}{'Servers':>8}")
-    print("-" * 60)
+    print(f"{'Code':<6}{'Country':<24}{'Region':<22}{'Servers':>8}  Cities")
+    print("-" * 80)
     for row in countries:
         print(
-            f"{row['code']:<6}{row['name']:<24}{row['region']:<22}{row['servers']:>8}"
+            f"{row['code']:<6}{row['name']:<24}{row['region']:<22}{row['servers']:>8}  "
+            f"{_cities_text(row.get('cities'))}"
         )
     return 0
+
+
+def _cities_text(cities: Any, limit: int = 3) -> str:
+    """``"Seattle, Miami +2"``: the first few known cities of a country row."""
+    names = [str(c) for c in (cities or []) if str(c or "").strip()]
+    if not names:
+        return "-"
+    text = ", ".join(names[:limit])
+    if len(names) > limit:
+        text += f" +{len(names) - limit}"
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -908,7 +927,10 @@ def _vpn_status_payload(
         "remote": str(data.get("remote") or ""),
         "hostname": str(data.get("hostname") or ""),
         "ip": str(data.get("ip") or ""),
-        "city": str(data.get("city") or ""),
+        "city": str(data.get("city") or "") if running else "",
+        "region": str(data.get("region") or "") if running else "",
+        "server_city": str(data.get("server_city") or ""),
+        "server_region": str(data.get("server_region") or ""),
         "egress": str(data.get("egress") or EGRESS_DOWN),
         "firewall": bool(data.get("firewall", False)),
         "dns": str(data.get("dns") or ""),
@@ -936,6 +958,7 @@ def _vpn_status_payload(
         ],
         "error": data.get("error") or data.get("warning") or None,
     }
+    payload.update(location_fields(payload))
     if include_start_flags:
         payload["started"] = bool(data.get("started", False))
         payload["already_running"] = bool(data.get("already_running", False))
@@ -959,13 +982,44 @@ def _stop_local_proxy(stream: Optional[TextIO] = None) -> None:
         print(f"System proxy disabled for '{status['service']}'.", file=out)
 
 
+def _server_places(servers: Sequence[Any], *, network: bool = True) -> Dict[str, str]:
+    """``{ip: "City, Region"}`` for listed relays.
+
+    Provider metadata wins; anything else comes from the relay location cache,
+    with one bounded batch lookup for the rows on screen (never per row).
+    """
+    places: Dict[str, str] = {}
+    unknown: List[str] = []
+    for server in servers:
+        ip = str(getattr(server, "ip", "") or "")
+        place = format_location(getattr(server, "city", ""), getattr(server, "region", ""))
+        if place:
+            places[ip] = place
+        elif ip:
+            unknown.append(ip)
+    if unknown:
+        try:
+            found = lookup_ip_locations(unknown, network=network)
+        except Exception:
+            found = {}
+        for ip, loc in found.items():
+            if loc.location:
+                places[ip] = loc.location
+    return places
+
+
 def _vpn_table(servers: Sequence[Any]) -> None:
-    print(f"{'#':<4}{'IP':<16}{'Hostname':<30}{'Score':>7}{'Speed':>12}{'Ping':>7}")
-    print("-" * 76)
+    places = _server_places(servers)
+    print(
+        f"{'#':<4}{'IP':<16}{'Hostname':<30}{'City / area':<24}"
+        f"{'Score':>7}{'Speed':>12}{'Ping':>7}"
+    )
+    print("-" * 100)
     for index, server in enumerate(servers):
         ping = getattr(server, "ping", getattr(server, "ping_ms", 0))
+        place = places.get(str(getattr(server, "ip", "") or ""), "") or "-"
         print(
-            f"{index:<4}{server.ip:<16}{server.hostname:<30}{server.score:>7}"
+            f"{index:<4}{server.ip:<16}{server.hostname:<30}{place[:23]:<24}{server.score:>7}"
             f"{server.speed_mbps:>9} Mbps{ping:>6} ms"
         )
 
@@ -1009,6 +1063,9 @@ def _report_vpn(result: Dict[str, Any]) -> int:
     print(f"Profile    : {result.get('profile')}")
     print(f"Remotes    : {len(result.get('servers') or [])} {target} server(s)")
     _remote_lines(result)
+    relay = _relay_line(result)
+    if relay:
+        print(f"Relay      : {relay}")
 
     if result.get("already_running"):
         print("             the tunnel was already running; nothing was restarted.")
@@ -1030,10 +1087,11 @@ def _report_vpn(result: Dict[str, Any]) -> int:
         country_default = country_name(target)
         not_label = f"NOT {target}"
     if egress == EGRESS_US:
-        print(
-            f"Egress     : {matched_label} - {result.get('ip')} "
-            f"({result.get('city') or '-'}, {result.get('country') or country_default})"
+        place = format_location(
+            result.get("city"), result.get("region"), result.get("country") or country_default
         )
+        print(f"Egress     : {matched_label} - {result.get('ip')} ({place})")
+        print(f"Location   : {_location_line(result, country_default)}")
         _print_leak_protection(result)
         print("Stop it with './us-proxy vpn stop'.")
         return 0
@@ -1051,6 +1109,28 @@ def _report_vpn(result: Dict[str, Any]) -> int:
     )
     print(f"Log        : {result.get('log_file')}", file=sys.stderr)
     return 1
+
+
+def _relay_line(result: Dict[str, Any]) -> str:
+    """``"RiseupVPN · Seattle, Washington"``: the relay's provider and place."""
+    provider = str(result.get("provider_name") or result.get("provider") or "")
+    place = format_location(result.get("server_city"), result.get("server_region"))
+    return " · ".join(part for part in (provider, place) if part)
+
+
+def _location_line(result: Dict[str, Any], country_default: str = "") -> str:
+    """Where the tunnel exits, e.g. ``"Seattle, Washington, United States"``.
+
+    The verified exit's city wins; the relay's advertised city stands in
+    (marked ``(relay)``) when the exit lookup could not name one.
+    """
+    country = str(result.get("country") or country_default or "")
+    if result.get("city") or result.get("region"):
+        return format_location(result.get("city"), result.get("region"), country)
+    relay_place = format_location(result.get("server_city"), result.get("server_region"))
+    if relay_place:
+        return f"{format_location(relay_place, country)} (relay)"
+    return country or "-"
 
 
 def _print_empty_vpn_country_hint(country: str) -> None:
@@ -1247,6 +1327,11 @@ def _cmd_vpn_list(args: argparse.Namespace) -> int:
             err_msg = "; ".join(f"{k}: {v}" for k, v in provider_errors.items())
             _print_json({"ok": False, "country": country, "country_name": country_name(country), "servers": [], "error": err_msg})
             return 1
+        # One bounded batch lookup names the cities VPNGate rows leave blank.
+        try:
+            enrich_locations(servers, network=True)
+        except Exception:
+            pass
         _print_json(
             {
                 "ok": True,
@@ -1305,6 +1390,10 @@ def _vpn_list_probed(
         ranked = ranked[: max(1, int(raw_limit))]
     elif not json_mode:
         ranked = ranked[:10]
+    try:
+        enrich_locations(ranked, network=True)
+    except Exception:
+        pass
     summary = latency.summarize_country_providers(servers, probes=probes)
     rows = [latency.enrich_server_dict(s, probes) for s in ranked]
     if json_mode:
@@ -1327,12 +1416,16 @@ def _vpn_list_probed(
         f"{p['name']} {p['best_ping_ms']} ms" if p.get("best_ping_ms") else f"{p['name']} --"
         for p in summary
     ))
-    print(f"{'#':<4}{'Provider':<16}{'IP':<18}{'Proto':<7}{'Ping':>8}")
-    print("-" * 53)
+    print(f"{'#':<4}{'Provider':<16}{'IP':<18}{'City / area':<24}{'Proto':<7}{'Ping':>8}")
+    print("-" * 77)
     for idx, row in enumerate(rows):
         ping = f"{row['ping_ms']} ms" if row.get("ping_ms") else "--"
         endpoint = f"{str(row.get('proto') or 'udp').upper()}"
-        print(f"{idx:<4}{row.get('provider_name', ''):<16}{row.get('ip', ''):<18}{endpoint:<7}{ping:>8}")
+        place = str(row.get("location") or row.get("city") or "-")[:23]
+        print(
+            f"{idx:<4}{row.get('provider_name', ''):<16}{row.get('ip', ''):<18}"
+            f"{place:<24}{endpoint:<7}{ping:>8}"
+        )
     return 0
 
 
@@ -1525,13 +1618,18 @@ def _cmd_vpn_status(args: argparse.Namespace) -> int:
             print(f"Server      : {remote}")
         else:
             print(f"Server      : {status.get('server') or '-'} (configured)")
+        relay = _relay_line(status)
+        if relay:
+            print(f"Relay       : {relay}")
         egress = status.get("egress")
         if egress == EGRESS_US:
-            print(
-                f"Egress      : {target} - {status.get('ip')} "
-                f"({status.get('city') or '-'}, "
-                f"{status.get('country') or country_name(target)})"
+            place = format_location(
+                status.get("city"),
+                status.get("region"),
+                status.get("country") or country_name(target),
             )
+            print(f"Egress      : {target} - {status.get('ip')} ({place})")
+            print(f"Location    : {_location_line(status, country_name(target))}")
         elif egress == EGRESS_NOT_US:
             print(
                 f"Egress      : NOT {target} - {status.get('ip')} "
@@ -1539,6 +1637,7 @@ def _cmd_vpn_status(args: argparse.Namespace) -> int:
             )
         else:
             print(f"Egress      : UNKNOWN ({status.get('error') or 'lookup failed'})")
+            print(f"Location    : {_location_line(status, country_name(target))}")
     else:
         print("Tunnel      : STOPPED")
         print("Egress      : - (no tunnel)")

@@ -18,6 +18,7 @@ const SHELL = [
   "/static/theme.js",
   "/static/i18n.js",
   "/static/verify.js",
+  "/static/places.js",
   "/static/sheets.js",
 ];
 
