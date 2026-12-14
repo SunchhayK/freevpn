@@ -1549,7 +1549,20 @@ class LinuxVpnGateway:
                 f"-F {out_chain}",
             ]
             for parent, chain in (("INPUT", in_chain), ("OUTPUT", out_chain)):
-                present = self._fw([tool, "-C", parent, "-j", chain], check=False, required=required)
+                # A chain that does not exist yet (a fresh container) has no
+                # jump to find, and iptables-nft answers ``-C`` for it with
+                # exit 2 ("Chain does not exist"), which is not a verdict
+                # either; ``-S`` says 0 (exists) or 1 (no such chain) first.
+                exists = self._fw([tool, "-S", chain], check=False, required=required)
+                present = None
+                if exists is not None and exists.returncode == 0:
+                    present = self._fw([tool, "-C", parent, "-j", chain], check=False, required=required)
+                elif exists is not None and exists.returncode != 1:
+                    detail = (exists.stderr or exists.stdout or "").strip().splitlines()
+                    raise LinuxGatewayError(
+                        f"{tool} -S {chain} exited {exists.returncode}"
+                        + (f": {detail[-1]}" if detail else "")
+                    )
                 if present is not None and present.returncode == 0:
                     lines.append(f"-D {parent} -j {chain}")
                 elif present is not None and present.returncode != 1:
@@ -2383,14 +2396,22 @@ class LinuxVpnGateway:
         freevpn-relay, which is reported as ``relay_error`` instead.
         """
         self._relay_error = ""
+        hint = (
+            "make /certs readable by root inside the container (CAP_DAC_OVERRIDE is "
+            "dropped): chown the files to root, or add DAC_READ_SEARCH to cap_add"
+        )
         for path in (self.relay_cert, self.relay_key_file):
-            if not path.is_file():
+            try:
+                is_file = path.is_file()
+            except OSError as exc:
+                # A 0700 directory owned by another uid cannot even be
+                # searched: report it, never crash the gateway at bootstrap.
+                self._relay_error = f"relay certificate not readable: {path} ({exc.strerror}; {hint})"
+                return False
+            if not is_file:
                 return False
             if not os.access(path, os.R_OK):
-                self._relay_error = (
-                    f"relay certificate not readable: {path} (make /certs readable by root "
-                    "inside the container; CAP_DAC_OVERRIDE is dropped)"
-                )
+                self._relay_error = f"relay certificate not readable: {path} ({hint})"
                 return False
         return True
 

@@ -93,8 +93,10 @@ class InputChainTests(unittest.TestCase):
             gw, runner = make_gateway(tmp)
             gw.bootstrap()
             for tool, chain in (("iptables", "FREEVPN_IN"), ("ip6tables", "FREEVPN_IN6")):
-                # Existence is probed, then one restore commit creates/flushes the
-                # chain, refills it and puts the jump first; no piecemeal commands.
+                # The chain, then the jump, are probed; one restore commit
+                # creates/flushes the chain, refills it and puts the jump
+                # first; no piecemeal commands.
+                self.assertIn([tool, "-S", chain], runner.commands)
                 self.assertIn([tool, "-C", "INPUT", "-j", chain], runner.commands)
                 self.assertNotIn([tool, "-N", chain], runner.commands)
                 self.assertNotIn([tool, "-F", chain], runner.commands)
@@ -124,6 +126,29 @@ class InputChainTests(unittest.TestCase):
             self.assertIn("-I INPUT 1 -j FREEVPN_IN\n", text)
             self.assertIn("-I OUTPUT 1 -j FREEVPN_OUT\n", text)
             self.assertEqual(gw.status()["firewall_error"], "")
+
+    def test_a_fresh_container_has_no_chain_to_probe_and_still_gets_its_rules(self):
+        # First boot: FREEVPN_IN/OUT do not exist yet, so ``-S`` answers 1 and
+        # iptables-nft would answer ``-C`` with exit 2 ("Chain does not exist"),
+        # which 3.6.0 read as "not a verdict" and left a new container with no
+        # firewall at all.  The jump probe is skipped for a missing chain.
+        missing = {"FREEVPN_IN", "FREEVPN_OUT"}
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(
+                tmp,
+                fail_match=lambda c: c[0] == "iptables" and c[1] == "-S" and c[2] in missing,
+                fail_with=1,
+                once=False,
+            )
+            gw.bootstrap()
+            self.assertEqual(gw.status()["firewall_error"], "")
+            probes = [c for c in runner.commands if c[0] == "iptables" and c[1] == "-C" and c[-1] in missing]
+            self.assertEqual(probes, [])
+            texts = restore_texts(runner, "iptables")
+            self.assertTrue(texts)
+            self.assertIn("-I INPUT 1 -j FREEVPN_IN", texts[-1])
+            self.assertIn("-I OUTPUT 1 -j FREEVPN_OUT", texts[-1])
+            self.assertNotIn("-D INPUT -j FREEVPN_IN", texts[-1])
 
     def test_a_probe_that_cannot_answer_fails_the_refresh_closed(self):
         # ``-C`` exits 1 for "no such rule"; exit 4 is the xtables lock (or a
@@ -814,6 +839,25 @@ class RelayCertificateReadableTests(unittest.TestCase):
                 self.assertEqual(gw.relay_status(), {"relay_enabled": True, "relay_ready": True, "relay_error": ""})
             finally:
                 os.chmod(key, 0o600)
+
+    def test_an_unsearchable_certs_directory_is_reported_not_fatal(self):
+        # /certs bind-mounted from a 0700 directory owned by another uid: with
+        # CAP_DAC_OVERRIDE dropped, root cannot even stat the files.  3.6.0
+        # crashed at bootstrap (a restart loop); it is a relay_error now.
+        with tempfile.TemporaryDirectory() as tmp:
+            cert, key = _write_certs(tmp)
+            gw, _ = make_gateway(tmp, relay_host="relay.example.net", relay_cert=cert, relay_key_file=key)
+            denied = PermissionError(13, "Permission denied", str(cert))
+            with mock.patch.object(Path, "is_file", side_effect=denied), mock.patch("builtins.print"):
+                st = gw.bootstrap()
+            self.assertTrue(st["relay_enabled"])
+            self.assertFalse(st["relay_ready"])
+            self.assertIn("relay certificate not readable", st["relay_error"])
+            self.assertIn("Permission denied", st["relay_error"])
+            self.assertIn("DAC_READ_SEARCH", st["relay_error"])
+            # Fixed on the host: the next check clears the error.
+            gw._ensure_relay()
+            self.assertEqual(gw.relay_status()["relay_error"], "")
 
     def test_missing_files_are_not_an_error_and_disabled_relay_reports_none(self):
         with tempfile.TemporaryDirectory() as tmp:

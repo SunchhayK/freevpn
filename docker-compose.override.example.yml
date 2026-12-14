@@ -69,7 +69,11 @@ services:
     # no longer has CAP_DAC_OVERRIDE: a bind-mounted /certs or /data must be
     # readable by root (and /data writable), i.e. owned by root or mode
     # 0644/0640 root:root (`sudo chown root:root relay.key && sudo chmod 0640
-    # relay.key`). An unreadable key shows up as relay_error in /api/status.
+    # relay.key`). When the files must stay owned by the user who renews them
+    # (a 0700 directory), give the container read-only override instead:
+    # cap_add:
+    #   - DAC_READ_SEARCH
+    # An unreadable key shows up as relay_error in /api/status.
     # volumes:
     #   - ./us_proxy:/app/us_proxy:ro
     #   # Apple Network Relay certificate (renewals are picked up live):

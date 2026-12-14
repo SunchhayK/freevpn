@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.1] - 2026-12-14
+
+Found on the first 3.6.0 deployment, which never served: the container restart-looped.
+
+### Fixed
+
+- **Linux gateway: a fresh container got no firewall rules.** iptables-nft answers `iptables -C INPUT -j FREEVPN_IN` with exit 2 ("Chain does not exist") on first boot, and 3.6.0's fail-closed rule treated anything but 0/1 as "no verdict", so the refresh and the closed fallback both failed. The refresh now checks the chain exists (`-S`) before probing its jump; a missing chain has no jump to find.
+- **Linux gateway: an unreadable `/certs` mount crashed bootstrap.** With `CAP_DAC_OVERRIDE` dropped, root cannot even stat files under a `0700` directory owned by another user; `Path.is_file()` raised and the gateway restart-looped. It is reported as `relay_error` with the fix (chown, or `cap_add: [DAC_READ_SEARCH]`, now documented in the example override and README); everything else keeps running.
+
 ## [3.6.0] - 2026-12-14
 
 ### Security
