@@ -5,6 +5,7 @@ Providers:
 * ``vpngate-mirror`` — VPNGate hourly mirror pool (``servers.json`` + lazy per-server config JSON).
 * ``riseup`` — RiseupVPN LEAP v3 public anonymous cert-only OpenVPN API.
 * ``coopvpn`` — CoopVPN LEAP v5 public anonymous cert-only OpenVPN API.
+* ``vpnbook`` — VPNBook free OpenVPN page (public rotating ``vpnbook`` login).
 
 Standard library only.  All provider fetches run in parallel via
 :class:`concurrent.futures.ThreadPoolExecutor` with per-provider disk caches
@@ -14,12 +15,15 @@ under ``~/.us-proxy/cache/`` and fault isolation returning ``(results, provider_
 from __future__ import annotations
 
 import concurrent.futures
+import html
 import http.client
+import ipaddress
 import json
 import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -42,6 +46,8 @@ __all__ = [
     "COOPVPN_SERVICE_URL",
     "COOPVPN_GATEWAYS_URL",
     "COOPVPN_CERT_URL",
+    "VPNBOOK_PAGE_URL",
+    "VPNBOOK_OVPN_URL",
     "VpnProviderError",
     "VpnServer",
     "VpnProvider",
@@ -49,6 +55,7 @@ __all__ = [
     "VpnGateMirrorProvider",
     "RiseupProvider",
     "CoopVpnProvider",
+    "VpnBookProvider",
     "PROVIDERS",
     "get_provider",
     "list_providers",
@@ -72,6 +79,33 @@ RISEUP_CA_URL = "https://black.riseup.net/ca.crt"
 COOPVPN_SERVICE_URL = "https://beta.coopvpn.net/api/5/service"
 COOPVPN_GATEWAYS_URL = "https://beta.coopvpn.net/api/5/gateways"
 COOPVPN_CERT_URL = "https://beta.coopvpn.net/api/5/openvpn/cert"
+
+#: Gateway ``location`` keys that ``/api/5/service`` may omit from its
+#: ``locations`` map (seen live: ``"New York"``), keyed case-insensitively.
+COOPVPN_LOCATION_FALLBACKS: Dict[str, Tuple[str, str]] = {
+    "new york": ("US", "New York"),
+    "ashburn": ("US", "Ashburn"),
+    "miami": ("US", "Miami"),
+    "seattle": ("US", "Seattle"),
+    "amsterdam": ("NL", "Amsterdam"),
+    "nuremberg": ("DE", "Nuremberg"),
+    "paris": ("FR", "Paris"),
+    "montreal": ("CA", "Montreal"),
+    "warsaw": ("PL", "Warsaw"),
+}
+
+#: OpenVPN page (no CAPTCHA, unlike the WireGuard page) and its download API.
+VPNBOOK_PAGE_URL = "https://www.vpnbook.com/freevpn/openvpn"
+VPNBOOK_OVPN_URL = (
+    "https://www.vpnbook.com/api/openvpn?hostname={hostname}&protocol={protocol}&ip={ip}"
+)
+VPNBOOK_USERNAME = "vpnbook"
+#: ``(protocol key, port, proto)`` endpoints emitted per server.  TCP 443 is
+#: VPNBook's own first recommendation; UDP 25000 is the fast UDP option.
+VPNBOOK_PROTOCOLS: Tuple[Tuple[str, int, str], ...] = (
+    ("tcp443", 443, "tcp"),
+    ("udp25000", 25000, "udp"),
+)
 
 Fetcher = Callable[[str, float], str]
 
@@ -812,7 +846,7 @@ class CoopVpnProvider(VpnProvider):
 
     id = "coopvpn"
     name = "CoopVPN"
-    description = "CoopVPN anonymous cert-only OpenVPN (NL, DE, FR, US, PL)"
+    description = "CoopVPN anonymous cert-only OpenVPN (US Ashburn/New York, NL, DE, FR, PL)"
     requires_auth = False
 
     _ENDPOINT_PREF = {
@@ -902,17 +936,11 @@ class CoopVpnProvider(VpnProvider):
         results: List[VpnServer] = []
         for (ip, port, proto), gw in ordered:
             loc_key = str(gw.get("location") or "").strip()
-            loc_meta = (
-                locations.get(loc_key)
-                if isinstance(locations.get(loc_key), dict)
-                else {}
-            )
-            code = str(loc_meta.get("country_code") or "").strip().upper()
+            code, city = self._resolve_location(loc_key, locations)
             if not code:
                 continue
             if wanted and code != wanted:
                 continue
-            city = str(loc_meta.get("display_name") or loc_meta.get("label") or loc_key).strip()
             host = str(gw.get("host") or ip).strip()
             cname = geo.country_name(code)
             server_id = f"coopvpn:{ip}:{port}:{proto}"
@@ -943,6 +971,50 @@ class CoopVpnProvider(VpnProvider):
                 )
             )
         return results
+
+    @staticmethod
+    def _resolve_location(
+        loc_key: str, locations: Dict[str, Any]
+    ) -> Tuple[str, str]:
+        """Map a gateway ``location`` to ``(country_code, city)``; ``("", "")`` if unknown.
+
+        ``/api/5/gateways`` can list healthy gateways whose location is absent
+        from ``/api/5/service`` (live example: ``"New York"``), so after the
+        exact and case-insensitive lookups fall back to known LEAP city names
+        and finally to the key itself read as a country.
+        """
+        if not loc_key:
+            return "", ""
+        folded = " ".join(loc_key.replace("_", " ").replace("-", " ").split()).lower()
+        candidates: List[Dict[str, Any]] = []
+        exact = locations.get(loc_key)
+        if isinstance(exact, dict):
+            candidates.append(exact)
+        for key, meta in locations.items():
+            if not isinstance(meta, dict) or meta is exact:
+                continue
+            names = (key, meta.get("label"), meta.get("display_name"))
+            if any(
+                " ".join(str(n or "").replace("_", " ").replace("-", " ").split()).lower()
+                == folded
+                for n in names
+            ):
+                candidates.append(meta)
+        for meta in candidates:
+            code = str(meta.get("country_code") or "").strip().upper()
+            if code:
+                city = str(meta.get("display_name") or meta.get("label") or loc_key).strip()
+                return code, city
+        if folded in COOPVPN_LOCATION_FALLBACKS:
+            return COOPVPN_LOCATION_FALLBACKS[folded]
+        try:
+            code = geo.normalize_country(loc_key)
+        except ValueError:
+            return "", ""
+        # Only trust a real country: "ny" would otherwise pass through as "NY".
+        if code in geo.SUPPORTED_COUNTRIES:
+            return code, ""
+        return "", ""
 
     def _load_or_fetch_creds(
         self, timeout: float, use_cache: bool
@@ -996,11 +1068,311 @@ class CoopVpnProvider(VpnProvider):
         return resolve
 
 
+_VPNBOOK_HOST_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.vpnbook\.com$")
+_VPNBOOK_RSC_CHUNK_RE = re.compile(
+    r'self\.__next_f\.push\(\[\s*1\s*,\s*"((?:[^"\\]|\\.)*)"\s*\]\)', re.DOTALL
+)
+_VPNBOOK_SERVER_OBJ_RE = re.compile(r'\{[^{}]*"hostname"\s*:\s*"[^"]*"[^{}]*\}')
+_VPNBOOK_TABLE_ROW_RE = re.compile(
+    r"<th[^>]*>\s*([A-Za-z0-9.-]+\.vpnbook\.com)\s*</th>\s*<td[^>]*>\s*([^<]+?)\s*</td>",
+    re.IGNORECASE,
+)
+_VPNBOOK_ANY_HOST_RE = re.compile(r"\b([a-z]{2,3}\d+\.vpnbook\.com)\b", re.IGNORECASE)
+_VPNBOOK_SECRET = r"[^\s<>\"'\\]{3,64}"
+_VPNBOOK_HTML_PASSWORD_RE = re.compile(
+    rf">\s*Password\s*</label>.{{0,600}}?<code[^>]*>\s*({_VPNBOOK_SECRET})\s*</code>",
+    re.IGNORECASE | re.DOTALL,
+)
+_VPNBOOK_HTML_USERNAME_RE = re.compile(
+    rf">\s*Username\s*</label>.{{0,600}}?<code[^>]*>\s*({_VPNBOOK_SECRET})\s*</code>",
+    re.IGNORECASE | re.DOTALL,
+)
+_VPNBOOK_RSC_TEXT_RE = re.compile(rf'"text"\s*:\s*"({_VPNBOOK_SECRET})"\s*\}}')
+_VPNBOOK_FAQ_PASSWORD_RE = re.compile(
+    r"Username:\s*vpnbook\.?\s+Password:\s*([A-Za-z0-9!@#$%^&*_+=-]{3,64})",
+    re.IGNORECASE,
+)
+_VPNBOOK_DEV_RE = re.compile(r"^([ \t]*dev[ \t]+)tun\d+[ \t]*$", re.MULTILINE)
+
+
+def _vpnbook_payloads(text: str) -> List[str]:
+    """The page plus its Next.js RSC stream decoded from ``__next_f.push`` chunks.
+
+    The RSC payload carries the server list as JSON inside JS string literals,
+    so its quotes arrive escaped (``\\"hostname\\"``).  A plain ``\\"`` -> ``"``
+    copy is kept as a last resort in case the chunk wrapper changes shape.
+    """
+    payloads = [text]
+    decoded: List[str] = []
+    for chunk in _VPNBOOK_RSC_CHUNK_RE.findall(text):
+        try:
+            decoded.append(json.loads(f'"{chunk}"'))
+        except ValueError:
+            continue
+    if decoded:
+        payloads.append("".join(decoded))
+    if '\\"' in text:
+        payloads.append(text.replace('\\"', '"'))
+    return payloads
+
+
+def _vpnbook_country(value: Any) -> str:
+    """ISO code for a VPNBook country code/name, '' when unknown."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        code = geo.normalize_country(raw)
+    except ValueError:
+        return ""
+    return code if code in geo.SUPPORTED_COUNTRIES else ""
+
+
+def _vpnbook_host_country(hostname: str) -> str:
+    """Country from a ``us16.vpnbook.com``-style host prefix ('uk' -> 'GB')."""
+    match = re.match(r"^([a-z]+)\d", hostname)
+    return _vpnbook_country(match.group(1)) if match else ""
+
+
+def _vpnbook_ipv4(value: Any) -> str:
+    raw = str(value or "").strip()
+    try:
+        return str(ipaddress.IPv4Address(raw))
+    except ValueError:
+        return ""
+
+
+def parse_vpnbook_servers(text: str) -> List[Dict[str, str]]:
+    """Servers listed on the VPNBook OpenVPN page, in page order.
+
+    Reads the embedded JSON objects (``hostname``, ``ipAddress``,
+    ``countryCode``, ``countryName``, ``name``) first and falls back to the
+    rendered server table, then to bare ``xx123.vpnbook.com`` mentions.  Only
+    ``*.vpnbook.com`` hosts are accepted.  Each row is a dict with ``hostname``,
+    ``ip`` (may be ''), ``country_code``, ``country_name`` and ``name``.
+    """
+    found: Dict[str, Dict[str, str]] = {}
+
+    def _add(hostname: str, ip: str, code: str, cname: str, name: str) -> None:
+        host = hostname.strip().lower()
+        if not _VPNBOOK_HOST_RE.match(host):
+            return
+        code = code or _vpnbook_host_country(host)
+        if not code:
+            return
+        row = found.get(host)
+        if row is None:
+            found[host] = {
+                "hostname": host,
+                "ip": ip,
+                "country_code": code,
+                "country_name": cname or geo.country_name(code),
+                "name": name,
+            }
+        elif ip and not row["ip"]:
+            row["ip"] = ip
+
+    for payload in _vpnbook_payloads(text):
+        for raw in _VPNBOOK_SERVER_OBJ_RE.findall(payload):
+            try:
+                obj = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            cname = str(obj.get("countryName") or "").strip()
+            _add(
+                str(obj.get("hostname") or ""),
+                _vpnbook_ipv4(obj.get("ipAddress")),
+                _vpnbook_country(obj.get("countryCode")) or _vpnbook_country(cname),
+                cname,
+                str(obj.get("name") or "").strip(),
+            )
+        if found:
+            return list(found.values())
+
+    for host, location in _VPNBOOK_TABLE_ROW_RE.findall(text):
+        location = html.unescape(location).strip()
+        _add(host, "", _vpnbook_country(location), location, "")
+    if not found:
+        for host in _VPNBOOK_ANY_HOST_RE.findall(text):
+            _add(host, "", "", "", "")
+    return list(found.values())
+
+
+def parse_vpnbook_credentials(text: str) -> Tuple[str, str]:
+    """``(username, password)`` from the VPNBook page; password '' if absent.
+
+    Tries the rendered ``Password`` ``<code>`` block, then the RSC copy-button
+    ``{"text": ...}`` value closest before ``Last updated``, then the FAQ's
+    ``Username: vpnbook. Password: ...`` sentence.
+    """
+    username = VPNBOOK_USERNAME
+    match = _VPNBOOK_HTML_USERNAME_RE.search(text)
+    if match:
+        username = html.unescape(match.group(1)).strip() or VPNBOOK_USERNAME
+
+    match = _VPNBOOK_HTML_PASSWORD_RE.search(text)
+    if match:
+        password = html.unescape(match.group(1)).strip()
+        if password and password != username:
+            return username, password
+
+    for payload in _vpnbook_payloads(text)[1:]:
+        cut = payload.find("Last updated")
+        if cut < 0:
+            continue
+        window = payload[max(0, cut - 2000):cut]
+        values = [v for v in _VPNBOOK_RSC_TEXT_RE.findall(window) if v != username]
+        if values:
+            return username, values[-1]
+
+    for payload in _vpnbook_payloads(text):
+        match = _VPNBOOK_FAQ_PASSWORD_RE.search(payload)
+        if match:
+            return username, match.group(1)
+    return username, ""
+
+
+def normalize_vpnbook_ovpn(config: str) -> str:
+    """Normalize a downloaded profile: ``dev tun1``/``dev tun2`` -> ``dev tun``.
+
+    VPNBook pins numbered tun devices, which macOS utun and the Linux gateway
+    (which names its own device) both reject or ignore.
+    """
+    normalized = config.replace("\r\n", "\n").replace("\r", "\n")
+    return _VPNBOOK_DEV_RE.sub(r"\1tun", normalized)
+
+
+class VpnBookProvider(VpnProvider):
+    """VPNBook free OpenVPN servers with the public rotating ``vpnbook`` login."""
+
+    id = "vpnbook"
+    name = "VPNBook"
+    description = "VPNBook free OpenVPN (public rotating login; US, CA, GB, DE, FR)"
+    requires_auth = False
+
+    def fetch_servers(
+        self,
+        country: Optional[str] = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        use_cache: bool = True,
+    ) -> List[VpnServer]:
+        wanted = (
+            geo.normalize_country(country)
+            if country is not None and str(country).strip()
+            else None
+        )
+
+        def _validate_page(text: str) -> None:
+            if not parse_vpnbook_servers(text):
+                raise VpnProviderError("VPNBook page listed no OpenVPN servers")
+            if not parse_vpnbook_credentials(text)[1]:
+                raise VpnProviderError("VPNBook page did not show the current password")
+
+        page = self._fetch_text_cached(
+            VPNBOOK_PAGE_URL,
+            "vpnbook_page.html",
+            METADATA_CACHE_TTL,
+            timeout,
+            use_cache,
+            validate=_validate_page,
+        )
+        rows = parse_vpnbook_servers(page)
+        username, password = parse_vpnbook_credentials(page)
+        if not rows:
+            raise VpnProviderError("VPNBook page listed no OpenVPN servers")
+        if not password:
+            raise VpnProviderError("VPNBook page did not show the current password")
+
+        results: List[VpnServer] = []
+        for row in rows:
+            code = row["country_code"]
+            if wanted and code != wanted:
+                continue
+            host = row["hostname"]
+            ip = row["ip"]
+            for proto_key, port, proto in VPNBOOK_PROTOCOLS:
+                results.append(
+                    VpnServer(
+                        id=f"vpnbook:{host}:{port}:{proto}",
+                        provider=self.id,
+                        provider_name=self.name,
+                        hostname=host,
+                        ip=ip or host,
+                        port=port,
+                        proto=proto,
+                        country_code=code,
+                        country_name=row["country_name"] or geo.country_name(code),
+                        city="",
+                        score=0,
+                        ping_ms=0,
+                        speed_mbps=0.0,
+                        sessions=0,
+                        uptime=0,
+                        config_ovpn="",
+                        username=username,
+                        password=password,
+                        mergeable=True,
+                        _config_resolver=self._make_resolver(
+                            host, proto_key, ip, use_cache=use_cache
+                        ),
+                    )
+                )
+        return results
+
+    @staticmethod
+    def ovpn_url(hostname: str, proto_key: str, ip: str = "") -> str:
+        url = VPNBOOK_OVPN_URL.format(
+            hostname=urllib.parse.quote(hostname, safe=".-"),
+            protocol=urllib.parse.quote(proto_key, safe=""),
+            ip=urllib.parse.quote(ip, safe="."),
+        )
+        # Without ``ip`` the API writes the hostname into ``remote``.
+        return url if ip else url[: -len("&ip=")]
+
+    def _make_resolver(
+        self, hostname: str, proto_key: str, ip: str, *, use_cache: bool
+    ) -> Callable[[float], str]:
+        url = self.ovpn_url(hostname, proto_key, ip)
+        label = f"{hostname} {proto_key}"
+
+        def _validate(text: str) -> None:
+            if "<ca>" not in text or not re.search(r"(?m)^\s*remote\s", text):
+                raise VpnProviderError(f"VPNBook {label} returned no OpenVPN profile")
+
+        def resolve(timeout: float = DEFAULT_TIMEOUT) -> str:
+            builtin = self._fetcher is _default_fetch
+            try:
+                # Kept off the provider breaker and ``last_fetch``: one missing
+                # profile must not mark the server list as failing.
+                result = provider_cache.fetch_cached(
+                    cache_dir=self.cache_dir,
+                    name=f"vpnbook_{hostname}_{proto_key}.ovpn",
+                    urls=[url],
+                    ttl=METADATA_CACHE_TTL,
+                    timeout=timeout,
+                    use_cache=use_cache,
+                    fetcher=None if builtin else self._fetcher,
+                    validate=_validate,
+                    # The profile embeds VPNBook's (shared) client key.
+                    mode=0o600,
+                )
+            except VpnProviderError:
+                raise
+            except Exception as exc:
+                raise VpnProviderError(f"VPNBook {label}: {exc}") from exc
+            return normalize_vpnbook_ovpn(result.text)
+
+        return resolve
+
+
 PROVIDERS: Dict[str, VpnProvider] = {
     "vpngate": VpnGateProvider(),
     "vpngate-mirror": VpnGateMirrorProvider(),
     "riseup": RiseupProvider(),
     "coopvpn": CoopVpnProvider(),
+    "vpnbook": VpnBookProvider(),
 }
 
 

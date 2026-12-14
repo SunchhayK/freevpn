@@ -650,6 +650,73 @@ class TestDirectOvpn(unittest.TestCase):
             self.assertFalse(missing["ok"])
 
 
+def make_vpnbook_server(ip: str, port: int = 443, proto: str = "tcp", password: str = "94ewr2x"):
+    config = (
+        "client\ndev tun\n"
+        f"proto {proto}\nremote {ip} {port}\n"
+        "auth-user-pass\ncipher AES-256-GCM\nauth SHA256\n"
+        "data-ciphers AES-256-GCM:AES-128-GCM\n"
+        f"<ca>\n{SAMPLE_CA}\n</ca>\n<cert>\n{SAMPLE_CERT}\n</cert>\n<key>\n{SAMPLE_KEY}\n</key>\n"
+    )
+    return vpn_providers.VpnServer(
+        id=f"vpnbook:{ip}:{port}:{proto}",
+        provider="vpnbook",
+        provider_name="VPNBook",
+        hostname="us16.vpnbook.com",
+        ip=ip,
+        port=port,
+        proto=proto,
+        country_code="US",
+        country_name="United States",
+        username="vpnbook",
+        password=password,
+        config_ovpn=config,
+    )
+
+
+class TestVpnBookGatewayProfiles(unittest.TestCase):
+    def test_build_profile_keeps_modern_ciphers_and_writes_creds(self):
+        servers = [
+            make_vpnbook_server("147.135.15.16", 443, "tcp"),
+            make_vpnbook_server("147.135.15.16", 25000, "udp"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            primary, requires_auth = gw._build_profile(servers)
+            self.assertEqual(primary.provider, "vpnbook")
+            self.assertTrue(requires_auth)
+            lines = gw.profile_file.read_text("utf-8").splitlines()
+            self.assertIn("remote 147.135.15.16 443 tcp", lines)
+            self.assertIn("remote 147.135.15.16 25000 udp", lines)
+            self.assertIn("cipher AES-256-GCM", lines)
+            self.assertIn("auth SHA256", lines)
+            self.assertIn("data-ciphers AES-256-GCM:AES-128-GCM", lines)
+            for legacy in ("cipher AES-128-CBC", "auth SHA1", "data-ciphers AES-128-CBC", "tun-mtu 1400"):
+                self.assertNotIn(legacy, lines)
+            self.assertEqual(gw.creds_file.read_text("utf-8"), "vpnbook\n94ewr2x\n")
+            self.assertEqual(stat.S_IMODE(gw.creds_file.stat().st_mode), 0o600)
+
+    def test_direct_ovpn_requires_vpnbook_login(self):
+        servers = [
+            make_vpnbook_server("147.135.15.16", 443, "tcp"),
+            make_vpnbook_server("147.135.37.178", 443, "tcp"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(servers, {})):
+                res = gw.render_direct_ovpn(country="US", provider="vpnbook")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["provider"], "vpnbook")
+            self.assertTrue(res["requires_login"])
+            self.assertEqual((res["username"], res["password"]), ("vpnbook", "94ewr2x"))
+            lines = res["config"].splitlines()
+            self.assertIn("auth-user-pass", lines)
+            self.assertIn("cipher AES-256-GCM", lines)
+            self.assertIn("data-ciphers AES-256-GCM:AES-128-GCM", lines)
+            self.assertNotIn("data-ciphers AES-256-GCM:AES-128-GCM:AES-128-CBC", lines)
+            self.assertEqual(res["remotes"], 2)
+
+
 class TestFailoverAndAsync(unittest.TestCase):
     def test_order_candidates_and_diverse_batches(self):
         with tempfile.TemporaryDirectory() as tmp:

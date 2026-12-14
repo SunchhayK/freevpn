@@ -4,6 +4,7 @@
     "vpngate-mirror": "VPNGate Mirror",
     riseup: "RiseupVPN",
     coopvpn: "CoopVPN",
+    vpnbook: "VPNBook",
   };
   const POLL_IDLE_MS = 2500;
   const POLL_BUSY_MS = 1000;

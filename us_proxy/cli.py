@@ -2011,7 +2011,7 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_list.add_argument(
         "--provider",
         default=None,
-        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn, or auto)",
+        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn, vpnbook, or auto)",
     )
     vpn_list.add_argument(
         "--probe",
@@ -2042,7 +2042,7 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_start.add_argument(
         "--provider",
         default=None,
-        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn), or auto for the fastest",
+        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn, vpnbook), or auto for the fastest",
     )
     vpn_start.add_argument(
         "--server-id",
@@ -2103,7 +2103,7 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_rotate.add_argument(
         "--provider",
         default=None,
-        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn), or auto for the fastest",
+        help="provider id (vpngate, vpngate-mirror, riseup, coopvpn, vpnbook), or auto for the fastest",
     )
     vpn_rotate.add_argument(
         "--no-killswitch",
@@ -2122,7 +2122,7 @@ def build_parser() -> argparse.ArgumentParser:
     vpn_countries.add_argument(
         "--provider",
         default=None,
-        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn, or auto)",
+        help="filter to one provider id (vpngate, vpngate-mirror, riseup, coopvpn, vpnbook, or auto)",
     )
     vpn_countries.add_argument(
         "--probe",

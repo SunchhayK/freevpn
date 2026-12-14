@@ -1309,3 +1309,317 @@ class TestAutoLatencyBackend(unittest.TestCase):
             self.assertIn("pfctl failed", res["error"])
             self.assertEqual(len(launches), 1)
             self.assertEqual(res.get("bad_servers", []), [])
+
+
+VPNBOOK_SERVERS = [
+    {"id": "us16", "name": "US Server 1", "hostname": "us16.vpnbook.com",
+     "ipAddress": "147.135.15.16", "countryCode": "US", "countryName": "United States"},
+    {"id": "ca149", "name": "Canada Server 1", "hostname": "ca149.vpnbook.com",
+     "ipAddress": "144.217.253.149", "countryCode": "CA", "countryName": "Canada"},
+    {"id": "uk205", "name": "UK Server 1", "hostname": "uk205.vpnbook.com",
+     "ipAddress": "145.239.252.205", "countryCode": "GB", "countryName": "United Kingdom"},
+    # Not a vpnbook.com host: must never reach the download API or a remote line.
+    {"id": "evil", "name": "Evil", "hostname": "evil.example.com",
+     "ipAddress": "6.6.6.6", "countryCode": "US", "countryName": "United States"},
+]
+
+
+def _vpnbook_rsc_page(password: str = "94ewr2x") -> str:
+    """Mimic the live page: server JSON and copy-button password in RSC chunks."""
+    rsc = (
+        '5:["$","div",null,{"servers":' + json.dumps(VPNBOOK_SERVERS, separators=(",", ":"))
+        + ',"protocols":{"tcp443":{"name":"TCP 443"},"udp25000":{"name":"UDP 25000"}}}]\n'
+        '6:[["$","code",null,{"children":"vpnbook"}],["$","$L1f",null,{"text":"vpnbook"}],'
+        f'["$","code",null,{{"children":"{password}"}}],["$","$L1f",null,{{"text":"{password}"}}],'
+        '["$","p",null,{"children":"Last updated: Dec 8, 2026"}]]\n'
+    )
+    chunk = json.dumps(rsc)  # a JS string literal, as Next.js emits it
+    return (
+        "<html><body><h1>Free OpenVPN</h1>"
+        f"<script>self.__next_f.push([1,{chunk}])</script>"
+        "</body></html>"
+    )
+
+
+def _vpnbook_html_page(password: str = "94ewr2x") -> str:
+    """Rendered HTML only (no RSC JSON): table rows and the Password <code> block."""
+    return (
+        '<div><label class="text-xs">Username</label><div><code class="font-mono">vpnbook</code>'
+        '<button>Copy</button></div></div>'
+        '<div><label class="text-xs">Password</label><div class="mt-1"><code class="font-mono">'
+        f"{password}</code><button>Copy</button></div></div>"
+        "<p>Last updated: Dec 8, 2026</p>"
+        "<table><tbody>"
+        '<tr><th scope="row" class="px-4">us16.vpnbook.com</th><td class="px-4">United States</td></tr>'
+        '<tr><th scope="row" class="px-4">de20.vpnbook.com</th><td class="px-4">Germany</td></tr>'
+        '<tr><th scope="row" class="px-4">uk68.vpnbook.com</th><td class="px-4">United Kingdom</td></tr>'
+        "</tbody></table>"
+    )
+
+
+def _vpnbook_ovpn(ip: str, port: int, proto: str, dev: str = "tun1") -> str:
+    return (
+        "client\n"
+        f"dev {dev}\n"
+        f"proto {proto}\n"
+        f"remote {ip} {port}\n"
+        "auth-user-pass\n"
+        "cipher AES-256-GCM\n"
+        "auth SHA256\n"
+        "data-ciphers AES-256-GCM:AES-128-GCM\n"
+        "redirect-gateway\n"
+        f"<ca>\n{SAMPLE_CA}\n</ca>\n"
+        f"<cert>\n{SAMPLE_CERT}\n</cert>\n"
+        f"<key>\n{SAMPLE_PKCS8_KEY}\n</key>\n"
+    )
+
+
+class TestVpnBookProvider(unittest.TestCase):
+    def _fetcher(self, page, calls):
+        def fetcher(url, timeout):
+            calls.append(url)
+            if url == vpn_providers.VPNBOOK_PAGE_URL:
+                return page
+            if url.startswith("https://www.vpnbook.com/api/openvpn?"):
+                query = dict(p.split("=", 1) for p in url.split("?", 1)[1].split("&"))
+                port, proto = (443, "tcp") if query["protocol"] == "tcp443" else (25000, "udp")
+                dev = "tun1" if proto == "tcp" else "tun2"
+                return _vpnbook_ovpn(query.get("ip") or query["hostname"], port, proto, dev)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        return fetcher
+
+    def test_registered_and_exported(self):
+        self.assertIsInstance(vpn_providers.PROVIDERS["vpnbook"], vpn_providers.VpnBookProvider)
+        for name in ("VpnBookProvider", "VPNBOOK_PAGE_URL", "VPNBOOK_OVPN_URL"):
+            self.assertIn(name, vpn_providers.__all__)
+        self.assertEqual(vpn_providers.VPNBOOK_PAGE_URL, "https://www.vpnbook.com/freevpn/openvpn")
+        prov = vpn_providers.VpnBookProvider()
+        self.assertFalse(prov.requires_auth)
+        self.assertEqual(prov.name, "VPNBook")
+
+        from us_proxy import scoring
+        from us_proxy.commands import reputation_cmd
+
+        self.assertEqual(scoring.PROVIDER_PRIORS["vpnbook"], 0.7)
+        self.assertEqual(reputation_cmd.PROVIDER_CACHE_FILES["vpnbook"], ("vpnbook_page.html",))
+
+    def test_parses_rsc_json_servers_and_password(self):
+        page = _vpnbook_rsc_page()
+        rows = vpn_providers.parse_vpnbook_servers(page)
+        self.assertEqual(
+            [(r["hostname"], r["ip"], r["country_code"]) for r in rows],
+            [
+                ("us16.vpnbook.com", "147.135.15.16", "US"),
+                ("ca149.vpnbook.com", "144.217.253.149", "CA"),
+                ("uk205.vpnbook.com", "145.239.252.205", "GB"),
+            ],
+        )
+        self.assertEqual(rows[0]["name"], "US Server 1")
+        self.assertEqual(vpn_providers.parse_vpnbook_credentials(page), ("vpnbook", "94ewr2x"))
+
+    def test_html_fallback_parses_table_and_code_block(self):
+        page = _vpnbook_html_page(password="Zq7&amp;x1")
+        rows = vpn_providers.parse_vpnbook_servers(page)
+        self.assertEqual(
+            [(r["hostname"], r["ip"], r["country_code"], r["country_name"]) for r in rows],
+            [
+                ("us16.vpnbook.com", "", "US", "United States"),
+                ("de20.vpnbook.com", "", "DE", "Germany"),
+                ("uk68.vpnbook.com", "", "GB", "United Kingdom"),
+            ],
+        )
+        self.assertEqual(vpn_providers.parse_vpnbook_credentials(page), ("vpnbook", "Zq7&x1"))
+
+    def test_bare_hostname_and_faq_password_fallbacks(self):
+        page = (
+            "<p>Any of these: us178.vpnbook.com, fr231.vpnbook.com, uk205.vpnbook.com.</p>"
+            "<p>Username: vpnbook. Password: s3cr3t. The same login works everywhere.</p>"
+        )
+        rows = vpn_providers.parse_vpnbook_servers(page)
+        self.assertEqual(
+            [(r["hostname"], r["country_code"]) for r in rows],
+            [("us178.vpnbook.com", "US"), ("fr231.vpnbook.com", "FR"), ("uk205.vpnbook.com", "GB")],
+        )
+        self.assertEqual(vpn_providers.parse_vpnbook_credentials(page)[1], "s3cr3t")
+        self.assertEqual(vpn_providers.parse_vpnbook_credentials("<p>nothing</p>"), ("vpnbook", ""))
+
+    def test_fetch_servers_two_endpoints_per_server_and_country_filter(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.VpnBookProvider(cache_dir=tmp, fetcher=self._fetcher(_vpnbook_rsc_page(), calls))
+            servers = prov.fetch_servers()
+            self.assertEqual(calls, [vpn_providers.VPNBOOK_PAGE_URL])
+            self.assertEqual(len(servers), 6)
+            self.assertEqual(
+                [(s.hostname, s.port, s.proto) for s in servers[:2]],
+                [("us16.vpnbook.com", 443, "tcp"), ("us16.vpnbook.com", 25000, "udp")],
+            )
+            self.assertNotIn("evil.example.com", {s.hostname for s in servers})
+            first = servers[0]
+            self.assertEqual(first.id, "vpnbook:us16.vpnbook.com:443:tcp")
+            self.assertEqual((first.provider, first.provider_name), ("vpnbook", "VPNBook"))
+            self.assertEqual((first.ip, first.country_code, first.country_name),
+                             ("147.135.15.16", "US", "United States"))
+            self.assertEqual((first.username, first.password), ("vpnbook", "94ewr2x"))
+            self.assertTrue(first.mergeable)
+            self.assertEqual(first.config_ovpn, "")
+
+            gb = prov.fetch_servers(country="uk")
+            self.assertEqual({s.hostname for s in gb}, {"uk205.vpnbook.com"})
+            self.assertEqual(len(gb), 2)
+            self.assertEqual(prov.fetch_servers(country="JP"), [])
+            # The page is cached: no second page download.
+            self.assertEqual(calls.count(vpn_providers.VPNBOOK_PAGE_URL), 1)
+
+    def test_lazy_ovpn_resolution_normalizes_dev_and_caches(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.VpnBookProvider(cache_dir=tmp, fetcher=self._fetcher(_vpnbook_rsc_page(), calls))
+            tcp, udp = prov.fetch_servers(country="US")
+            cfg = tcp.resolve_config()
+            self.assertEqual(
+                calls[-1],
+                "https://www.vpnbook.com/api/openvpn?hostname=us16.vpnbook.com&protocol=tcp443&ip=147.135.15.16",
+            )
+            lines = cfg.splitlines()
+            self.assertIn("dev tun", lines)
+            self.assertNotIn("dev tun1", lines)
+            self.assertIn("remote 147.135.15.16 443", lines)
+            self.assertIn("cipher AES-256-GCM", lines)
+            self.assertIn("<key>", lines)
+            self.assertEqual((tcp.port, tcp.proto), (443, "tcp"))
+
+            udp_cfg = udp.resolve_config()
+            self.assertIn("protocol=udp25000", calls[-1])
+            self.assertIn("dev tun\n", udp_cfg)
+            self.assertNotIn("tun2", udp_cfg)
+
+            cached = Path(tmp) / "vpnbook_us16.vpnbook.com_tcp443.ovpn"
+            self.assertEqual(cached.stat().st_mode & 0o777, 0o600)
+            # A fresh server object reuses the cached profile.
+            before = len(calls)
+            again = prov.fetch_servers(country="US")[0]
+            self.assertEqual(again.resolve_config(), cfg)
+            self.assertEqual(len(calls), before)
+
+    def test_ovpn_url_without_ip_and_normalizer(self):
+        self.assertEqual(
+            vpn_providers.VpnBookProvider.ovpn_url("de20.vpnbook.com", "udp25000"),
+            "https://www.vpnbook.com/api/openvpn?hostname=de20.vpnbook.com&protocol=udp25000",
+        )
+        self.assertEqual(
+            vpn_providers.normalize_vpnbook_ovpn("client\r\ndev tun12\r\n  dev   tun3  \ndev tap0\n"),
+            "client\ndev tun\n  dev   tun\ndev tap0\n",
+        )
+
+    def test_html_fallback_servers_use_hostname_as_remote(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.VpnBookProvider(cache_dir=tmp, fetcher=self._fetcher(_vpnbook_html_page(), calls))
+            de = prov.fetch_servers(country="DE")
+            self.assertEqual([s.ip for s in de], ["de20.vpnbook.com", "de20.vpnbook.com"])
+            cfg = de[0].resolve_config()
+            self.assertTrue(calls[-1].endswith("hostname=de20.vpnbook.com&protocol=tcp443"))
+            self.assertIn("remote de20.vpnbook.com 443", cfg)
+
+    def test_errors_when_page_lacks_servers_password_or_profile(self):
+        cases = {
+            "no servers": "<p>Username: vpnbook. Password: abc123.</p>",
+            "no password": _vpnbook_html_page().replace("94ewr2x", ""),
+        }
+        for label, page in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                prov = vpn_providers.VpnBookProvider(cache_dir=tmp, fetcher=lambda url, t, p=page: p)
+                with self.assertRaises(vpn_providers.VpnProviderError):
+                    prov.fetch_servers()
+
+        def fetcher(url, timeout):
+            if url == vpn_providers.VPNBOOK_PAGE_URL:
+                return _vpnbook_rsc_page()
+            return "<!doctype html><p>Server error</p>"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.VpnBookProvider(cache_dir=tmp, fetcher=fetcher)
+            server = prov.fetch_servers(country="CA")[0]
+            with self.assertRaises(vpn_providers.VpnProviderError):
+                server.resolve_config()
+
+    def test_backend_profile_keeps_modern_ciphers_and_writes_credentials(self):
+        calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.VpnBookProvider(cache_dir=tmp, fetcher=self._fetcher(_vpnbook_rsc_page(), calls))
+            servers = prov.fetch_servers(country="US")
+            backend = vpn_backend.VpnBackend(state_dir=Path(tmp) / "state", country="US")
+            text = backend.build_profile(servers, Path(tmp) / "p.ovpn", allow_cert_filter=True).read_text("utf-8")
+            lines = text.splitlines()
+            self.assertEqual(len(backend.usable_candidates), 2)
+            self.assertIn("remote 147.135.15.16 443 tcp", lines)
+            self.assertIn("remote 147.135.15.16 25000 udp", lines)
+            self.assertIn("cipher AES-256-GCM", lines)
+            self.assertIn("auth SHA256", lines)
+            self.assertIn("data-ciphers AES-256-GCM:AES-128-GCM", lines)
+            self.assertNotIn("AES-128-CBC", text)
+            self.assertNotIn("auth SHA1", lines)
+            self.assertNotIn("redirect-gateway", lines)
+            self.assertIn("dev tun", lines)
+            self.assertTrue(any(ln.startswith("auth-user-pass ") for ln in lines))
+            self.assertTrue(backend._last_requires_auth)
+
+
+class TestCoopVpnLocationFallback(unittest.TestCase):
+    def test_new_york_gateways_survive_missing_service_location(self):
+        svc_payload = json.dumps(
+            {
+                "locations": {
+                    "ashburn": {"country_code": "US", "display_name": "Ashburn", "label": "ashburn"},
+                    "paris": {"country_code": "FR", "display_name": "Paris", "label": "paris"},
+                },
+                "openvpn_configuration": {"auth": "SHA512", "cipher": "AES-256-GCM"},
+            }
+        )
+
+        def gw(location, ip, port=1194, transport="udp"):
+            return {"type": "openvpn", "healthy": True, "overloaded": False, "location": location,
+                    "ip_addr": ip, "host": ip, "port": port, "transport": transport, "load": 0}
+
+        gw_payload = json.dumps(
+            [
+                gw("New York", "135.136.46.6"),
+                gw("New York", "135.136.46.6", 80, "tcp"),
+                gw("ashburn", "5.161.24.30"),
+                gw("Paris", "51.159.77.59"),  # case differs from the service key
+                gw("Montreal", "192.0.2.10"),  # absent from service, in fallback table
+                gw("Germany", "192.0.2.11"),  # country name read via geo
+                gw("ny", "192.0.2.12"),  # 2-letter junk must not become country "NY"
+                gw("Atlantis", "192.0.2.13"),  # unknown: dropped
+            ]
+        )
+
+        def fetcher(url, timeout):
+            if url == vpn_providers.COOPVPN_SERVICE_URL:
+                return svc_payload
+            if url == vpn_providers.COOPVPN_GATEWAYS_URL:
+                return gw_payload
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.CoopVpnProvider(cache_dir=tmp, fetcher=fetcher)
+            servers = prov.fetch_servers()
+            by_ip = {}
+            for s in servers:
+                by_ip.setdefault(s.ip, set()).add((s.country_code, s.city))
+            self.assertEqual(by_ip["135.136.46.6"], {("US", "New York")})
+            self.assertEqual(by_ip["5.161.24.30"], {("US", "Ashburn")})
+            self.assertEqual(by_ip["51.159.77.59"], {("FR", "Paris")})
+            self.assertEqual(by_ip["192.0.2.10"], {("CA", "Montreal")})
+            self.assertEqual(by_ip["192.0.2.11"], {("DE", "")})
+            self.assertNotIn("192.0.2.12", by_ip)
+            self.assertNotIn("192.0.2.13", by_ip)
+
+            us = prov.fetch_servers(country="US")
+            self.assertEqual(
+                sorted({(s.ip, s.port, s.proto) for s in us}),
+                [("135.136.46.6", 80, "tcp"), ("135.136.46.6", 1194, "udp"), ("5.161.24.30", 1194, "udp")],
+            )
+            self.assertIn("New York", prov.description)

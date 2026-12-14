@@ -4,7 +4,7 @@ Designed to run inside a Docker container with ``NET_ADMIN`` and ``/dev/net/tun`
 - Terminates a persistent WireGuard tunnel (``wg0``, ``10.66.66.1/24``) for iPhone
   or other clients so the phone connects once with Apple's signed WireGuard app.
 - Routes forwarded WireGuard traffic out through whichever free OpenVPN provider
-  (``vpngate``, ``vpngate-mirror``, ``riseup``, ``coopvpn``) is currently active
+  (``vpngate``, ``vpngate-mirror``, ``riseup``, ``coopvpn``, ``vpnbook``) is currently active
   on ``tun0``, with an ``iptables`` kill switch and TCP MSS clamping.
 - Keeps inbound WireGuard and web UI traffic on ``eth0`` via a dedicated Linux
   policy-routing table so switching OpenVPN countries never cuts off control.
@@ -2389,6 +2389,7 @@ class LinuxVpnGateway:
         never prompts for a login. VPNGate profiles use a bare
         ``auth-user-pass`` (OpenVPN 3 rejects inline ``<auth-user-pass>``) and
         report the public ``vpn``/``vpn`` login for the user to save once.
+        VPNBook works the same way with its current rotating ``vpnbook`` login.
         """
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
