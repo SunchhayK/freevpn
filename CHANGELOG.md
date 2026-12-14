@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-14
+
+### Added
+
+- **VPNBook OpenVPN provider & provider resilience (`us_proxy/vpn_providers.py`, `us_proxy/vpngate.py`, `.research/vpn-providers-2026.md`):**
+  - Added `vpnbook` (`VpnBookProvider`), parsing VPNBook's CAPTCHA-free OpenVPN page and rotating plain-text credentials to expose 20 modern `AES-256-GCM` / `SHA256` relays (`tcp/443`, `udp/25000`) across `US`, `CA`, `GB`, `DE`, and `FR` (adding dedicated UK coverage).
+  - Added three live GitHub VPNGate CSV mirrors to `VPNGATE_CSV_MIRRORS` for failover when `vpngate.net` is unreachable.
+- **Home Server exit mode for Cambodia (`KH`) (`us_proxy/geo.py`, `us_proxy/linux_gateway.py`, `us_proxy/commands/gateway_admin.py`, `us_proxy/web_ui`):**
+  - Added Cambodia (`KH`, `Asia-Pacific`) with `cambodia`, `khm`, `kampuchea`, and `phnom penh` aliases.
+  - Added first-class gateway-level `home` exit mode that auto-detects the host's public IP/country/city/region (overridable via `FREEVPN_HOME_ENABLE`, `FREEVPN_HOME_COUNTRY`, `FREEVPN_HOME_CITY`, `FREEVPN_HOME_REGION`), routes WireGuard, Quick Tunnel, and Apple Network Relay clients directly out `eth0` with persistent `FREEVPN_HOME_ACCT` byte accounting, and integrates cleanly with watchdog, diagnostics, session history, and the Phone PWA quick-country bar.
+  - Added `us-proxy gateway-admin status`, `connect`, and `disconnect` for remote gateway control from macOS/Linux/Windows terminals.
+- **City and area visibility everywhere (`us_proxy/geo.py`, `us_proxy/vpn_providers.py`, `us_proxy/linux_gateway.py`, `us_proxy/vpn_backend.py`, `us_proxy/cli.py`, `us_proxy/web_ui/`, `macos/`):**
+  - Added disk-cached, batched relay city/region lookups (`ip-api.com/batch`, 14-day cache, offline backoff, `US_PROXY_NO_REMOTE_GEO` offline switch) while keeping provider-supplied cities authoritative.
+  - Surfaced city and region/area before connecting (country rows, server lists, search), while connecting (relay city), once connected (verified exit vs. relay indicator), and in session history across CLI, gateway API, Phone PWA (`places.js` + i18n for `en`/`es`/`km`/`zh`), and native macOS `FreeVPN.app`.
+
+### Fixed
+
+- **CoopVPN New York gateways (`us_proxy/vpn_providers.py`):** resolved gateway locations missing from `/api/5/service` (including New York on `135.136.46.6`) via case-insensitive lookup, a LEAP city fallback table, and a supported-country fallback, restoring 6 working US endpoints.
+
 ## [3.2.2] - 2026-12-14
 
 ### Fixed
