@@ -77,7 +77,7 @@ Every command defaults to `US` and accepts ISO alpha-2 codes or common names/ali
 ./us-proxy vpn start -c JP --provider riseup
 ```
 
-OpenVPN relays are aggregated across four no-account providers: `vpngate`, `vpngate-mirror`, `riseup`, and `coopvpn`. In `auto` mode, FreeVPN probes TCP/UDP relays in parallel (using real OpenVPN `P_CONTROL_HARD_RESET_CLIENT_V2` handshakes for UDP), combines measured latency with persisted relay reputation, and rotates across providers rather than retrying the same one.
+OpenVPN relays are aggregated across five no-account providers: `vpngate`, `vpngate-mirror`, `riseup`, `coopvpn`, and `vpnbook` (public rotating login read from its OpenVPN page). In `auto` mode, FreeVPN probes TCP/UDP relays in parallel (using real OpenVPN `P_CONTROL_HARD_RESET_CLIENT_V2` handshakes for UDP), combines measured latency with persisted relay reputation, and rotates across providers rather than retrying the same one.
 
 ## Local proxy, SOCKS5 & split-tunnel routing
 
@@ -161,7 +161,7 @@ Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 | --- | --- | --- | --- |
 | **Apple Network Relay** (iPhone/iPad/Mac, no app) | iOS 17+ and macOS 14+, anywhere | None: a `.mobileconfig` profile | `freevpn-relay` HTTP/2 `CONNECT` server on `8443` (TCP only), same `fwmark 0x100` kill switch. Optional, see below. |
 | **Quick Tunnel** (recommended) | 4G/5G and any Wi-Fi (works behind Cloudflare Tunnel) | Hiddify, Streisand, sing-box, v2rayNG | Local `sing-box` VLESS-over-WebSocket spliced on `/ws` with `fwmark 0x100` kill switch; one-tap import links & QR codes. |
-| **Direct OpenVPN** | Anywhere | OpenVPN Connect | Direct `.ovpn` profile bypassing the home server (cert-only for Riseup/CoopVPN; `vpn`/`vpn` for VPNGate). |
+| **Direct OpenVPN** | Anywhere | OpenVPN Connect | Direct `.ovpn` profile bypassing the home server (cert-only for Riseup/CoopVPN; `vpn`/`vpn` for VPNGate; the current `vpnbook` login for VPNBook). |
 | **WireGuard** | Home Wi-Fi or forwarded UDP `51820` | WireGuard | Multi-device peer management with per-device QR codes and `.conf` downloads. |
 
 Tailscale exit node remains available as an opt-in legacy mode (`FREEVPN_ENABLE_TAILSCALE=1`).

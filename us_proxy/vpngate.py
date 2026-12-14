@@ -60,7 +60,13 @@ VPNGATE_MIRROR_CONFIG_URL = (
 #: over TLS).  Tried after the plain-HTTP primary, which some networks
 #: intercept or block.
 VPNGATE_CSV_HTTPS_URL = "https://www.vpngate.net/api/iphone/"
-VPNGATE_CSV_MIRRORS = (VPNGATE_CSV_HTTPS_URL,)
+#: Community GitHub copies of the same CSV, tried after vpngate.net itself.
+VPNGATE_CSV_MIRRORS = (
+    VPNGATE_CSV_HTTPS_URL,
+    "https://raw.githubusercontent.com/AbolDev/vpngate-mirror/main/vpngate.csv",
+    "https://raw.githubusercontent.com/hadi3146/vpngate-mirrors/main/servers.csv",
+    "https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html",
+)
 #: Comma-separated extra CSV URLs (e.g. a self-hosted copy), tried first.
 ENV_CSV_URLS = "US_PROXY_VPNGATE_CSV_URLS"
 DEFAULT_CACHE_PATH = Path.home() / ".us-proxy" / "vpngate.csv"

@@ -41,6 +41,7 @@ PROVIDER_CACHE_FILES: Dict[str, tuple] = {
     "vpngate-mirror": ("vpngate_mirror.json",),
     "riseup": ("riseup_service.json",),
     "coopvpn": ("coopvpn_service.json", "coopvpn_gateways.json"),
+    "vpnbook": ("vpnbook_page.html",),
 }
 
 _META_SUFFIX = ".meta.json"

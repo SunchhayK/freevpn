@@ -78,6 +78,7 @@ DEFAULT_PRIOR = 0.5
 PROVIDER_PRIORS: Dict[str, float] = {
     "riseup": 0.8,
     "coopvpn": 0.75,
+    "vpnbook": 0.7,
     "vpngate": 0.6,
     "vpngate-mirror": 0.55,
 }
