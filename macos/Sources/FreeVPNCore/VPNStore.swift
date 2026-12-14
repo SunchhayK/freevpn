@@ -49,6 +49,8 @@ public final class VPNStore: ObservableObject {
     /// mid-flight (that could leave the tunnel half-up); instead the connect
     /// is undone the moment it finishes.
     @Published public private(set) var cancelRequested: Bool = false
+    /// When the current connect / switch / rotate began. Nil when settled.
+    @Published public private(set) var transitionStartedAt: Date? = nil
     /// City / area of the server the user picked, while its connect is running.
     @Published public private(set) var connectingTargetLocation: String = ""
 
@@ -576,6 +578,7 @@ public final class VPNStore: ObservableObject {
         }
 
         phase = .connecting
+        transitionStartedAt = clock()
         transitionIntent = .connect
         connectingTargetLocation = serverId.flatMap { sid in
             serversByCountry[normalizedCode]?.first(where: { $0.id == sid })?.location
@@ -667,6 +670,7 @@ public final class VPNStore: ObservableObject {
         guard status.running, !phase.isTransitioning else { return }
         lastError = nil
         phase = .rotating
+        transitionStartedAt = clock()
         transitionIntent = .rotate
         defer { transitionIntent = .poll }
 
@@ -854,6 +858,22 @@ public final class VPNStore: ObservableObject {
             elapsedSeconds = 0
             trafficMeter.reset()
         }
+        transitionStartedAt = nil
+    }
+
+    /// Escape hatch for a switch or rotation that hangs: stop the tunnel now,
+    /// and undo the pending start if it ever returns. Counts as the user's
+    /// own disconnect, never as a drop.
+    public func forceDisconnect() async {
+        guard phase == .connecting || phase == .rotating else { return }
+        cancelRequested = true
+        cancelAutoReconnect()
+        transitionIntent = .disconnect
+        lastError = nil
+        _ = try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+        trafficMeter.reset()
+        await refreshStatus(checkEgress: false)
+        transitionIntent = .poll
     }
 }
 
@@ -1191,12 +1211,13 @@ public extension VPNStore {
     }
 
     /// Connected to the US, mid-switch to Japan.
-    static func previewSwitching(killSwitch: Bool = true) -> VPNStore {
+    static func previewSwitching(killSwitch: Bool = true, stuckForSeconds: TimeInterval = 0) -> VPNStore {
         let store = previewConnected()
         store.killSwitchEnabled = killSwitch
         store.phase = .connecting
         store.selectedCountryCode = "JP"
         store.connectingTargetLocation = "Tokyo"
+        store.transitionStartedAt = Date().addingTimeInterval(-stuckForSeconds)
         return store
     }
 

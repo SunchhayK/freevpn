@@ -24,6 +24,13 @@ public struct HeroConnectionCard: View {
     private var reconnectPending: Bool { store.reconnectState.isActive && !running && !transitioning }
     /// Connecting while the old tunnel is still up: a country switch.
     private var switching: Bool { store.phase == .connecting && running }
+    /// A switch or rotation normally takes a few seconds. Past this, offer a way out.
+    private static let stuckAfter: TimeInterval = 20
+    private func stuckSeconds(at date: Date) -> Int? {
+        guard switching || store.phase == .rotating, let started = store.transitionStartedAt else { return nil }
+        let elapsed = date.timeIntervalSince(started)
+        return elapsed >= Self.stuckAfter ? Int(elapsed) : nil
+    }
 
     private var stateColor: Color {
         if offline { return palette.textMuted }
@@ -333,6 +340,22 @@ public struct HeroConnectionCard: View {
 
     @ViewBuilder
     private var alerts: some View {
+        if switching || store.phase == .rotating {
+            // Ticks once a second only while a switch is in flight.
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                if let seconds = stuckSeconds(at: context.date) {
+                    InlineAlert(
+                        symbol: "clock.badge.exclamationmark",
+                        message: "Taking longer than usual (\(seconds) s). You can stop and reconnect.",
+                        tint: palette.amber,
+                        palette: palette,
+                        actionTitle: "Disconnect",
+                        action: { Task { await store.forceDisconnect() } }
+                    )
+                }
+            }
+        }
+
         if store.status.killSwitchBlocked {
             InlineAlert(
                 symbol: "exclamationmark.triangle.fill",
