@@ -32,7 +32,7 @@ public struct RegionPickerView: View {
                 .font(.system(size: 11.5))
                 .foregroundColor(palette.textMuted)
 
-            TextField("Search locations", text: $store.searchText)
+            TextField("Search locations", text: $store.searchText, prompt: Text("Search locations").foregroundColor(palette.textMuted))
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
                 .foregroundColor(palette.textPrimary)
@@ -63,8 +63,8 @@ public struct RegionPickerView: View {
     }
 
     private var selectedProviderTitle: String {
-        guard let pid = store.selectedProviderId, !pid.isEmpty else { return "Any provider" }
-        return CountryFilter.providerDisplayName(id: pid, providers: store.providers)
+        guard let pid = store.selectedProviderId, !pid.isEmpty else { return "Provider: Any" }
+        return "Provider: \(CountryFilter.providerDisplayName(id: pid, providers: store.providers))"
     }
 
     /// Any provider (auto-pick the fastest) or one provider only. The choice
@@ -248,7 +248,7 @@ private struct CountryRowView: View {
                         } else if let ping = country.bestPingMs {
                             Text("\(ping) ms")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundColor(ping > 200 ? palette.amber : palette.textMuted)
+                                .foregroundColor(ping > 200 ? palette.amber : (isConnectedCountry ? palette.textSecondary : palette.textMuted))
                                 .help("Latency of the fastest server")
                         }
                     }
@@ -269,7 +269,6 @@ private struct CountryRowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .opacity(fav || isHovering ? 1 : 0.35)
                 .accessibilityLabel(fav ? "Remove \(country.name) from favorites" : "Add \(country.name) to favorites")
                 .help(fav ? "Remove from favorites" : "Add to favorites")
 
@@ -479,11 +478,14 @@ private struct DetailRow: View {
 
     @State private var isHovering = false
 
-    /// Quiet by default; only slow servers draw attention.
+    /// Quiet by default; only slow servers draw attention. The active row is
+    /// tinted, so it steps up to secondary to keep 4.5:1.
     private var pingColor: Color {
-        guard let pingMs else { return palette.textMuted }
-        return pingMs > 200 ? palette.amber : palette.textMuted
+        guard let pingMs else { return quietColor }
+        return pingMs > 200 ? palette.amber : quietColor
     }
+
+    private var quietColor: Color { isActive ? palette.textSecondary : palette.textMuted }
 
     var body: some View {
         Button(action: action) {
@@ -510,7 +512,7 @@ private struct DetailRow: View {
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.system(size: 10.5))
-                            .foregroundColor(palette.textMuted)
+                            .foregroundColor(quietColor)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }

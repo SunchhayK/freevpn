@@ -234,12 +234,9 @@ public final class VPNStore: ObservableObject {
         return "Any provider"
     }
 
-    /// Hero detail suffix: the provider in use, marked when the user pinned it.
+    /// Hero detail suffix: the provider in use (the hero adds a pin glyph when pinned).
     public var activeProviderBadgeText: String {
-        if status.running {
-            return status.autoProvider ? activeProviderDisplayName : "\(activeProviderDisplayName) · pinned"
-        }
-        return activeProviderDisplayName
+        activeProviderDisplayName
     }
 
     /// Provider the tunnel is pinned to, or nil in Auto mode.
@@ -602,25 +599,38 @@ public final class VPNStore: ObservableObject {
         }
         args.append("--json")
 
+        var response: VPNStatusResponse?
+        var failure: Error?
         do {
-            let response = try await cli.runJSON(args, as: VPNStatusResponse.self)
-            applyStatus(response)
-            if !response.ok, let err = response.error {
-                lastError = err
-            }
+            response = try await cli.runJSON(args, as: VPNStatusResponse.self)
         } catch {
-            lastError = error.localizedDescription
-            await refreshStatus(checkEgress: false)
+            failure = error
         }
 
         if cancelRequested {
+            // The user already said no: tear the tunnel down without ever
+            // announcing or recording the connection it briefly made.
             cancelRequested = false
             transitionIntent = .poll
             connectingTargetLocation = ""
             lastError = nil
-            if status.running {
-                await disconnect()
+            if response?.running == true {
+                phase = .disconnecting
+                _ = try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+                trafficMeter.reset()
             }
+            await refreshStatus(checkEgress: false)
+            return
+        }
+
+        if let response {
+            applyStatus(response)
+            if !response.ok, let err = response.error {
+                lastError = err
+            }
+        } else if let failure {
+            lastError = failure.localizedDescription
+            await refreshStatus(checkEgress: false)
         }
     }
 

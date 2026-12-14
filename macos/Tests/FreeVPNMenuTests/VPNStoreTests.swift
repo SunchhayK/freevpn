@@ -301,11 +301,12 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertTrue(store.cancelRequested)
         await connect.value
 
-        // The start was allowed to finish, then immediately undone.
+        // The start was allowed to finish, then immediately undone, silently.
         XCTAssertFalse(store.cancelRequested)
         XCTAssertFalse(store.status.running)
         XCTAssertEqual(store.phase, .disconnected)
         XCTAssertNil(store.lastError)
+        XCTAssertTrue(store.history.sessions.isEmpty, "a cancelled connect must not be recorded")
         let recorded = await cli.state.recordedArgs
         let startIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "start"] }
         let stopIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "stop"] }
@@ -491,7 +492,7 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertFalse(store.status.autoProvider)
         XCTAssertEqual(store.status.requestedProvider, "riseup")
         XCTAssertEqual(store.pinnedProviderId, "riseup")
-        XCTAssertEqual(store.activeProviderBadgeText, "RiseupVPN · pinned")
+        XCTAssertEqual(store.activeProviderBadgeText, "RiseupVPN")
         await store.rotate()
 
         let recorded = await cli.state.recordedArgs

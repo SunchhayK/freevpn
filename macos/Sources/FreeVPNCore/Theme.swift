@@ -50,7 +50,7 @@ public struct FreeVPNPalette: Sendable {
                 hairline: Color.white.opacity(0.08),
                 textPrimary: Color(red: 0.945, green: 0.961, blue: 0.976),      // #F1F5F9
                 textSecondary: Color(red: 0.659, green: 0.702, blue: 0.769),    // #A8B3C4
-                textMuted: Color(red: 0.486, green: 0.541, blue: 0.627),        // #7C8AA0 (4.5:1 on cards)
+                textMuted: Color(red: 0.522, green: 0.576, blue: 0.659),        // #8593A8 (4.6:1 on tinted rows)
                 emerald: Color(red: 0.063, green: 0.725, blue: 0.506),          // #10B981
                 cyan: Color(red: 0.220, green: 0.741, blue: 0.973),             // #38BDF8
                 amber: Color(red: 0.961, green: 0.620, blue: 0.043),            // #F59E0B

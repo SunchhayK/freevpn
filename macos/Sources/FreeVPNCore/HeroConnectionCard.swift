@@ -52,7 +52,7 @@ public struct HeroConnectionCard: View {
             return "Auto-reconnect is on"
         }
         if runningOffline {
-            return "The VPN tunnel is still up. Waiting for the network."
+            return "Tunnel up · waiting for network"
         }
         if offline {
             return "Waiting for a network connection"
@@ -70,7 +70,7 @@ public struct HeroConnectionCard: View {
             if let line = store.activeLocationLine, line.kind != .cities {
                 return "\(store.activeCountryDisplayName) · \(line.text)"
             }
-            return "\(store.activeCountryDisplayName) · finding the fastest server"
+            return store.activeCountryDisplayName
         }
         return "Your IP address and location are visible"
     }
@@ -95,7 +95,7 @@ public struct HeroConnectionCard: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(running ? palette.emerald.opacity(0.35) : palette.hairline, lineWidth: 1)
+                .stroke(runningOffline ? palette.amber.opacity(0.35) : (running ? palette.emerald.opacity(0.35) : palette.hairline), lineWidth: 1)
         )
     }
 
@@ -126,7 +126,7 @@ public struct HeroConnectionCard: View {
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(running && !runningOffline ? palette.emerald : palette.textPrimary)
                         .lineLimit(1)
-                    if running && killSwitchOn {
+                    if running && killSwitchOn && !runningOffline {
                         Label("Kill switch on", systemImage: "lock.fill")
                             .labelStyle(.titleAndIcon)
                             .font(.system(size: 10, weight: .semibold))
@@ -136,7 +136,7 @@ public struct HeroConnectionCard: View {
                     }
                 }
                 HStack(spacing: 5) {
-                    if running || transitioning {
+                    if (running || transitioning) && !runningOffline {
                         Text(FlagHelper.flag(for: store.activeCountryCode))
                             .font(.system(size: 12))
                     }
@@ -144,7 +144,14 @@ public struct HeroConnectionCard: View {
                         .font(.system(size: 12))
                         .foregroundColor(palette.textSecondary)
                         .lineLimit(1)
-                        .truncationMode(.tail)
+                        .truncationMode(.middle)
+                    if running && !runningOffline && store.pinnedProviderId != nil {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(palette.textMuted)
+                            .help("You chose this provider. Pick \"Provider: Any\" to let FreeVPN choose.")
+                            .accessibilityLabel("Pinned provider")
+                    }
                 }
             }
 
@@ -340,14 +347,15 @@ public struct HeroConnectionCard: View {
 struct SpinnerArc: View {
     let color: Color
     let lineWidth: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var spinning = false
 
     var body: some View {
         Circle()
             .trim(from: 0.15, to: 0.85)
             .stroke(color, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-            .rotationEffect(.degrees(spinning ? 360 : 0))
-            .animation(.linear(duration: 0.9).repeatForever(autoreverses: false), value: spinning)
+            .rotationEffect(.degrees(spinning && !reduceMotion ? 360 : 0))
+            .animation(reduceMotion ? nil : .linear(duration: 0.9).repeatForever(autoreverses: false), value: spinning)
             .onAppear { spinning = true }
             .accessibilityHidden(true)
     }
