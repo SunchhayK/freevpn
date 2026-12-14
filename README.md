@@ -147,7 +147,7 @@ Helper `v4` validates usernames, confines state directories inside `~/.us-proxy`
 
 Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
-- A focused popover: one status card (Protected / Not protected / Switching / No internet, exit location and provider, kill switch state) with a single full-width button that names its target ("Connect to 🇺🇸 United States", Disconnect, Cancel while connecting, Stop Reconnecting), a switch-server button and a ↓/↑/IP line while connected, then a searchable, latency-sorted location list with a "Provider: Any" menu, favorites and per-country provider/server details. Speed test, refresh, history, settings, One-Click Connect, session time, version (`FreeVPN v3.5.0`, `Helper v4`) and Quit live in the **⋯** menu.
+- A focused popover: one status card (Protected / Not protected / Switching / No internet, exit location and provider, kill switch state) with a single full-width button that names its target ("Connect to 🇺🇸 United States", Disconnect, Cancel while connecting, Stop Reconnecting), a switch-server button and a ↓/↑/IP line while connected, then a searchable, latency-sorted location list with a "Provider: Any" menu, favorites and per-country provider/server details. Speed test, refresh, history, settings, One-Click Connect, session time, version (`FreeVPN v3.5.1`, `Helper v4`) and Quit live in the **⋯** menu.
 - Menu bar live status modes (icon, country code, and optional real-time down/up speed).
 - **Preferences window** with five tabs: **General** (Launch at Login, default country/provider, menu bar display, About), **Connection** (macOS notifications, auto-reconnect with exponential backoff on drops or network recovery via `NWPathMonitor`), **Shortcut** (custom global hotkey recorder), **History** (session log and totals), and **Diagnostics** (live `us-proxy doctor --json` checks).
 
@@ -178,7 +178,7 @@ The gateway can also be an exit itself. Pick the home server's own country (for 
 
 ### Phone setup in 2 taps
 
-1. **Pair without typing.** Open the PWA on a computer and tap **Set up phone** to get a one-time QR code, or run `./us-proxy gateway-admin pair --origin https://vpn.example.com`. Scan it with the phone camera. The link (`/setup?pair=CODE`) unlocks the PWA on the phone, so nobody types `FREEVPN_TOKEN`. Codes are random, single-use, and expire after 5 minutes by default (30 to 1800 seconds).
+1. **Pair without typing.** Open the PWA on a computer and tap **Set up phone** to get a one-time QR code, or run `./us-proxy gateway-admin pair --origin https://vpn.example.com`. Scan it with the phone camera. The link (`/setup?pair=CODE`) unlocks the PWA on the phone, so nobody types `FREEVPN_TOKEN`. Codes are random, single-use, and expire after 5 minutes by default (30 to 1800 seconds). A paired phone holds the full `FREEVPN_TOKEN`, not a per-phone key, so cutting off one phone means changing `FREEVPN_TOKEN` and pairing every device again.
 2. **Install and import.** The setup sheet detects iPhone or Android and shows one store link (Hiddify) and one **1-Tap Import into Hiddify** button. Streisand, sing-box and v2rayNG are one chip away. A live banner turns green when the phone connects.
 3. **Auto-connect on phone arrival.** When a phone turns on its Quick Tunnel while the gateway VPN is idle, the gateway starts the VPN in the last-used country. It does not do this within 60 seconds of an explicit Disconnect, or for 30 minutes if a phone was connected when you disconnected. Turn it off under **Settings → Schedule → Auto-connect VPN when phone connects**, or run `gateway-admin schedule set --phone-auto-connect off`.
 
@@ -209,7 +209,7 @@ On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**, 
   - **Devices:** Add, rename, inspect handshake/traffic, download `.conf`/QR, or revoke WireGuard peers.
   - **History & Usage:** Today/month totals, 30-day usage bar chart, and session log.
   - **Diagnostics:** Gateway health checks and live IPv4/IPv6/DNS/WebRTC leak tests.
-  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, phone auto-connect, quiet hours, 1-tap phone shortcuts, version badge (`v3.5.0` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
+  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, phone auto-connect, quiet hours, 1-tap phone shortcuts, version badge (`v3.5.1` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
 
 ### Gateway environment variables
 

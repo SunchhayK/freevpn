@@ -57,6 +57,14 @@ public final class AppController: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        // Workspace notifications go through NSWorkspace's own center.
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                self?.store.handleWake()
+            }
+            .store(in: &cancellables)
     }
 
     public func showSettings(_ tab: SettingsTab = .general) {

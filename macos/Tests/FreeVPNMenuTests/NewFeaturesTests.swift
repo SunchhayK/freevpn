@@ -18,11 +18,16 @@ final class ScriptedVPNCLI: CLIExecuting, @unchecked Sendable {
     private var pid = 100
     private var rotateCount = 0
     private var failStarts = false
+    private var helperInstalled = true
+    private var stopReason = ""
     private var calls: [[String]] = []
 
-    func setRunning(_ value: Bool, country: String = "US", ip: String = "198.51.100.10") {
+    /// `stopReason` is what `vpn.state` records for a deliberate stop; a crash
+    /// leaves it empty.
+    func setRunning(_ value: Bool, country: String = "US", ip: String = "198.51.100.10", stopReason: String = "") {
         lock.withLock {
             running = value
+            self.stopReason = value ? "" : stopReason
             if value {
                 self.country = country
                 self.ip = ip
@@ -34,6 +39,10 @@ final class ScriptedVPNCLI: CLIExecuting, @unchecked Sendable {
 
     func setFailStarts(_ value: Bool) {
         lock.withLock { failStarts = value }
+    }
+
+    func setHelperInstalled(_ value: Bool) {
+        lock.withLock { helperInstalled = value }
     }
 
     var recordedCalls: [[String]] {
@@ -57,12 +66,14 @@ final class ScriptedVPNCLI: CLIExecuting, @unchecked Sendable {
                 requestedProvider = Self.value(after: "--provider", in: arguments) ?? ""
                 provider = requestedProvider.isEmpty ? "vpngate" : requestedProvider
                 running = true
+                stopReason = ""
                 pid += 1
                 ip = country == "JP" ? "203.0.113.7" : "198.51.100.10"
                 return statusLocked()
             case "stop":
                 let was = running
                 running = false
+                stopReason = "stopped"
                 return #"{"ok": true, "stopped": true, "was_running": \#(was), "firewall": false}"#
             case "rotate":
                 rotateCount += 1
@@ -70,6 +81,8 @@ final class ScriptedVPNCLI: CLIExecuting, @unchecked Sendable {
                 return statusLocked()
             case "status":
                 return statusLocked()
+            case "helper":
+                return #"{"ok": true, "installed": \#(helperInstalled), "up_to_date": \#(helperInstalled), "version": "4", "helper_path": "", "sudoers_path": ""}"#
             default:
                 return #"{"ok": false, "error": "unsupported"}"#
             }
@@ -91,6 +104,8 @@ final class ScriptedVPNCLI: CLIExecuting, @unchecked Sendable {
           "server": "srv-\(country.lowercased())-\(pid)",
           "ip": "\(running ? ip : "")",
           "requested_provider": "\(requestedProvider)",
+          "helper_installed": \(helperInstalled),
+          "stop_reason": "\(running ? "" : stopReason)",
           "connected_at": \(running ? "1700000000.0" : "null")
         }
         """
@@ -457,6 +472,43 @@ final class ConnectionEventsTests: XCTestCase {
         )
     }
 
+    func testDeliberateStopSeenByAPollIsADisconnectNotADrop() {
+        let up = status(running: true)
+        let before = TunnelSnapshot(status: up)
+        let stopped = VPNStatusResponse(running: false, country: "US", stopReason: "stopped")
+        XCTAssertEqual(
+            ConnectionEventClassifier.classify(previous: up, current: stopped, intent: .poll),
+            .disconnected(before)
+        )
+        let switched = VPNStatusResponse(running: false, country: "US", stopReason: "switched")
+        XCTAssertEqual(
+            ConnectionEventClassifier.classify(previous: up, current: switched, intent: .poll),
+            .disconnected(before)
+        )
+        // No reason at all is a crash; "rollback" is a start that failed.
+        let crashed = VPNStatusResponse(running: false, country: "US")
+        XCTAssertEqual(
+            ConnectionEventClassifier.classify(previous: up, current: crashed, intent: .poll),
+            .dropped(before)
+        )
+        let rolledBack = VPNStatusResponse(running: false, country: "US", stopReason: "rollback")
+        XCTAssertEqual(
+            ConnectionEventClassifier.classify(previous: up, current: rolledBack, intent: .poll),
+            .dropped(before)
+        )
+    }
+
+    func testStopReasonDecodesFromTheStatusJSON() throws {
+        let json = Data(#"{"ok": true, "running": false, "stop_reason": "stopped", "stopped_at": 1700000000.5}"#.utf8)
+        let decoded = try JSONDecoder().decode(VPNStatusResponse.self, from: json)
+        XCTAssertEqual(decoded.stopReason, "stopped")
+        XCTAssertEqual(decoded.stoppedAt, 1_700_000_000.5)
+        XCTAssertTrue(decoded.isDeliberateStop)
+        let older = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(#"{"ok": true, "running": false}"#.utf8))
+        XCTAssertEqual(older.stopReason, "")
+        XCTAssertFalse(older.isDeliberateStop)
+    }
+
     func testConnectedFromDown() {
         let event = ConnectionEventClassifier.classify(previous: status(running: false), current: status(running: true), intent: .connect)
         guard case .connected(let snap, let reconnected)? = event else {
@@ -691,10 +743,14 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(cli.callCount, 2)
     }
 
-    func testInvalidJSONIsUnavailable() async {
+    func testInvalidJSONShowsErrorInsteadOfHidingTab() async {
         let model = DiagnosticsModel(cli: SequencedCLI([SequencedCLI.json("not json at all")]))
         await model.run()
-        XCTAssertFalse(model.isAvailable)
+        guard case .failed(let message) = model.state else {
+            return XCTFail("expected failed, got \(model.state)")
+        }
+        XCTAssertTrue(message.contains("Invalid JSON"))
+        XCTAssertTrue(model.isAvailable, "only an unknown doctor command hides the tab")
     }
 
     func testSeedLoadsFixture() {
@@ -825,6 +881,42 @@ final class VPNStoreNewFeaturesTests: XCTestCase {
         let history: ConnectionHistoryStore
         let clock: TestClock
         let sleeps: SleepRecorder
+    }
+
+    func testStopFromOutsideTheAppIsNotTreatedAsADrop() async {
+        let h = makeHarness()
+        await h.store.connect(countryCode: "US", providerId: nil, serverId: nil)
+        h.clock.advance(120)
+        // `./us-proxy vpn stop` in a terminal records why the tunnel went down.
+        h.cli.setRunning(false, stopReason: "stopped")
+        await h.store.refreshStatus(checkEgress: false)
+
+        XCTAssertEqual(h.store.reconnectState, .idle)
+        XCTAssertEqual(h.cli.startCalls.count, 1, "no reconnect may undo a deliberate stop")
+        XCTAssertTrue(h.history.sessions.contains { $0.endReason == .user })
+        XCTAssertFalse(h.history.sessions.contains { $0.endReason == .dropped })
+        XCTAssertTrue(h.notifier.events.contains { if case .disconnected = $0 { return true }; return false })
+        XCTAssertFalse(h.notifier.events.contains { if case .dropped = $0 { return true }; return false })
+    }
+
+    func testCrashWithoutAStopReasonStillCountsAsADrop() async {
+        let h = makeHarness()
+        await connectThenDrop(h)
+        XCTAssertTrue(h.history.sessions.contains { $0.endReason == .dropped })
+        let reconnected = await waitUntil { h.cli.startCalls.count == 2 && h.store.status.running }
+        XCTAssertTrue(reconnected, "a crash still gets the auto-reconnect; state: \(h.store.reconnectState)")
+    }
+
+    func testDropWithoutTheHelperExplainsInsteadOfPromptingForAPassword() async {
+        let h = makeHarness()
+        h.cli.setHelperInstalled(false)
+        await connectThenDrop(h)
+
+        XCTAssertEqual(h.store.reconnectState, .idle)
+        XCTAssertEqual(h.store.droppedWithoutHelper, "US")
+        XCTAssertEqual(h.cli.startCalls.count, 1, "an unattended reconnect would be a password dialog")
+        h.store.dismissDroppedWithoutHelper()
+        XCTAssertNil(h.store.droppedWithoutHelper)
     }
 
     private func makeHarness(
@@ -1152,6 +1244,9 @@ final class VPNStoreNewFeaturesTests: XCTestCase {
             $0.defaultProviderId = "riseup"
             $0.autoConnectOnLaunch = true
         }
+        // Launch order: the first status load (which says whether the helper
+        // is installed) comes before the launch actions.
+        await h.store.loadInitialData()
         await h.store.performLaunchActions()
 
         XCTAssertEqual(h.store.selectedCountryCode, "JP")
@@ -1163,6 +1258,21 @@ final class VPNStoreNewFeaturesTests: XCTestCase {
         await h.store.disconnect()
         await h.store.performLaunchActions()
         XCTAssertEqual(h.cli.startCalls.count, 1, "launch actions run once per launch")
+    }
+
+    func testAutoConnectOnLaunchWaitsForTheHelper() async {
+        let h = makeHarness {
+            $0.defaultCountryCode = "JP"
+            $0.autoConnectOnLaunch = true
+        }
+        h.cli.setHelperInstalled(false)
+        await h.store.loadInitialData()
+        await h.store.performLaunchActions()
+
+        // Connecting now would put a password dialog on the login screen.
+        XCTAssertEqual(h.store.selectedCountryCode, "JP")
+        XCTAssertFalse(h.store.status.running)
+        XCTAssertEqual(h.cli.startCalls.count, 0)
     }
 
     func testLaunchActionsSkipWhenTunnelAlreadyRunning() async {

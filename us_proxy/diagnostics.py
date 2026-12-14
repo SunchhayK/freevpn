@@ -610,7 +610,7 @@ def doctor_specs(*, port: Optional[int] = None) -> List[CheckSpec]:
         CheckSpec("tor", "Tor binary", check_tor, 4.0),
         CheckSpec("wireguard", "WireGuard tools", check_wireguard, 4.0),
         CheckSpec("singbox", "sing-box binary", check_singbox, 4.0),
-        CheckSpec("helper", "Privileged helper", check_privileged_helper, 7.0),
+        CheckSpec("helper", "One-Click Connect helper", check_privileged_helper, 7.0),
         CheckSpec("local_proxy", "Local proxy", lambda: check_local_proxy(port), 3.0),
         CheckSpec("state_dir", "State directory", check_state_dir, 2.0),
         CheckSpec("dns", "DNS resolution", check_dns, NETWORK_TIMEOUT, FAIL, net_hint),

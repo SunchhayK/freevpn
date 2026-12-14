@@ -110,23 +110,30 @@ struct GeneralSettingsPane: View {
     var body: some View {
         Form {
             Section("Startup") {
-                Toggle("Launch FreeVPN at login", isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { launchAtLogin },
                     set: { newValue in
                         loginItemError = LoginItem.setEnabled(newValue)
                         launchAtLogin = LoginItem.isEnabled
                     }
-                ))
+                )) {
+                    // Caption lives inside the row so it reads as part of the control.
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Launch FreeVPN at login")
+                        if let loginItemError {
+                            Text(loginItemError)
+                                .font(.caption)
+                                .foregroundColor(.red)
+                        } else if !LoginItem.isSupported {
+                            Text("Available when FreeVPN runs as an installed app.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
                 .disabled(!LoginItem.isSupported)
-                if let loginItemError {
-                    Text(loginItemError)
-                        .font(.caption)
-                        .foregroundColor(.red)
-                } else if !LoginItem.isSupported {
-                    Text("Available when running FreeVPN.app (built with macos/build-app.sh).")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                } else if LoginItem.needsApproval {
+                .foregroundColor(LoginItem.isSupported ? .primary : .secondary)
+                if LoginItem.isSupported && loginItemError == nil && LoginItem.needsApproval {
                     HStack {
                         Text("Approve FreeVPN in System Settings > Login Items.")
                             .font(.caption)
@@ -138,7 +145,7 @@ struct GeneralSettingsPane: View {
                 Toggle("Connect automatically when FreeVPN starts", isOn: $settings.autoConnectOnLaunch)
             }
 
-            Section("Defaults") {
+            Section {
                 Picker("Default country", selection: $settings.defaultCountryCode) {
                     Text("Last used").tag(String?.none)
                     if let code = settings.defaultCountryCode,
@@ -150,7 +157,7 @@ struct GeneralSettingsPane: View {
                             .tag(String?.some(country.code.uppercased()))
                     }
                 }
-                Picker("Default provider", selection: $settings.defaultProviderId) {
+                Picker(selection: $settings.defaultProviderId) {
                     Text("Any provider (fastest)").tag(String?.none)
                     if let pid = settings.defaultProviderId,
                        !store.providers.contains(where: { $0.id == pid }) {
@@ -159,10 +166,16 @@ struct GeneralSettingsPane: View {
                     ForEach(store.providers) { provider in
                         Text(provider.name).tag(String?.some(provider.id))
                     }
+                } label: {
+                    Text("Default provider")
                 }
-                Text("Applied at launch when no tunnel is running.")
+            } header: {
+                Text("Defaults")
+            } footer: {
+                Text("Both defaults apply at launch when the VPN is off.")
                     .font(.caption)
                     .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             Section("Menu Bar") {
@@ -177,7 +190,7 @@ struct GeneralSettingsPane: View {
             Section("About") {
                 LabeledContent("Version", value: AppVersion.display)
                 if let helper = store.helperStatus {
-                    LabeledContent("One-Click helper") {
+                    LabeledContent("One-Click Connect") {
                         HStack(spacing: 8) {
                             Text(helperStatusText(helper))
                                 .foregroundColor(.secondary)
@@ -216,6 +229,7 @@ struct GeneralSettingsPane: View {
 // MARK: - Connection
 
 struct ConnectionSettingsPane: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var store: VPNStore
     @ObservedObject var settings: AppSettings
 
@@ -229,19 +243,29 @@ struct ConnectionSettingsPane: View {
     var body: some View {
         Form {
             Section("Notifications") {
-                Toggle("Notify on connect, disconnect, drop and rotate", isOn: $settings.notificationsEnabled)
-                if !UserNotificationNotifier.isSupported {
-                    Text("Notifications need FreeVPN.app (built with macos/build-app.sh).")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                Toggle(isOn: $settings.notificationsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Notify when the VPN connects, disconnects, drops or changes server")
+                        if !UserNotificationNotifier.isSupported {
+                            Text("Notifications work when FreeVPN runs as an installed app.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 }
+                .disabled(!UserNotificationNotifier.isSupported)
+                .foregroundColor(UserNotificationNotifier.isSupported ? .primary : .secondary)
             }
 
             Section("Auto-Reconnect") {
-                Toggle("Reconnect when the tunnel drops unexpectedly", isOn: $settings.autoReconnectEnabled)
-                Text(backoffText)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                Toggle(isOn: $settings.autoReconnectEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Reconnect when the VPN drops unexpectedly")
+                        Text(backoffText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
                 Toggle("Reconnect when the network comes back", isOn: $settings.reconnectWhenNetworkReturns)
             }
 
@@ -251,9 +275,19 @@ struct ConnectionSettingsPane: View {
                         store.networkOnline ? "Online" : "Offline",
                         systemImage: store.networkOnline ? "wifi" : "wifi.slash"
                     )
-                    .foregroundColor(store.networkOnline ? .green : .orange)
+                    // Popover tokens: the system green and orange fall under AA on the light form.
+                    .foregroundColor(store.networkOnline
+                                     ? FreeVPNPalette.forColorScheme(colorScheme).emerald
+                                     : FreeVPNPalette.forColorScheme(colorScheme).amber)
                 }
-                Toggle("Kill switch (pf) on connect", isOn: $store.killSwitchEnabled)
+                Toggle(isOn: $store.killSwitchEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Kill switch: block internet if the VPN drops")
+                        Text("Keeps blocking until you reconnect or press Restore Network.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -272,16 +306,22 @@ struct ShortcutSettingsPane: View {
     var body: some View {
         Form {
             Section("Toggle Connection") {
-                LabeledContent("Shortcut") {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
+                        Text("Shortcut")
+                        Spacer()
                         Text(isRecording ? "Type shortcut…" : (settings.toggleHotKey?.displayString ?? "None"))
                             .font(.system(.body, design: .rounded).weight(.semibold))
-                            .frame(minWidth: 110)
+                            .frame(minWidth: 64)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(
                                 RoundedRectangle(cornerRadius: 6)
-                                    .fill(isRecording ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12))
+                                    .fill(isRecording ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.08))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(isRecording ? Color.accentColor.opacity(0.5) : Color.secondary.opacity(0.3), lineWidth: 1)
                             )
                         Button(isRecording ? "Cancel" : "Record") {
                             isRecording ? stopRecording() : startRecording()
@@ -291,26 +331,31 @@ struct ShortcutSettingsPane: View {
                             settings.toggleHotKey = nil
                         }
                         .disabled(settings.toggleHotKey == nil)
+                        // Only offered once the shortcut differs from the default.
+                        if settings.toggleHotKey != .defaultToggle {
+                            Button("Reset") {
+                                stopRecording()
+                                settings.toggleHotKey = .defaultToggle
+                            }
+                            .help("Back to \(HotKeyCombo.defaultToggle.displayString)")
+                        }
+                    }
+                    // Caption inside the row, like the toggles on the other tabs.
+                    Text("Press it anywhere to connect to the selected country, or to disconnect. Use ⌘, ⌥ or ⌃ with a letter, number or F-key.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let hint {
+                        Text(hint)
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    }
+                    if let error = controller.hotKeyError {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundColor(.red)
                     }
                 }
-                if let hint {
-                    Text(hint)
-                        .font(.caption)
-                        .foregroundColor(.orange)
-                }
-                if let error = controller.hotKeyError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundColor(.red)
-                }
-                Text("Press the shortcut anywhere to connect to the selected country, or to disconnect. Use ⌘, ⌥ or ⌃ with a letter, number or F-key.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Button("Reset to \(HotKeyCombo.defaultToggle.displayString)") {
-                    stopRecording()
-                    settings.toggleHotKey = .defaultToggle
-                }
-                .disabled(settings.toggleHotKey == .defaultToggle)
             }
         }
         .formStyle(.grouped)

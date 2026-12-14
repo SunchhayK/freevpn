@@ -98,7 +98,12 @@ public enum ConnectionEventClassifier {
             case .disconnect, .connect:
                 // A stop, or a failed switch the user started: not a surprise.
                 return .disconnected(before)
-            case .poll, .rotate:
+            case .poll:
+                // Someone else stopped it on purpose (a terminal, `vpn watch`,
+                // another copy of this app): also not a drop, so no reconnect
+                // fights their decision. A crash leaves no stop reason behind.
+                return current.isDeliberateStop ? .disconnected(before) : .dropped(before)
+            case .rotate:
                 return .dropped(before)
             }
         case (true, true):
@@ -177,12 +182,28 @@ public enum ReconnectState: Equatable, Sendable {
     public var message: String { message(naming: { $0 }) }
 
     /// Banner copy; `naming` turns the stored country code into a display name.
+    /// One line for the status card's subtitle; the banner's longer text is for the failure only.
+    public func shortMessage(naming: (String) -> String) -> String {
+        switch self {
+        case .idle:
+            return ""
+        case .waiting(let country, let attempt, let maxAttempts, let delay):
+            return "Retrying \(naming(country)) in \(Int(delay.rounded())) s (\(attempt) of \(maxAttempts))"
+        case .connecting(let country, let attempt, let maxAttempts):
+            return "Reconnecting to \(naming(country)) (\(attempt) of \(maxAttempts))"
+        case .waitingForNetwork(let country):
+            return "Will reconnect to \(naming(country)) when the network is back"
+        case .failed(let country, let attempts):
+            return "Could not reconnect to \(naming(country)) after \(attempts) attempts"
+        }
+    }
+
     public func message(naming: (String) -> String) -> String {
         switch self {
         case .idle:
             return ""
         case .waiting(let country, let attempt, let maxAttempts, let delay):
-            return "Tunnel dropped. Reconnecting to \(naming(country)) in \(Int(delay.rounded())) s (attempt \(attempt) of \(maxAttempts))"
+            return "Connection dropped. Reconnecting to \(naming(country)) in \(Int(delay.rounded())) s (attempt \(attempt) of \(maxAttempts))"
         case .connecting(let country, let attempt, let maxAttempts):
             return "Reconnecting to \(naming(country)) (attempt \(attempt) of \(maxAttempts))…"
         case .waitingForNetwork(let country):

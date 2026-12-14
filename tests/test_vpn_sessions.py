@@ -518,6 +518,235 @@ class TestBackendSessions(unittest.TestCase):
         (entry,) = backend.sessions.entries()
         self.assertEqual(entry["end_reason"], "lost")
 
+    def test_status_after_a_stop_reports_the_stop_reason(self):
+        backend, _runner = self._backend()
+        self._patches(backend)
+        backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+        running = backend.status(check_egress=False)
+        self.assertTrue(running["running"])
+        self.assertEqual(running["stop_reason"], "")
+        self.assertIsNone(running["stopped_at"])
+        self.assertTrue(backend.stop(timeout=0.0))
+        status = backend.status(check_egress=False)
+        self.assertFalse(status["running"])
+        self.assertEqual(status["stop_reason"], "stopped")
+        self.assertIsInstance(status["stopped_at"], float)
+
+    def test_status_after_a_crash_reports_no_stop_reason(self):
+        """A tunnel that died on its own was never stopped, so it has no reason."""
+        backend, _runner = self._backend()
+        self._patches(backend)
+        backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+        self.alive["pid"] = False  # OpenVPN exits without a stop() call
+        status = backend.status(check_egress=False)
+        self.assertFalse(status["running"])
+        self.assertEqual(status["stop_reason"], "")
+        self.assertIsNone(status["stopped_at"])
+
+    def test_a_fresh_start_clears_the_previous_stop_reason(self):
+        backend, _runner = self._backend()
+        self._patches(backend)
+        backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+        self.assertTrue(backend.stop(timeout=0.0))
+        backend.start(servers=[vpn_server()], timeout=0.05, poll_interval=0.0)
+        self.assertNotIn("stop_reason", backend.read_state())
+        self.alive["pid"] = False
+        status = backend.status(check_egress=False)
+        self.assertEqual(status["stop_reason"], "")
+        self.assertIsNone(status["stopped_at"])
+
+    def test_status_json_passes_the_stop_reason_through(self):
+        for reason, stopped_at in (("stopped", 1_234.5), ("", None)):
+            with self.subTest(reason=reason):
+                fake_backend = mock.Mock()
+                fake_backend.status.return_value = {
+                    "running": False,
+                    "pid": None,
+                    "egress": vpn_backend.EGRESS_DOWN,
+                    "servers": [],
+                    "stop_reason": reason,
+                    "stopped_at": stopped_at,
+                }
+                with mock.patch.object(cli, "VpnBackend", return_value=fake_backend):
+                    with redirect_stdout(io.StringIO()) as out:
+                        code = cli.main(["vpn", "status", "--no-egress", "--json"])
+                self.assertEqual(code, 0)
+                payload = json.loads(out.getvalue())
+                self.assertEqual(payload["stop_reason"], reason)
+                self.assertEqual(payload["stopped_at"], stopped_at)
+
+    def test_status_payload_defaults_the_stop_reason_when_absent(self):
+        payload = cli._vpn_status_payload({"running": True, "pid": 4242})
+        self.assertEqual(payload["stop_reason"], "")
+        self.assertIsNone(payload["stopped_at"])
+
+    # -- a drop, then a fresh start ---------------------------------------
+
+    CRASHED_ARMED = {
+        "running": True,
+        "pid": 4242,
+        "server": "1.1.1.1",
+        "servers": [{"ip": "1.1.1.1", "port": 1194, "proto": "udp"}],
+        "egress": vpn_backend.EGRESS_US,
+        "firewall": True,
+        "service": "Wi-Fi",
+        "dns": "1.1.1.1",
+        "tunnel_if": "utun4",
+        "dns_previous": ["192.168.1.1"],
+    }
+
+    def _crash(self, backend, **overrides):
+        """A tunnel that died without ``stop()``: its keys and anchor stay behind."""
+        backend.write_state({**self.CRASHED_ARMED, **overrides})
+        backend.pid_file.write_text("4242\n")
+        self.alive["pid"] = False
+
+    @staticmethod
+    def _pfctl_batches(runner):
+        return [batch for batch in runner.calls if "pfctl" in json.dumps(batch)]
+
+    def test_a_failed_restart_after_a_drop_keeps_the_kill_switch_armed(self):
+        backend, runner = self._backend(geo_info=DE_GEO)
+        self._patches(backend)
+        self._crash(backend)
+        result = backend.start(servers=[vpn_server("2.2.2.2")], timeout=0.05, poll_interval=0.0)
+        self.assertFalse(result["running"])
+        # The rollback never touched the anchor it did not install ...
+        self.assertEqual(self._pfctl_batches(runner), [])
+        state = backend.read_state()
+        self.assertFalse(state["running"])
+        self.assertIs(state["firewall"], True)
+        self.assertEqual(state["service"], "Wi-Fi")
+        self.assertEqual(state["dns"], "1.1.1.1")
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
+        self.assertEqual(state["stop_reason"], "rollback")
+        self.assertIsInstance(state["stopped_at"], float)
+        self.alive["pid"] = False  # the live rollback's launchd batch ends it
+        status = backend.status(check_egress=False)
+        self.assertIs(status["firewall"], True)
+        self.assertEqual(status["stop_reason"], "rollback")
+        # ... and because the state still says armed, a stop can remove it.
+        with mock.patch.object(backend, "_restore_resolvers", return_value=True) as restore:
+            backend.stop(timeout=0.0)
+        self.assertEqual(len(self._pfctl_batches(runner)), 1)
+        self.assertEqual(restore.call_args.args[0]["dns_previous"], ["192.168.1.1"])
+        self.assertNotIn("firewall", backend.read_state())
+
+    def test_a_restart_with_no_pid_after_a_drop_keeps_the_kill_switch_recorded(self):
+        backend, runner = self._backend()
+        self._patches(backend)
+        self._crash(backend)
+        with mock.patch.object(backend, "_wait_for_pid", return_value=None):
+            result = backend.start(servers=[vpn_server("2.2.2.2")], timeout=0.05, poll_interval=0.0)
+        self.assertFalse(result["running"])
+        self.assertEqual(self._pfctl_batches(runner), [])
+        state = backend.read_state()
+        self.assertIs(state["firewall"], True)
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
+
+    def test_a_rollback_of_its_own_attempt_still_removes_the_anchor(self):
+        """Only a leftover anchor is kept; a clean state still rolls back clean."""
+        backend, runner = self._backend(geo_info=DE_GEO)
+        self._patches(backend)
+        self._crash(backend, firewall=False)
+        backend.start(servers=[vpn_server("2.2.2.2")], timeout=0.05, poll_interval=0.0)
+        state = backend.read_state()
+        for key in vpn_backend.LEAK_PROTECTION_KEYS:
+            self.assertNotIn(key, state)
+        self.assertEqual(state["stop_reason"], "rollback")
+
+    def test_a_restart_after_a_drop_restores_the_original_resolvers_on_stop(self):
+        backend, _runner = self._backend()
+        self._patches(backend)
+        self._crash(backend, firewall=False)
+        seen = {}
+
+        def live_like(result):
+            # What the live path does: capture only when nothing was carried.
+            seen["previous"] = result.get("dns_previous")
+            if result.get("dns_previous") is None:
+                result["dns_previous"] = ["1.1.1.1"]  # the dead tunnel's resolver
+            result.update({"service": "Wi-Fi", "dns": "1.1.1.1", "firewall": False})
+
+        with mock.patch.object(backend, "_apply_leak_protection", side_effect=live_like):
+            result = backend.start(servers=[vpn_server("2.2.2.2")], timeout=0.05, poll_interval=0.0)
+        self.assertTrue(result["running"], result.get("error"))
+        self.assertEqual(seen["previous"], ["192.168.1.1"])
+        self.assertEqual(backend.read_state()["dns_previous"], ["192.168.1.1"])
+        with mock.patch.object(backend, "_restore_resolvers", return_value=True) as restore:
+            self.assertTrue(backend.stop(timeout=0.0))
+        self.assertEqual(restore.call_args.args[0]["dns_previous"], ["192.168.1.1"])
+
+    # -- start --json: ok follows the tunnel --------------------------------
+
+    def _start_json(self, result, *argv):
+        fake_backend = mock.Mock()
+        fake_backend.start.return_value = result
+        with mock.patch.object(cli.sys, "platform", "darwin"), \
+                mock.patch.object(cli, "VpnBackend", return_value=fake_backend), \
+                mock.patch.object(cli, "read_state", return_value={}), \
+                mock.patch.object(cli, "disable_system_proxy", return_value={"service": "Wi-Fi"}):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                code = cli.main(["vpn", "start", *argv, "--json"])
+        return code, json.loads(out.getvalue())
+
+    def test_start_json_skipped_servers_do_not_fail_a_verified_tunnel(self):
+        code, payload = self._start_json(
+            {
+                "started": True,
+                "running": True,
+                "pid": 4242,
+                "egress": vpn_backend.EGRESS_US,
+                "firewall": True,
+                "servers": [],
+                "skipped": ["174.85.114.42: no OpenVPN config"],
+                "warning": "Skipped 1 unusable server (174.85.114.42: no OpenVPN config)",
+            }
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["error"])
+        self.assertIsNone(payload["error_code"])
+        self.assertIn("Skipped 1 unusable server", payload["warning"])
+
+    def test_start_json_refused_for_another_country_is_not_ok(self):
+        message = "a tunnel to US is already running; run './us-proxy vpn stop' before starting SG"
+        code, payload = self._start_json(
+            {
+                "started": False,
+                "running": True,
+                "already_running": True,
+                "pid": 4242,
+                "egress": vpn_backend.EGRESS_DOWN,
+                "servers": [],
+                "warning": message,
+                "error": message,
+                "error_code": vpn_backend.ERROR_OTHER_TUNNEL_RUNNING,
+            },
+            "--country",
+            "SG",
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["running"])
+        self.assertEqual(payload["error_code"], "other_tunnel_running")
+        self.assertEqual(payload["error"], message)
+
+    def test_start_json_already_running_same_country_is_ok(self):
+        code, payload = self._start_json(
+            {
+                "started": False,
+                "running": True,
+                "already_running": True,
+                "pid": 4242,
+                "egress": vpn_backend.EGRESS_US,
+                "servers": [],
+            }
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["warning"])
+
     def test_rotate_closes_as_rotated_and_opens_a_new_session(self):
         backend, _runner = self._backend()
         self._patches(backend)

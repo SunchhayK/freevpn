@@ -13,8 +13,8 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <script src="/static/theme.js?v=3.5.0"></script>
-  <link rel="stylesheet" href="/style.css?v=3.5.0">
+  <script src="/static/theme.js?v=3.5.1"></script>
+  <link rel="stylesheet" href="/style.css?v=3.5.1">
 </head>
 <body>
   <div class="sr-only" id="liveRegion" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -361,9 +361,10 @@
             <div class="qr-box" id="qrBox" role="img" aria-label="WireGuard QR code">
               <div class="empty-msg">Generating QR code...</div>
             </div>
+            <div class="error-inline" id="wgDownloadError" role="alert" hidden></div>
 
             <div class="modal-actions">
-              <a class="primary-btn" id="downloadConfBtn" href="/api/wireguard/config?download=1">Download .conf</a>
+              <a class="primary-btn" id="downloadConfBtn" href="#">Download .conf</a>
               <button class="secondary-btn" id="copyConfBtn" type="button">Copy Config</button>
             </div>
           </div>
@@ -563,7 +564,8 @@
   <div class="modal-backdrop center" id="tokenModal" hidden>
     <form class="token-card" id="tokenForm" role="dialog" aria-modal="true" aria-labelledby="tokenTitle">
       <h2 id="tokenTitle" data-i18n="token.title">Unlock FreeVPN</h2>
-      <p class="hint">This gateway needs its access token (<code>FREEVPN_TOKEN</code>). It is saved on this device only.</p>
+      <p class="hint" data-i18n="token.hint">This gateway needs its access token (FREEVPN_TOKEN). It is saved on this device only.</p>
+      <p class="hint" data-i18n="token.noToken">No token? Ask the owner to open FreeVPN on a computer, choose Set up phone, then scan the QR code with this phone's camera. If this phone was paired before, ask for a new pairing QR code.</p>
       <label class="sr-only" for="tokenInput" data-i18n="token.placeholder">Gateway token</label>
       <input id="tokenInput" type="password" placeholder="Gateway token" autocomplete="current-password" required data-i18n-placeholder="token.placeholder">
       <div class="token-error" id="tokenError" role="alert" hidden data-i18n="token.rejected">That token was rejected.</div>
@@ -571,10 +573,10 @@
     </form>
   </div>
 
-  <script src="/static/i18n.js?v=3.5.0"></script>
-  <script src="/static/verify.js?v=3.5.0"></script>
-  <script src="/static/places.js?v=3.5.0"></script>
-  <script src="/app.js?v=3.5.0"></script>
-  <script src="/static/sheets.js?v=3.5.0"></script>
+  <script src="/static/i18n.js?v=3.5.1"></script>
+  <script src="/static/verify.js?v=3.5.1"></script>
+  <script src="/static/places.js?v=3.5.1"></script>
+  <script src="/app.js?v=3.5.1"></script>
+  <script src="/static/sheets.js?v=3.5.1"></script>
 </body>
 </html>

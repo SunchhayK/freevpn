@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct HistoryView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var history: ConnectionHistoryStore
     @State private var confirmClear = false
 
@@ -19,13 +20,16 @@ public struct HistoryView: View {
                 HistoryStatTile(title: "Uploaded", value: ByteFormatting.formatTotalBytes(summary.totalBytesOut), symbol: "arrow.up")
             }
 
-            HStack {
+            HStack(spacing: 4) {
                 if let top = summary.topCountryCode {
-                    Text("Most used: \(FlagHelper.flag(for: top)) \(top)")
+                    Text("Most used: \(FlagHelper.flag(for: top)) \(Self.countryName(for: top))")
                 }
                 if summary.dropCount > 0 {
-                    Text("· \(summary.dropCount) dropped")
-                        .foregroundColor(.orange)
+                    if summary.topCountryCode != nil {
+                        Text("·")
+                    }
+                    Text("\(summary.dropCount) dropped")
+                        .foregroundColor(FreeVPNPalette.forColorScheme(colorScheme).amber)
                 }
                 Spacer()
                 Button("Clear History…") { confirmClear = true }
@@ -50,6 +54,7 @@ public struct HistoryView: View {
             } else {
                 List(history.sessions) { session in
                     HistoryRow(session: session)
+                        .listRowSeparator(.visible)
                 }
                 .listStyle(.inset)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -62,6 +67,11 @@ public struct HistoryView: View {
         .confirmationDialog("Clear all connection history?", isPresented: $confirmClear) {
             Button("Clear History", role: .destructive) { history.clear() }
         }
+    }
+
+    /// Full country name for the summary line, so it matches the rows below.
+    static func countryName(for code: String) -> String {
+        Locale.current.localizedString(forRegionCode: code.uppercased()) ?? code.uppercased()
     }
 
     static func formatHours(_ seconds: TimeInterval) -> String {
@@ -143,16 +153,25 @@ private struct HistoryRow: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
-                Text(ByteFormatting.formatDuration(seconds: session.duration))
+                // Same shape as the Connected tile above ("1h 30m"), not a stopwatch.
+                Text(HistoryView.formatHours(session.duration))
                     .font(.system(size: 12, weight: .medium).monospacedDigit())
                 Text("↓\(ByteFormatting.formatTotalBytes(session.bytesIn))  ↑\(ByteFormatting.formatTotalBytes(session.bytesOut))")
                     .font(.system(size: 10.5).monospacedDigit())
                     .foregroundColor(.secondary)
             }
-            Image(systemName: reasonLabel.1)
-                .foregroundColor(reasonLabel.2)
-                .frame(width: 16)
-                .help(reasonLabel.0)
+            // Icon plus word: the icons alone did not say what ended the session.
+            VStack(spacing: 2) {
+                Image(systemName: reasonLabel.1)
+                    .foregroundColor(reasonLabel.2)
+                Text(reasonLabel.0)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .frame(width: 78)
+            .help(reasonLabel.0)
         }
         .padding(.vertical, 3)
         .help(session.server.isEmpty ? reasonLabel.0 : "\(reasonLabel.0) · \(session.server)")

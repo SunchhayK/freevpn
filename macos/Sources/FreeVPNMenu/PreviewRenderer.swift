@@ -5,6 +5,7 @@ import SwiftUI
 enum PreviewRenderError: Error, LocalizedError {
     case imageRenderFailed(String)
     case pngEncodingFailed(String)
+    case fixtureTimedOut
 
     var errorDescription: String? {
         switch self {
@@ -12,6 +13,8 @@ enum PreviewRenderError: Error, LocalizedError {
             return "ImageRenderer failed to produce CGImage for \(name)"
         case .pngEncodingFailed(let name):
             return "PNG encoding failed for \(name)"
+        case .fixtureTimedOut:
+            return "Preview fixture did not finish within 10 s"
         }
     }
 }
@@ -20,6 +23,23 @@ enum PreviewRenderError: Error, LocalizedError {
 private struct PreviewSilentCLI: CLIExecuting {
     func execute(arguments: [String]) async throws -> CLIOutput {
         CLIOutput(exitCode: 0, stdout: Data(), stderr: Data())
+    }
+}
+
+@MainActor
+private final class FixtureBox<Value> {
+    var value: Value?
+}
+
+/// Fails `doctor --json` the way a crashing CLI does.
+private struct PreviewFailingDoctorCLI: CLIExecuting {
+    func execute(arguments: [String]) async throws -> CLIOutput {
+        let stderr = """
+        Traceback (most recent call last):
+          File "us_proxy/commands/doctor_cmd.py", line 41, in run
+        PermissionError: [Errno 13] Permission denied: '/var/run/us-proxy'
+        """
+        return CLIOutput(exitCode: 1, stdout: Data(), stderr: Data(stderr.utf8))
     }
 }
 
@@ -54,6 +74,16 @@ enum PreviewRenderer {
             ("switching-light.png", .light, VPNStore.previewSwitching()),
             ("switching-exposed-dark.png", .dark, VPNStore.previewSwitching(killSwitch: false)),
             ("switching-stuck-dark.png", .dark, VPNStore.previewSwitching(stuckForSeconds: 42)),
+            ("connecting-stuck-dark.png", .dark, VPNStore.previewConnectingStuck()),
+            ("dropped-without-helper-dark.png", .dark, VPNStore.previewDroppedWithoutHelper()),
+            ("dropped-without-helper-light.png", .light, VPNStore.previewDroppedWithoutHelper()),
+            ("killswitch-blocked-dark.png", .dark, try resolve { await VPNStore.previewKillSwitchBlocked() }),
+            ("killswitch-blocked-light.png", .light, try resolve { await VPNStore.previewKillSwitchBlocked() }),
+            ("reconnect-failed-dark.png", .dark, try resolve { await VPNStore.previewReconnectFailed() }),
+            ("reconnect-failed-nokillswitch-dark.png", .dark, try resolve { await VPNStore.previewReconnectFailed(killSwitch: false) }),
+            ("reconnecting-dark.png", .dark, try resolve { await VPNStore.previewReconnecting() }),
+            ("error-dark.png", .dark, try resolve { await VPNStore.previewErrorAlert() }),
+            ("cli-missing-dark.png", .dark, try resolve { await VPNStore.previewCLIMissing() }),
         ]
 
         var writtenPaths: [String] = []
@@ -89,7 +119,43 @@ enum PreviewRenderer {
             )
             writtenPaths.append(fileURL.path)
         }
+
+        let failedURL = dirURL.appendingPathComponent("diagnostics-failed.png")
+        try renderHosted(
+            view: SettingsView(
+                controller: try makeFailedDiagnosticsController(),
+                navigation: SettingsNavigation(tab: .diagnostics)
+            ),
+            size: settingsSize,
+            scheme: .light,
+            to: failedURL
+        )
+        writtenPaths.append(failedURL.path)
         return writtenPaths
+    }
+
+    /// Runs an async fixture to completion. The main run loop drains main-actor
+    /// work while it spins, so the fixture's CLI calls finish here.
+    private static func resolve<Value>(_ make: @escaping @MainActor () async -> Value) throws -> Value {
+        let box = FixtureBox<Value>()
+        Task { @MainActor in
+            box.value = await make()
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while box.value == nil && Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard let value = box.value else {
+            throw PreviewRenderError.fixtureTimedOut
+        }
+        return value
+    }
+
+    /// Diagnostics after `doctor --json` failed: the tab stays, with Run Again.
+    private static func makeFailedDiagnosticsController() throws -> AppController {
+        let diagnostics = DiagnosticsModel(cli: PreviewFailingDoctorCLI())
+        try resolve { await diagnostics.run() }
+        return AppController(store: VPNStore.previewConnected(), diagnostics: diagnostics)
     }
 
     /// An `AppController` over the connected preview store, with sample history
@@ -135,7 +201,7 @@ enum PreviewRenderer {
         DoctorReport(ok: false, checks: [
             DoctorCheck(id: "python", label: "Python runtime", status: .pass, detail: "Python 3.12.4"),
             DoctorCheck(id: "openvpn", label: "OpenVPN binary", status: .pass, detail: "/opt/homebrew/sbin/openvpn 2.6.12"),
-            DoctorCheck(id: "helper", label: "Privileged helper", status: .warn, detail: "Installed helper is older than the CLI. Run: us-proxy vpn helper install"),
+            DoctorCheck(id: "helper", label: "One-Click Connect helper", status: .warn, detail: "Installed helper is older than the CLI. Run: us-proxy vpn helper install"),
             DoctorCheck(id: "pf", label: "Kill switch (pf)", status: .pass, detail: "pf anchor loaded"),
             DoctorCheck(id: "dns", label: "DNS resolution", status: .fail, detail: "Timed out resolving example.com via 1.1.1.1"),
             DoctorCheck(id: "tailscale", label: "Tailscale", status: .unknown, detail: "Not installed"),

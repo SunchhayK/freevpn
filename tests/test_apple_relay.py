@@ -701,6 +701,24 @@ class TestInstallPage(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertIsNone(pattern.match(bad))
 
+    def test_profile_key_leaves_the_address_bar(self):
+        # ?p= carries the long-lived profile key: keep it in sessionStorage
+        # and out of Safari history, but still usable for reloads.
+        self.assertIn('PROFILE_STORE = "freevpn_relay_profile"', self.page_js)
+        self.assertIn("sessionStorage.setItem(PROFILE_STORE, fromUrl)", self.page_js)
+        self.assertIn("sessionStorage.getItem(PROFILE_STORE)", self.page_js)
+        self.assertIn('history.replaceState(null, "", "/install" + (os ? "?os="', self.page_js)
+        self.assertNotIn('params.get("p") ||', self.page_js)
+
+    def test_failed_profile_is_not_reported_as_sent(self):
+        js = self.page_js
+        body = js[js.index("async function download()"):js.index("function applyPlatform()")]
+        check = body.index("await profileAnswers(src)")
+        self.assertLess(check, body.index('document.createElement("iframe")'))
+        self.assertLess(check, body.index('"install.sent"'))
+        self.assertLess(body.index('setStatus("install.failed", "warn")'), body.index('document.createElement("iframe")'))
+        self.assertIn("res.status === 200", js)
+
     def test_countdown_handoff_key_matches(self):
         self.assertIn('STORE_KEY = "freevpn_relay_dl"', self.page_js)
         self.assertIn('RELAY_DL_KEY = "freevpn_relay_dl"', self.app_js)

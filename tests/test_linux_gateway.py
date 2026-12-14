@@ -1213,8 +1213,31 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         self.assertNotIn("auth-user-pass", body)
         self.assertFalse(meta["requires_login"])
         self.assertTrue(meta["download_url"].startswith("https://vpn.example.com/api/ovpn/profile?country=US&download=1"))
-        self.assertIn("token=secret123", meta["download_url"])
+        # The QR carries the profile key, never the gateway token.
+        self.assertIn(f"key={key}", meta["download_url"])
+        self.assertNotIn("token=", meta["download_url"])
+        self.assertNotIn("secret123", meta["download_url"])
         self.assertTrue(meta["qr_svg"].startswith("<svg "))
+
+    def test_ovpn_profile_accepts_profile_key(self):
+        key = (Path(self._tmp.name) / "tunnel" / "profile_key").read_text(encoding="utf-8").strip()
+        servers = [make_server("riseup", "198.51.100.1")]
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(servers, {})):
+            with self._get(f"/api/ovpn/profile?country=US&download=1&key={key}", auth=False) as resp:
+                self.assertEqual(resp.headers["Content-Type"], "application/x-openvpn-profile")
+                self.assertIn("remote 198.51.100.1 1194 udp", resp.read().decode("utf-8"))
+            for bad in ("", "&key=bad", "&key="):
+                with self.subTest(key=bad):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        self._get(f"/api/ovpn/profile?country=US&download=1{bad}", auth=False)
+                    self.assertEqual(ctx.exception.code, 401)
+            # ?token= still works for links made by older PWAs.
+            with self._get("/api/ovpn/profile?country=US&download=1&token=secret123", auth=False) as resp:
+                self.assertEqual(resp.status, 200)
+        # The key opens profile routes only, not the rest of the API.
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            self._get(f"/api/status?key={key}", auth=False)
+        self.assertEqual(ctx.exception.code, 401)
 
     def test_connect_and_rotate_async_flag(self):
         snap = self.gw.status()

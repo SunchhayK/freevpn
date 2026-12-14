@@ -65,13 +65,15 @@ public struct DoctorReport: Codable, Equatable, Sendable {
 }
 
 /// Runs the doctor command for the Diagnostics tab. `.unavailable` means the
-/// CLI does not support it (older build) and the tab should hide itself.
+/// CLI has no doctor command (older build) and the tab should hide itself;
+/// any other error is `.failed`, shown in the tab with a way to run again.
 @MainActor
 public final class DiagnosticsModel: ObservableObject {
     public enum State: Equatable {
         case idle
         case loading
         case loaded(DoctorReport)
+        case failed(String)
         case unavailable(String)
     }
 
@@ -93,6 +95,15 @@ public final class DiagnosticsModel: ObservableObject {
         state == .loading
     }
 
+    /// True only when argparse rejected `doctor` as an unknown command:
+    /// "us-proxy: error: argument <command>: invalid choice: 'doctor' (choose from ...)".
+    /// A missing CLI, a crash or bad JSON is a problem the tab should show.
+    public nonisolated static func isUnsupportedCommand(_ error: Error) -> Bool {
+        guard case CLIError.nonZeroExit(_, let message) = error else { return false }
+        let text = message.lowercased()
+        return text.contains("invalid choice") && text.contains("'doctor'")
+    }
+
     public func run() async {
         guard state != .loading else { return }
         let previous = state
@@ -102,11 +113,13 @@ public final class DiagnosticsModel: ObservableObject {
             state = .loaded(report)
             lastRun = Date()
         } catch {
-            // Keep an earlier good report if a re-run fails transiently.
-            if case .loaded = previous {
+            if Self.isUnsupportedCommand(error) {
+                state = .unavailable(error.localizedDescription)
+            } else if case .loaded = previous {
+                // Keep an earlier good report if a re-run fails transiently.
                 state = previous
             } else {
-                state = .unavailable(error.localizedDescription)
+                state = .failed(error.localizedDescription)
             }
         }
     }

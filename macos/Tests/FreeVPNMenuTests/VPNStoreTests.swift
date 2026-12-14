@@ -20,6 +20,13 @@ actor MockCLIState {
     var startDelayNanos: UInt64 = 0
     /// Artificial latency for `vpn speedtest`, so a switch can land mid-test.
     var speedTestDelayNanos: UInt64 = 0
+    /// Artificial latency for `vpn status` after the answer is formed, so a
+    /// stale answer can arrive after a transition began.
+    var statusDelayNanos: UInt64 = 0
+
+    func setStatusDelay(nanos: UInt64) {
+        statusDelayNanos = nanos
+    }
 
     func setStartDelay(nanos: UInt64) {
         startDelayNanos = nanos
@@ -235,7 +242,9 @@ final class MockCLIExecutor: CLIExecuting {
             let delay = await state.speedTestDelayNanos
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
         }
+        let statusDelay = arguments.prefix(2) == ["vpn", "status"] ? await state.statusDelayNanos : 0
         let data = await state.handle(arguments)
+        if statusDelay > 0 { try? await Task.sleep(nanoseconds: statusDelay) }
         return CLIOutput(exitCode: 0, stdout: data, stderr: Data())
     }
 }
@@ -259,6 +268,65 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertEqual(store.countries.count, 2)
         XCTAssertFalse(store.status.running)
         XCTAssertEqual(store.phase, .disconnected)
+    }
+
+    func testASecondConnectWhileOneIsRunningIsIgnored() async {
+        let cli = MockCLIExecutor()
+        await cli.state.setStartDelay(nanos: 300_000_000)
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+
+        let first = Task { await store.connect(countryCode: "US") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.phase, .connecting)
+        await store.connect(countryCode: "JP")  // ignored: one connect at a time
+        await first.value
+
+        let starts = await cli.state.recordedArgs.filter { $0.prefix(2) == ["vpn", "start"] }
+        XCTAssertEqual(starts.count, 1)
+        XCTAssertEqual(store.status.country, "US")
+        XCTAssertEqual(store.phase, .connected)
+    }
+
+    func testAStatusAnswerFromBeforeAConnectCannotFlipThePhaseBack() async {
+        let cli = MockCLIExecutor()
+        await cli.state.setStatusDelay(nanos: 300_000_000)
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+
+        let stalePoll = Task { await store.refreshStatus(checkEgress: false) }  // answers "not running", late
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await cli.state.setStatusDelay(nanos: 0)
+        await store.connect(countryCode: "US")
+        XCTAssertEqual(store.phase, .connected)
+
+        await stalePoll.value
+        XCTAssertEqual(store.phase, .connected, "a status requested before the connect must not resurrect the power button")
+        XCTAssertTrue(store.status.running)
+    }
+
+    func testBackgroundPollFailuresStayQuiet() async {
+        struct FailingCLI: CLIExecuting {
+            func execute(arguments: [String]) async throws -> CLIOutput {
+                throw CLIError.nonZeroExit(code: 1, message: "boom")
+            }
+        }
+        let store = VPNStore(cli: FailingCLI(), defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.refreshStatus(checkEgress: false, surfaceErrors: false)
+        XCTAssertNil(store.lastError)
+        await store.refreshStatus(checkEgress: false)
+        XCTAssertEqual(store.lastError, "boom")
+    }
+
+    func testMenuBarWarnsWhenTheKillSwitchBlocksWithNoTunnel() async {
+        struct BlockedCLI: CLIExecuting {
+            func execute(arguments: [String]) async throws -> CLIOutput {
+                CLIOutput(exitCode: 0, stdout: Data(#"{"ok": true, "running": false, "firewall": true}"#.utf8), stderr: Data())
+            }
+        }
+        let store = VPNStore(cli: BlockedCLI(), defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.refreshStatus(checkEgress: false)
+        XCTAssertTrue(store.status.killSwitchBlocked)
+        XCTAssertEqual(store.menuBarSymbolName, "exclamationmark.shield.fill")
     }
 
     func testConnectSwitchDisconnectAndNoKillSwitchFlags() async {
@@ -286,7 +354,9 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertNotNil(startUS)
         XCTAssertTrue(startUS?.contains("--no-killswitch") == true)
         XCTAssertTrue(startUS?.contains("--server-id") == true)
-        XCTAssertFalse(startUS?.contains("--switch") == true)
+        // Every start carries --switch: a no-op when nothing runs, and the only
+        // way a tunnel the app did not know about gets replaced, not refused.
+        XCTAssertTrue(startUS?.contains("--switch") == true)
 
         let startJP = recorded.first { $0.prefix(2) == ["vpn", "start"] && $0.contains("JP") }
         XCTAssertNotNil(startJP)

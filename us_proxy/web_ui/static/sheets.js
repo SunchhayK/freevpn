@@ -201,8 +201,8 @@
       }
     });
     const dl = el("a", "chip-btn", t("btn.download"));
-    dl.href = A.withToken("/api/devices/config?download=1&id=" + encodeURIComponent(dev.id));
-    dl.setAttribute("download", "");
+    A.bindDownload(dl, "/api/devices/config?download=1&id=" + encodeURIComponent(dev.id), "freevpn.conf",
+      (msg) => setError("devicesError", msg));
     const renameBtn = chip(t("btn.rename"), () => startRename(li, dev));
     actions.append(qrBtn, dl, renameBtn);
     if (dev.id !== "default") {

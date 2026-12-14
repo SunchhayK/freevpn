@@ -484,7 +484,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
-        if not self._authorized():
+        # OpenVPN Connect fetches a scanned .ovpn URL without a Bearer header,
+        # so that one route also takes the profile key instead of the token.
+        ovpn_key_ok = path == "/api/ovpn/profile" and self._profile_key_ok(query)
+        if not (ovpn_key_ok or self._authorized()):
             self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
 
@@ -556,8 +559,9 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             value = (query.get(name) or [""])[0]
             if value:
                 params[name] = value
+        # The profile key, never FREEVPN_TOKEN: this URL ends up in a QR on screen.
         if self.server.auth_token:
-            params["token"] = self.server.auth_token
+            params["key"] = self.server.gateway.profile_key()
         origin = self._tunnel_origin(query) or "http://127.0.0.1:8787"
         url = f"{origin}/api/ovpn/profile?{urllib.parse.urlencode(params)}"
         try:

@@ -1703,6 +1703,10 @@ class LinuxVpnGateway:
                 _write_private(key_file, self._profile_key + "\n")
             return self._tunnel_uuid, self._profile_key
 
+    def profile_key(self) -> str:
+        """The key phone apps put in profile URLs (``?key=``) instead of the token."""
+        return self._ensure_tunnel_secrets()[1]
+
     def verify_profile_key(self, candidate: str) -> bool:
         _uuid, key = self._ensure_tunnel_secrets()
         return bool(candidate) and hmac.compare_digest(str(candidate), key)

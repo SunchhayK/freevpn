@@ -460,6 +460,10 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
     public let requestedProvider: String
     /// True when the tunnel picks the fastest provider automatically.
     public let autoProvider: Bool
+    /// Why the last tunnel went down, as the CLI recorded it: "stopped",
+    /// "switched", "rotated", "rollback"; "" while running or after a crash.
+    public let stopReason: String
+    public let stoppedAt: Double?
     public let error: String?
 
     public init(
@@ -495,6 +499,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         helperInstalled: Bool? = nil,
         requestedProvider: String = "",
         autoProvider: Bool? = nil,
+        stopReason: String = "",
+        stoppedAt: Double? = nil,
         error: String? = nil
     ) {
         self.ok = ok
@@ -536,6 +542,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         self.helperInstalled = helperInstalled
         self.requestedProvider = requestedProvider
         self.autoProvider = autoProvider ?? requestedProvider.isEmpty
+        self.stopReason = stopReason
+        self.stoppedAt = stoppedAt
         self.error = error
     }
 
@@ -557,6 +565,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         case helperInstalled = "helper_installed"
         case requestedProvider = "requested_provider"
         case autoProvider = "auto_provider"
+        case stopReason = "stop_reason"
+        case stoppedAt = "stopped_at"
     }
 
     public init(from decoder: Decoder) throws {
@@ -600,6 +610,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         helperInstalled = try container.decodeIfPresent(Bool.self, forKey: .helperInstalled)
         requestedProvider = try container.decodeIfPresent(String.self, forKey: .requestedProvider) ?? ""
         autoProvider = try container.decodeIfPresent(Bool.self, forKey: .autoProvider) ?? requestedProvider.isEmpty
+        stopReason = try container.decodeIfPresent(String.self, forKey: .stopReason) ?? ""
+        stoppedAt = try container.decodeIfPresent(Double.self, forKey: .stoppedAt)
         error = try container.decodeIfPresent(String.self, forKey: .error)
     }
 
@@ -633,6 +645,17 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
 
     public var killSwitchBlocked: Bool {
         !running && firewall
+    }
+
+    /// Stop reasons a person (or a deliberate switch / rotate) writes. A tunnel
+    /// that died on its own leaves no reason behind, and "rollback" means a
+    /// start that failed, so both still count as drops.
+    public static let deliberateStopReasons: Set<String> = ["stopped", "switched", "rotated", "user", "quit"]
+
+    /// True when the tunnel is down because something asked for it: this app,
+    /// `./us-proxy vpn stop` in a terminal, or `vpn watch`. Never a crash.
+    public var isDeliberateStop: Bool {
+        !running && Self.deliberateStopReasons.contains(stopReason)
     }
 
     public func preservingDetails(from previous: VPNStatusResponse) -> VPNStatusResponse {

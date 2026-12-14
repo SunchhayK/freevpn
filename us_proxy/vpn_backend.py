@@ -150,6 +150,10 @@ LAUNCHD_LABEL = "com.usproxy.vpn"
 #: us and is reachable over the tunnel. While the kill switch is loaded
 #: everything outside the tunnel is blocked, and ``vpn stop`` removes it.
 TUNNEL_DNS_SERVERS = ("1.1.1.1", "9.9.9.9")
+#: ``vpn.state`` keys that describe the kill switch and in-tunnel resolver.
+LEAK_PROTECTION_KEYS = ("firewall", "dns", "tunnel_if", "service", "dns_previous")
+#: ``error_code`` of a start refused because another country's tunnel is up.
+ERROR_OTHER_TUNNEL_RUNNING = "other_tunnel_running"
 
 DEFAULT_REMOTE_PORT = 1194
 DEFAULT_REMOTE_PROTO = "udp"
@@ -1782,6 +1786,12 @@ class VpnBackend:
                     result["firewall"] = True
                     result["tunnel_if"] = tunnel_if
                     self.write_state(result)
+                else:
+                    # The removal flushed the whole anchor, a dead tunnel's
+                    # leftover rules included, so nothing is armed now.  Saying
+                    # so keeps the rollback from recording that leftover as
+                    # still in force (see :meth:`_leftover_protection`).
+                    result["firewall"] = False
             # The rules always come off before the resolvers are repointed: a
             # restore that ran first would hand traffic to a resolver the
             # anchor still blocks.
@@ -2008,6 +2018,10 @@ class VpnBackend:
                         f"a tunnel to {running_target} is already running; "
                         f"run './us-proxy vpn stop' before starting {self.country}"
                     )
+                    # The request was not honoured, so this is an error too,
+                    # with a code a client can branch on without the wording.
+                    state["error"] = state["warning"]
+                    state["error_code"] = ERROR_OTHER_TUNNEL_RUNNING
                     return state
                 # A leftover tunnel can be stuck restarting against a relay that
                 # never authenticates, and then the host still exits through its
@@ -2172,6 +2186,13 @@ class VpnBackend:
             extra["rotation_relays"] = list(rotation_relays)
         if self.provider == "all":
             extra["rotation_providers"] = list(rotation_providers)
+        # A tunnel that died without ``stop()`` left the service on our
+        # in-tunnel resolver, so capturing again would record that as the
+        # original.  Carry the first capture over, as the already-running
+        # branch does, so the next stop restores the user's own resolvers.
+        leftover_previous = self.read_state().get("dns_previous")
+        if leftover_previous is not None:
+            extra["dns_previous"] = leftover_previous
 
         # Only the passwordless helper may walk several provider batches; an
         # interactive admin prompt per attempt would be unbearable.
@@ -2296,6 +2317,7 @@ class VpnBackend:
                 f"OpenVPN did not report a pid within {timeout:g}s; "
                 f"see {self.log_file}"
             )
+            result.update(self._leftover_protection(result, self.read_state()))
             self.write_state(result)
             return result
 
@@ -2361,6 +2383,33 @@ class VpnBackend:
             return f"egress was {ip} ({country}), not {self.country}"
         return f"egress was {seen}, not {self.country}"
 
+    def _leftover_protection(
+        self, result: Dict[str, Any], archived: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Leak-protection keys a dead tunnel left armed that ``result`` did not replace.
+
+        A tunnel that died without ``stop()`` keeps its anchor loaded and its
+        keys in ``vpn.state``.  A fresh attempt that fails before installing
+        its own must keep them recorded: the user chose a kill switch, and
+        ``vpn stop`` only removes an anchor the state says is armed.  An
+        already-running tunnel's keys are its own, so they never count, and
+        neither do they once this attempt touched the anchor: its cleanup
+        leaves ``firewall`` set (``False`` after a removal that flushed the
+        leftover too), so only an attempt that never reached the ``pf`` step
+        keeps them.
+        """
+        if (
+            result.get("already_running")
+            or result.get("firewall") is not None
+            or not archived.get("firewall")
+        ):
+            return {}
+        return {
+            key: archived[key]
+            for key in LEAK_PROTECTION_KEYS
+            if archived.get(key) is not None
+        }
+
     def _rollback(
         self, result: Dict[str, Any], reason: str, *, demote: bool = True
     ) -> Dict[str, Any]:
@@ -2375,6 +2424,11 @@ class VpnBackend:
         ``demote`` is false when the failure was ours, not the relay's: a
         verified tunnel whose kill-switch or resolver step failed is a working
         relay, and blacklisting it there removes it from the pool for good.
+
+        A kill switch left loaded by a tunnel that died on its own stays armed
+        and recorded when this attempt never installed its own (see
+        :meth:`_leftover_protection`): the host stays protected after a failed
+        reconnect, and ``vpn stop`` can still take it off.
         """
         endpoints = [
             entry for entry in result.get("servers") or [] if isinstance(entry, dict)
@@ -2403,8 +2457,12 @@ class VpnBackend:
         # keys fill the gaps.  Copied into a local dict: ``result`` is not
         # touched until the teardown has actually run.
         teardown_state: Dict[str, Any] = dict(result)
-        for key in ("dns_previous", "service", "firewall", "dns", "tunnel_if"):
-            if teardown_state.get(key) is None and archived.get(key) is not None:
+        leftover = self._leftover_protection(result, archived)
+        for key in LEAK_PROTECTION_KEYS:
+            if leftover:
+                # Kept armed: neither the anchor nor the resolvers are touched.
+                teardown_state.pop(key, None)
+            elif teardown_state.get(key) is None and archived.get(key) is not None:
                 teardown_state[key] = archived[key]
         # A tunnel whose exit is not the target country has already taken over
         # the default route, so say so rather than report a running tunnel that
@@ -2428,12 +2486,21 @@ class VpnBackend:
         for key in ("session_id", "session_started_at"):
             result.pop(key, None)
         result.update(
-            {"running": False, "started": False, "pid": None, "error": reason}
+            {
+                "running": False,
+                "started": False,
+                "pid": None,
+                "error": reason,
+                "stop_reason": "rollback",
+                "stopped_at": time.time(),
+            }
         )
-        # A rolled-back tunnel reports no protection: the keys above describe
-        # what the failed attempt had, not what is in force now.
-        for key in ("firewall", "dns", "tunnel_if", "service", "dns_previous"):
+        # A rolled-back tunnel reports no protection of its own: the keys above
+        # describe what the failed attempt had, not what is in force now.  A
+        # leftover anchor that was kept is in force, so it stays recorded.
+        for key in LEAK_PROTECTION_KEYS:
             result.pop(key, None)
+        result.update(leftover)
         self.write_state(result)
         return result
 
@@ -2958,6 +3025,11 @@ class VpnBackend:
             "session_started_at": session_started_at,
             "uptime_s": uptime_s,
             "session_id": str(archived.get("session_id") or "") if pid is not None else "",
+            # Written only by a deliberate stop (``_record_stop``); a start
+            # replaces the whole state, so a tunnel that died on its own is
+            # down with no reason.  That is how a client tells the two apart.
+            "stop_reason": str(archived.get("stop_reason") or "") if pid is None else "",
+            "stopped_at": archived.get("stopped_at") if pid is None else None,
             "helper_installed": self._helper_active(),
             "profile": str(self.profile_file),
             "pid_file": str(self.pid_file),

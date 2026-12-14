@@ -69,6 +69,15 @@ public struct RegionPickerView: View {
             RoundedRectangle(cornerRadius: 8)
                 .stroke(palette.hairline, lineWidth: 1)
         )
+        // Reads as locked together with the rows below it.
+        .disabled(listLocked)
+        .opacity(listLocked ? 0.45 : 1)
+    }
+
+    /// Nothing in the list can be clicked: a start or stop is running, or
+    /// there is no list to filter yet.
+    private var listLocked: Bool {
+        store.phase.isTransitioning || !store.networkOnline || (store.countries.isEmpty && store.hasLoadedOnce)
     }
 
     private var selectedProviderTitle: String {
@@ -136,6 +145,8 @@ public struct RegionPickerView: View {
             .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
+            .disabled(listLocked)
+            .opacity(listLocked ? 0.6 : 1)
             .accessibilityLabel(selectedProviderTitle)
             .help("Show and connect through one provider, or let FreeVPN pick the fastest")
     }
@@ -145,15 +156,60 @@ public struct RegionPickerView: View {
         let sections = store.groupedCountries
         let content = LazyVStack(alignment: .leading, spacing: 2) {
             if sections.isEmpty {
-                Text(store.countries.isEmpty ? "Loading locations…" : "No matching locations")
-                    .font(.system(size: 11))
-                    .foregroundColor(palette.textMuted)
+                if store.cliUnavailable && store.countries.isEmpty {
+                    // The hero says how to fix it; Check Again looks the tool up afresh.
+                    VStack(spacing: 8) {
+                        Text("Locations appear once the us-proxy tool is found.")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.textMuted)
+                            .multilineTextAlignment(.center)
+                        Button("Check Again") {
+                            Task { await store.refreshAll() }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(palette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(palette.cardElevated)
+                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                        .help("Look for the us-proxy tool again, after moving the app back")
+                    }
                     .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 24)
+                    .padding(.top, 88)
+                    .padding(.bottom, 24)
+                } else if store.countries.isEmpty && store.hasLoadedOnce && !store.isRefreshing {
+                    // The load finished with nothing: the CLI failed or returned nothing.
+                    // The hero shows the error; this offers the retry.
+                    VStack(spacing: 8) {
+                        Text("Couldn't load locations")
+                            .font(.system(size: 11))
+                            .foregroundColor(palette.textMuted)
+                        Button("Try Again") {
+                            Task { await store.refreshAll() }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(palette.textPrimary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(palette.cardElevated)
+                        .clipShape(Capsule())
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 20)
+                } else {
+                    Text(store.countries.isEmpty ? "Loading locations…" : "No matching locations")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.textMuted)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 24)
+                }
             } else {
                 ForEach(sections) { section in
                     VStack(alignment: .leading, spacing: 2) {
                         SectionHeader(title: section.group.rawValue, palette: palette)
+                            .opacity(listLocked ? 0.6 : 1)
 
                         ForEach(section.countries) { country in
                             CountryRowView(
@@ -209,9 +265,22 @@ private struct CountryRowView: View {
     /// Connected here and switching provider or server within this country.
     private var isSwitchingHere: Bool { isConnectedCountry && store.phase == .connecting && isConnectingTarget }
     private var isConnectedOffline: Bool { isConnectedCountry && !store.networkOnline }
+    private var rowsLocked: Bool { store.phase.isTransitioning || !store.networkOnline }
+    /// Auto-reconnect is counting down towards this country.
+    private var isReconnectTarget: Bool {
+        store.reconnectState.isActive && !isConnectedCountry
+            && store.selectedCountryCode.caseInsensitiveCompare(country.code) == .orderedSame
+    }
+    /// The destination of a connect, switch or reconnect: styled like the live row so the eye lands on it.
+    private var isIncoming: Bool { (isConnectingTarget && !isConnectedCountry) || isReconnectTarget }
+    /// Row carries state (live tunnel here, or on its way here).
+    private var isHighlighted: Bool { isConnectedCountry || isIncoming }
     /// Row accent: emerald when the tunnel here is healthy, amber when not.
-    private var accent: Color { isLeaving || isSwitchingHere || isConnectedOffline ? palette.amber : palette.emerald }
+    private var accent: Color {
+        isLeaving || isSwitchingHere || isConnectedOffline || isIncoming ? palette.amber : palette.emerald
+    }
     private var statusSymbol: String {
+        if isIncoming { return "arrow.triangle.2.circlepath" }
         if isLeaving { return "arrow.right.circle.fill" }
         if isSwitchingHere { return "arrow.triangle.2.circlepath" }
         if isConnectedOffline { return "wifi.slash" }
@@ -219,6 +288,9 @@ private struct CountryRowView: View {
     }
 
     private var cityLine: String {
+        if isReconnectTarget {
+            return "Reconnecting…"
+        }
         if isConnectingTarget && !isConnectedCountry {
             return "Connecting…"
         }
@@ -229,9 +301,9 @@ private struct CountryRowView: View {
             return "Switching…"
         }
         if isConnectedCountry {
-            return store.networkOnline ? "Connected" : "Connected · offline"
+            return store.networkOnline ? "Connected" : "Waiting for network"
         }
-        let cities = country.citiesSummary(limit: 2)
+        let cities = country.citiesSummary(limit: country.cities.count > 2 ? 1 : 2)
         if !cities.isEmpty {
             return cities
         }
@@ -242,6 +314,9 @@ private struct CountryRowView: View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Button {
+                    // Highlighted rows stay enabled so they keep their colour; a tap
+                    // on one while the list is locked does nothing.
+                    guard !rowsLocked else { return }
                     Task {
                         await store.connect(
                             countryCode: country.code,
@@ -257,18 +332,18 @@ private struct CountryRowView: View {
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(country.name)
-                                .font(.system(size: 13, weight: isConnectedCountry ? .semibold : .medium))
-                                .foregroundColor(isConnectedCountry ? accent : palette.textPrimary)
+                                .font(.system(size: 13, weight: isHighlighted ? .semibold : .medium))
+                                .foregroundColor(isHighlighted && !isLeaving ? accent : palette.textPrimary)
                                 .lineLimit(1)
                             HStack(spacing: 3) {
-                                if isConnectedCountry {
+                                if isHighlighted {
                                     Image(systemName: statusSymbol)
                                         .font(.system(size: 9.5))
-                                        .foregroundColor(accent)
+                                        .foregroundColor(isLeaving ? palette.textMuted : accent)
                                 }
                                 Text(cityLine)
                                     .font(.system(size: 11))
-                                    .foregroundColor(isConnectedCountry ? accent : palette.textMuted)
+                                    .foregroundColor(isHighlighted && !isLeaving ? accent : palette.textMuted)
                                     .lineLimit(1)
                             }
                             .help(country.cities.isEmpty ? "" : "Cities: \(country.cities.joined(separator: ", "))")
@@ -281,7 +356,7 @@ private struct CountryRowView: View {
                             Text("Connect")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(palette.emerald)
-                        } else if let ping = country.bestPingMs {
+                        } else if let ping = country.bestPingMs, store.networkOnline {
                             Text("\(ping) ms")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 .foregroundColor(ping > 200 ? palette.amber : (isConnectedCountry ? palette.textSecondary : palette.textMuted))
@@ -305,6 +380,8 @@ private struct CountryRowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(rowsLocked)
+                .opacity(rowsLocked ? 0.5 : 1)
                 .accessibilityLabel(fav ? "Remove \(country.name) from favorites" : "Add \(country.name) to favorites")
                 .help(fav ? "Remove from favorites" : "Add to favorites")
 
@@ -319,14 +396,22 @@ private struct CountryRowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(rowsLocked)
+                .opacity(rowsLocked ? 0.5 : 1)
                 .accessibilityLabel(isExpanded ? "Hide servers in \(country.name)" : "Show servers in \(country.name)")
                 .help("Choose a provider or server in \(country.name)")
             }
             .padding(.leading, 8)
             .padding(.trailing, 4)
             .padding(.vertical, 5)
+            // One connect at a time: rows go quiet while a start or stop runs,
+            // and while there is no network for a connect to use.
+            .disabled(rowsLocked && !isHighlighted)
+            .opacity(rowsLocked && !isHighlighted ? 0.75 : 1)
             .background(
-                isConnectedCountry
+                // The row being left keeps its amber text but gives up the fill, so
+                // the destination is the one block of colour in the list.
+                isHighlighted && !isLeaving
                     ? accent.opacity(0.10)
                     : (isHovering || isExpanded ? palette.cardElevated : Color.clear)
             )
@@ -343,6 +428,7 @@ private struct CountryRowView: View {
 
             if isExpanded {
                 expandedServerList
+                    .disabled(rowsLocked)
             }
         }
     }
@@ -378,16 +464,21 @@ private struct CountryRowView: View {
                 Button {
                     Task { await store.loadServersIfNeeded(for: code, forceProbe: true) }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(palette.textMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Refresh")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundColor(palette.textMuted)
+                    .frame(height: 24)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(store.loadingServersFor.contains(code))
                 .accessibilityLabel("Measure latency again")
-                .help("Measure latency again")
+                .help("Measure latency to each provider again")
             }
             .padding(.horizontal, 8)
 
@@ -566,12 +657,12 @@ private struct DetailRow: View {
                         .foregroundColor(pingColor)
                 }
 
-                if isActive {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(palette.emerald)
-                        .frame(width: 12)
-                }
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(palette.emerald)
+                    .frame(width: 12)
+                    .opacity(isActive ? 1 : 0)
+                    .accessibilityHidden(!isActive)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)

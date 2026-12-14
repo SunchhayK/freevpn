@@ -1224,7 +1224,9 @@ class TestVpnLeakProtection(LeakProtectionHarness):
                     dns.set_resolvers.call_args_list[-1],
                     mock.call(self.SERVICE, ["192.168.1.1"]),
                 )
-                self.assertNotIn("firewall", result)
+                # Recorded as off, not left unset: the removal flushed the whole
+                # anchor, so a rollback must not re-arm a dead tunnel's leftover.
+                self.assertIs(result["firewall"], False)
 
     def test_killswitch_off_resolves_in_tunnel_without_the_firewall(self):
         holder = {}
@@ -1389,6 +1391,77 @@ class TestVpnLeakProtection(LeakProtectionHarness):
         self.assertIs(state["firewall"], True)
         self.assertEqual(state["tunnel_if"], "utun4")
         self.assertEqual(state["service"], self.SERVICE)
+
+    # A tunnel that died without ``stop()``: its anchor and keys stay behind,
+    # and the resolvers still point at the dead tunnel's in-tunnel resolver.
+    CRASHED_ARMED = {
+        "running": True,
+        "pid": 4242,
+        "server": "47.185.19.135",
+        "egress": vpn_backend.EGRESS_US,
+        "firewall": True,
+        "service": "Wi-Fi",
+        "dns": "1.1.1.1",
+        "tunnel_if": "utun3",
+        "dns_previous": ["192.168.1.1"],
+    }
+
+    def _restart_after_a_drop(self, tmp, rule_count):
+        holder = {}
+        runner = SeamPrivilegedRunner(
+            rule_count=rule_count,
+            on_run=lambda batch: holder["backend"].pid_file.write_text("4242\n"),
+        )
+        backend = self._seam(
+            tmp, runner, geo_lookup=lambda **kwargs: US_GEO, openvpn=FAKE_OPENVPN
+        )
+        holder["backend"] = backend
+        backend.write_state(dict(self.CRASHED_ARMED))
+        dns = self._patch_dns(previous=["1.1.1.1"])
+        self._patch_netstat()
+        with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+            with mock.patch.object(backend, "_wait_for_exit", return_value=True):
+                with mock.patch.object(
+                    backend, "current_remote", return_value="203.0.113.9:1194"
+                ):
+                    result = backend.start(
+                        servers=[vpn_server()], timeout=0.05, poll_interval=0.0
+                    )
+        return backend, runner, dns, result
+
+    def test_a_restart_whose_own_kill_switch_failed_does_not_rearm_the_leftover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, runner, dns, result = self._restart_after_a_drop(tmp, "0\n")
+            state = backend.read_state()
+            remove = vpn_backend.firewall.remove_commands(str(tmp))
+
+        self.assertFalse(result["running"])
+        self.assertIn("no rules", result["error"])
+        # The cleanup flushed the shared anchor, the dead tunnel's rules with
+        # it, so nothing is armed and the state must not claim otherwise.
+        self.assertIn(remove, runner.calls)
+        self.assertNotIn("firewall", state)
+        self.assertNotIn("tunnel_if", state)
+        self.assertEqual(state["stop_reason"], "rollback")
+        # The user's own resolvers came back, not the dead tunnel's.
+        dns.get_resolvers.assert_not_called()
+        self.assertEqual(
+            dns.set_resolvers.call_args_list[-1],
+            mock.call(self.SERVICE, ["192.168.1.1"]),
+        )
+
+    def test_a_restart_after_a_drop_keeps_the_original_resolvers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend, _runner, dns, result = self._restart_after_a_drop(tmp, "5\n")
+            state = backend.read_state()
+
+        self.assertTrue(result["running"])
+        self.assertIs(state["firewall"], True)
+        self.assertEqual(state["tunnel_if"], "utun4")
+        # The live capture is skipped: the dead tunnel's 1.1.1.1 is not the
+        # user's resolver, and the next stop must restore the original.
+        dns.get_resolvers.assert_not_called()
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
 
     def test_a_parse_error_is_quoted_in_the_failure_message(self):
         # ``pfctl -f`` writes the syntax error to stderr, which the install
@@ -2204,6 +2277,8 @@ class TestVpnLifecycle(unittest.TestCase):
         self.assertTrue(result["running"])
         self.assertIn("US", result["warning"])
         self.assertIn("SG", result["warning"])
+        self.assertEqual(result["error_code"], vpn_backend.ERROR_OTHER_TUNNEL_RUNNING)
+        self.assertEqual(result["error"], result["warning"])
         self.assertEqual(state["bad_servers"], ["9.9.9.9"])
         self.assertTrue(state["running"])
         self.assertEqual(runner.calls, [])

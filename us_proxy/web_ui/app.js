@@ -193,12 +193,6 @@
     return Math.round(val) + " B/s";
   }
 
-  // Download links cannot send headers, so they carry the token in the query.
-  function withToken(path) {
-    if (!state.token) return path;
-    return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(state.token);
-  }
-
   class UnauthorizedError extends Error {}
 
   async function api(path, options = {}) {
@@ -217,6 +211,50 @@
     }
     if (!res.ok && !data.error) throw new Error("Request failed: " + res.status);
     return data;
+  }
+
+  // File downloads go through fetch so the token rides in the Authorization
+  // header. A token in the query string would linger in history and server logs.
+  async function downloadFile(path, fallbackName) {
+    const headers = {};
+    if (state.token) headers.Authorization = "Bearer " + state.token;
+    const res = await fetch(path, { cache: "no-store", headers });
+    if (res.status === 401) {
+      showTokenModal(Boolean(state.token));
+      throw new UnauthorizedError("Gateway token required");
+    }
+    if (!res.ok) {
+      let msg = "Request failed: " + res.status;
+      try {
+        const data = await res.json();
+        if (data && data.error) msg = data.error;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    const named = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
+    const url = URL.createObjectURL(await res.blob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = (named && named[1]) || fallbackName;
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  // Point a download <a> at a token-free path and fetch it on tap.
+  function bindDownload(link, path, fallbackName, onError) {
+    link.href = path;
+    link.onclick = (e) => {
+      e.preventDefault();
+      downloadFile(path, fallbackName).then(() => {
+        const dlError = $("wgDownloadError");
+        if (dlError) dlError.hidden = true;
+      }).catch((err) => {
+        if (!(err instanceof UnauthorizedError)) (onError || showError)(err.message);
+      });
+    };
   }
 
   // For endpoints newer gateways add: resolves to null on 404 (feature absent)
@@ -1540,6 +1578,8 @@
   }
 
   async function loadWireGuardConfig(endpointHost = "") {
+    const dlError = $("wgDownloadError");
+    dlError.hidden = true;
     $("qrBox").innerHTML = '<div class="empty-msg">Generating QR code...</div>';
     try {
       const qs = endpointHost ? "?endpoint=" + encodeURIComponent(endpointHost) : "";
@@ -1547,8 +1587,10 @@
       state.wgConfigText = res.config || "";
       state.wgEndpoint = res.endpoint || "";
       $("customEndpointInput").value = res.endpoint || "";
-      $("downloadConfBtn").href = withToken("/api/wireguard/config?download=1" +
-        (endpointHost ? "&endpoint=" + encodeURIComponent(endpointHost) : ""));
+      bindDownload($("downloadConfBtn"), "/api/wireguard/config?download=1" +
+        (endpointHost ? "&endpoint=" + encodeURIComponent(endpointHost) : ""), "freevpn.conf",
+        // The QR stays on screen; wgLiveBanner is rewritten by every status poll.
+        (msg) => { dlError.textContent = msg; dlError.hidden = false; });
 
       const presets = $("endpointPresets");
       presets.innerHTML = "";
@@ -1766,7 +1808,7 @@
     banner.className = "wg-live-banner";
     $("ovpnQrBox").innerHTML = '<div class="empty-msg">Generating QR code...</div>';
     const dl = "/api/ovpn/profile?country=" + encodeURIComponent(country) + "&download=1";
-    $("downloadOvpnBtn").href = withToken(dl);
+    bindDownload($("downloadOvpnBtn"), dl, "freevpn.ovpn", (msg) => { banner.textContent = msg; });
     try {
       const res = await api("/api/ovpn/profile?country=" + encodeURIComponent(country));
       if (!res.ok) {
@@ -2318,7 +2360,7 @@
     api,
     apiOptional,
     UnauthorizedError,
-    withToken,
+    bindDownload,
     escapeHtml,
     fmtBytes,
     flagOf,
