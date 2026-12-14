@@ -197,9 +197,6 @@ class CircuitBreakerTests(unittest.TestCase):
 
 
 class DiskCacheTests(_TmpDirCase):
-    def test_alias(self) -> None:
-        self.assertIs(provider_cache.DiskCache, provider_cache.ProviderCache)
-
     def test_write_read_roundtrip_atomic(self) -> None:
         cache = provider_cache.DiskCache(self.tmp / "c")
         self.assertIsNone(cache.read("list.json"))

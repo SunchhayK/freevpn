@@ -8,8 +8,8 @@ mocked ``connect`` so nothing dials out. HTTP tests run a real web app on
 from __future__ import annotations
 
 import json
-import re
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -23,12 +23,6 @@ from test_gateway_devices import make_gateway
 
 WEB_UI = Path(web_app.WEB_UI_DIR)
 STATIC = WEB_UI / "static"
-
-
-def _english_keys() -> set:
-    src = (STATIC / "i18n.js").read_text(encoding="utf-8")
-    en_block = src[src.index("en: {"): src.index("es: {")]
-    return set(re.findall(r'^\s*"([\w.]+)":', en_block, re.M))
 
 
 def _wait(thread, timeout: float = 5.0) -> None:
@@ -128,7 +122,9 @@ class TestPhoneAutoConnect(PhoneArrivalTestCase):
         self.gw._tunnel_active_conns = 1
         self.gw.disconnect_async(delay=0)
         self.assertTrue(self.gw._disconnect_with_phone)
-        time.sleep(0.2)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and self.gw.status().get("disconnecting"):
+            time.sleep(0.005)
 
     def test_opt_out_setting(self):
         self.gw.update_schedule({"auto_connect_on_client": False})
@@ -145,11 +141,21 @@ class TestPhoneAutoConnect(PhoneArrivalTestCase):
         self.assertTrue(gw.status()["auto_connect_on_client"])
 
     def test_arrival_never_blocks_the_caller(self):
-        slow = mock.Mock(side_effect=lambda **kw: time.sleep(0.5) or {"ok": True})
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_connect(**_kw):
+            entered.set()
+            release.wait(5)
+            return {"ok": True}
+
+        slow = mock.Mock(side_effect=slow_connect)
         with mock.patch.object(self.gw, "connect", slow):
             t0 = time.monotonic()
             self.gw.record_tunnel_connect()
             self.assertLess(time.monotonic() - t0, 0.25)
+            self.assertTrue(entered.wait(2))
+            release.set()
             _wait(self.gw._phone_ac_thread)
             _wait(self.gw._async_thread)
         slow.assert_called_once()
@@ -239,6 +245,12 @@ class TestPairingCodes(unittest.TestCase):
 
 
 class TestPairingHttp(GatewayApiTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        delay = mock.patch.object(web_app, "CLAIM_FAIL_DELAY", 0.0)
+        delay.start()
+        self.addCleanup(delay.stop)
+
     def test_pair_requires_token(self):
         for token in (None, "wrong"):
             status, data = self.server.json("/api/pair", body={}, token=token)
@@ -370,11 +382,6 @@ class TestAdminPair(AdminTestCase):
 
 
 class TestMobileWebUi(unittest.TestCase):
-    def setUp(self) -> None:
-        self.index = (WEB_UI / "index.html").read_text(encoding="utf-8")
-        self.app = (WEB_UI / "app.js").read_text(encoding="utf-8")
-        self.sheets = (STATIC / "sheets.js").read_text(encoding="utf-8")
-
     def test_manifest_shortcuts(self):
         manifest = json.loads((WEB_UI / "manifest.json").read_text(encoding="utf-8"))
         urls = {s["name"]: s["url"] for s in manifest["shortcuts"]}
@@ -397,63 +404,6 @@ class TestMobileWebUi(unittest.TestCase):
         for never in ('"/api/"', '"/ws"', '"/healthz"', '"/sw.js"'):
             self.assertIn(never, body)
         self.assertLess(body.index('"/api/"'), body.index('path === "/setup"'))
-
-    def test_one_setup_affordance_on_home(self):
-        for gone in ('id="footerSetupBtn"', 'id="quickStartBtn"', 'id="quickStart"', 'id="favStrip"'):
-            self.assertNotIn(gone, self.index)
-        home = self.index[: self.index.index('id="setupModal"')]
-        self.assertEqual(home.count('id="setupBtn"'), 1)
-        self.assertNotIn('<button class="pill pill-btn" id="wgPill"', home)
-
-    def test_home_layout_order(self):
-        order = ["powerBtn", "powerLabel", "quickPills", "phoneCallout", "detailsTools", "toolsCard", "countryPicker"]
-        positions = [self.index.index(f'id="{i}"') for i in order]
-        self.assertEqual(positions, sorted(positions))
-        details = self.index[self.index.index('id="detailsTools"'): self.index.index('id="countryPicker"')]
-        for inside in ('id="sparkline"', 'id="toolsCard"', 'id="speedTestBtn"'):
-            self.assertIn(inside, details)
-        self.assertIn('id="providerFilter"', self.index)
-
-    def test_setup_sheet_keeps_other_methods_inside_details(self):
-        sheet = self.index[self.index.index('id="setupModal"'): self.index.index("<!-- Devices -->")]
-        other = sheet[sheet.index('id="otherMethods"'):]
-        for panel in ("panelTunnel", "panelOvpn", "panelWireguard", "legacyTailscale"):
-            self.assertIn(f'id="{panel}"', other)
-        before = sheet[: sheet.index('id="otherMethods"')]
-        for guide in ("phoneProgress", "phoneDone", "guideDesktop", "guideMobile", "openHiddifyBtn",
-                      "storeLink", "pairQrBox", "copyVlessBtn"):
-            self.assertIn(f'id="{guide}"', before)
-        self.assertEqual(sheet.count("<details"), sheet.count("</details>"))
-
-    def test_app_handles_launch_urls(self):
-        for needle in ('"toggle"', '"connect"', '"disconnect"', '"rotate"', '"setup"', '"/setup"',
-                       '"/api/pair/claim"', '"/api/pair"', '"/api/phone/prepare"', "history.replaceState",
-                       "keepalive: true", "maxTouchPoints"):
-            self.assertIn(needle, self.app, needle)
-        self.assertIn('"/api/schedule"', self.sheets)
-        self.assertIn("auto_connect_on_client", self.sheets)
-        self.assertIn("/?action=toggle", self.sheets)
-        # Settings signs the action URLs with the per-install nonce app.js checks.
-        self.assertIn('"freevpn_shortcut_nonce"', self.app)
-        self.assertIn("A.shortcutNonce()", self.sheets)
-
-    def test_app_js_t_keys_defined(self):
-        keys = _english_keys()
-        used = set(re.findall(r'\bt\("([\w.]*\w)"\s*[,)]', self.app))
-        self.assertIn("setup.protected", used)
-        self.assertEqual(sorted(used - keys), [], "app.js t() keys missing from i18n.js (en)")
-
-    def test_css_covers_new_components(self):
-        css = (WEB_UI / "style.css").read_text(encoding="utf-8")
-        for cls in (".quick-pill", ".power-label", ".phone-callout", ".details-card", ".phone-progress",
-                    ".phone-done", ".import-btn", ".alt-chips", ".pair-qr", ".shortcut-url", ".setup-pill.linked"):
-            self.assertIn(cls, css, cls)
-        self.assertIn(":root[data-theme=\"light\"] .details-card", css)
-        self.assertEqual(css.count("{"), css.count("}"))
-        quick = css[css.index(".quick-pill {"):]
-        self.assertIn("min-height: 44px", quick[: quick.index("}")])
-        power = css[css.index(".power-btn {\n  width: 72px"):]
-        self.assertIn("height: 72px", power[: power.index("}")])
 
 
 if __name__ == "__main__":

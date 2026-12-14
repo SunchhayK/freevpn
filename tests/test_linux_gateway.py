@@ -301,7 +301,9 @@ class TestWebAppEndpoints(unittest.TestCase):
             gw.bootstrap()
             srv = web_app.create_server(gw, host="127.0.0.1", port=0, auth_token="secret123")
             port = srv.server_address[1]
-            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread = threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            )
             thread.start()
             try:
                 base = f"http://127.0.0.1:{port}"
@@ -773,7 +775,8 @@ class TestFailoverAndAsync(unittest.TestCase):
                 return [srv], {}
 
             with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=slow_fetch), \
-                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                    mock.patch.object(gw, "_stop_openvpn_process"):
                 snap = gw.connect_async(country="us")
                 self.assertTrue(snap["connecting"])
                 self.assertFalse(snap["running"])
@@ -995,7 +998,9 @@ class TestLatencyRouting(unittest.TestCase):
             gw, _runner, prober = self._gateway(tmp, table)
             srv = web_app.create_server(gw, host="127.0.0.1", port=0, auth_token="secret123")
             base = f"http://127.0.0.1:{srv.server_address[1]}"
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
             hdrs = {"Authorization": "Bearer secret123", "Content-Type": "application/json"}
 
             def call(path, body=None):
@@ -1046,7 +1051,9 @@ class TestLatencyRouting(unittest.TestCase):
             gw.bootstrap()
             srv = web_app.create_server(gw, host="127.0.0.1", port=0, auth_token="t")
             base = f"http://127.0.0.1:{srv.server_address[1]}"
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
             hdrs = {"Authorization": "Bearer t", "Content-Type": "application/json"}
             snap = gw.status()
             try:
@@ -1145,7 +1152,9 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
 
     def tearDown(self):
         self.srv.shutdown()

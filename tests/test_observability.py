@@ -118,7 +118,7 @@ class DiagnosticsFrameworkTests(unittest.TestCase):
 
     def test_run_checks_order_coercion_crash_and_timeout(self) -> None:
         def slow():
-            time.sleep(0.5)
+            time.sleep(0.12)
             return "pass", "", ""
 
         def boom():
@@ -129,7 +129,7 @@ class DiagnosticsFrameworkTests(unittest.TestCase):
             diagnostics.CheckSpec("b", "B", lambda: {"status": "warn", "detail": "d"}),
             diagnostics.CheckSpec("c", "C", lambda: 42),
             diagnostics.CheckSpec("d", "D", boom),
-            diagnostics.CheckSpec("e", "E", slow, 0.05, "fail", "net hint"),
+            diagnostics.CheckSpec("e", "E", slow, 0.02, "fail", "net hint"),
         ]
         seen = []
         results = diagnostics.run_checks(specs, observer=lambda *a: seen.append(a))

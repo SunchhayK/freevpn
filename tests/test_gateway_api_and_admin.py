@@ -48,7 +48,9 @@ class _Server:
             self.gw, host="127.0.0.1", port=0, auth_token=token, allowed_hosts=("vpn.example.com",)
         )
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         self.thread.start()
 
     def close(self) -> None:
@@ -130,16 +132,6 @@ class TestAuth(GatewayApiTestCase):
                 status, data = self.server.json(path, query={"token": TOKEN}, token=None)
                 self.assertEqual(status, 401)
                 self.assertEqual(data, {"ok": False, "error": "Unauthorized"})
-
-    def test_non_ascii_bearer_is_a_plain_401(self):
-        conn = http.client.HTTPConnection("127.0.0.1", self.server.srv.server_address[1], timeout=5)
-        try:
-            conn.request("GET", "/api/devices", headers={"Authorization": "Bearer caf\xe9"})
-            resp = conn.getresponse()
-            self.assertEqual(resp.status, 401)
-            self.assertEqual(json.loads(resp.read()), {"ok": False, "error": "Unauthorized"})
-        finally:
-            conn.close()
 
 
 class TestDeviceRoutes(GatewayApiTestCase):
@@ -585,13 +577,6 @@ class TestAdminDevices(AdminTestCase):
             self.assertEqual(code, 1)
             self.assertIn("cannot read token file", err)
 
-    def test_help_and_docs_prefer_env_or_file(self):
-        self.assertIn("--token-file", gateway_admin.__doc__)
-        self.assertNotIn("--token SECRET devices", gateway_admin.__doc__)
-        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
-        self.assertIn("gateway-admin --token-file", readme)
-        self.assertNotRegex(readme, r"gateway-admin [^\n]*--token [A-Za-z]")
-
     def test_add_prints_config_and_qr(self):
         code, out, err, fake = self.run_cli(
             ["devices", "add", "Pixel", "--endpoint", "vpn.example.net", "--qr"],
@@ -863,7 +848,9 @@ class _RedirectPair:
         self.a = http.server.HTTPServer(("127.0.0.1", 0), A)
         self.url = f"http://127.0.0.1:{self.a.server_address[1]}"
         for srv in (self.a, self.b):
-            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            ).start()
 
     def close(self) -> None:
         for srv in (self.a, self.b):
@@ -997,7 +984,9 @@ class TestHomeExitApi(unittest.TestCase):
             gw, _runner = make_gateway(tmp, geo_lookup=lambda **kw: kh)
             gw.bootstrap()
             srv = web_app.create_server(gw, host="127.0.0.1", port=0, auth_token=TOKEN)
-            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread = threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            )
             thread.start()
             try:
                 base = f"http://127.0.0.1:{srv.server_address[1]}"

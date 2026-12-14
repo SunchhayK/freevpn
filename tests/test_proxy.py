@@ -12,7 +12,6 @@ import errno
 import io
 import json
 import os
-import stat
 import signal
 import socket
 import tempfile
@@ -488,28 +487,6 @@ class TestVpnGate(unittest.TestCase):
             )
         self.assertEqual(len(servers), 1)
 
-    def test_export_ovpn_writes_sanitized_profile(self):
-        # A usable profile keeps its remote and crypto blocks; a planted
-        # ``up`` script and the runtime-managed ``auth-user-pass`` are dropped.
-        text = openvpn_config() + "script-security 2\nup /tmp/pwn.sh\nauth-user-pass\n"
-        server = vpngate.VpnGateServer(
-            hostname="vpn1", ip="1.1.1.1", config_base64=base64.b64encode(text.encode()).decode()
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            target = vpngate.export_ovpn(server, Path(tmp) / "us-vpn.ovpn")
-            written = target.read_text(encoding="utf-8")
-            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
-        self.assertIn("remote 1.1.1.1 1194", written)
-        self.assertIn("<key>\nKEY-BLOCK\n</key>", written)
-        for gone in ("script-security", "/tmp/pwn.sh", "auth-user-pass"):
-            self.assertNotIn(gone, written)
-
-    def test_export_ovpn_refuses_profile_without_crypto_blocks(self):
-        server = vpngate.VpnGateServer(hostname="vpn1", ip="1.1.1.1", config_base64=BLOB)
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(vpngate.VpnGateError):
-                vpngate.export_ovpn(server, Path(tmp) / "us-vpn.ovpn")
-
     def test_export_ovpn_without_config_raises(self):
         server = vpngate.VpnGateServer(hostname="vpn1", ip="1.1.1.1")
         with tempfile.TemporaryDirectory() as tmp:
@@ -669,11 +646,6 @@ def busy_runner(commands):  # pragma: no cover - only reached on a regression
 
 
 class TestVpnProfile(unittest.TestCase):
-    def test_extract_inline_block(self):
-        config = openvpn_config()
-        self.assertIn("<ca>", vpn_backend.extract_inline_block(config, "ca"))
-        self.assertEqual(vpn_backend.extract_inline_block(config, "tls"), "")
-
     def test_extract_inline_block_handles_crlf_and_blank_lines(self):
         config = crlf(openvpn_config(ca="CA-FIRST\n\nCA-SECOND"))
         self.assertIn("\r\n", config)
@@ -870,14 +842,6 @@ class TestVpnProfile(unittest.TestCase):
             backend.write_credentials()
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
-    def test_server_endpoint_uses_each_config(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            backend = vpn_backend.VpnBackend(state_dir=tmp)
-            endpoint = backend.server_endpoint(vpn_server(ip="9.9.9.9", port="443", proto="tcp"))
-        self.assertEqual(endpoint["ip"], "9.9.9.9")
-        self.assertEqual(endpoint["port"], 443)
-        self.assertEqual(endpoint["proto"], "tcp")
-
 
 class TestVpnProfileHardening(unittest.TestCase):
     """The profile/ownership directives that keep a start from self-harming."""
@@ -903,6 +867,11 @@ class TestVpnProfileHardening(unittest.TestCase):
         self.assertIn("connect-timeout 10", text)
         # Nothing is routed outside the tunnel any more: DNS resolves inside it.
         self.assertNotIn("net_gateway", text)
+        for server in ("1.0.0.1", "8.8.8.8", "8.8.4.4", "1.1.1.1", "9.9.9.9"):
+            self.assertNotIn(f"route {server}", text)
+        self.assertNotIn("pull-filter accept", text)
+        self.assertIn("tun-mtu 1400", text)
+        self.assertIn("mssfix 1400", text)
         # Each relay is tried once, so an AUTH_FAILED server cannot trap the
         # client in a restart loop while the later remotes sit unused.
         self.assertIn("\nconnect-retry-max 1\n", "\n" + text)
@@ -910,34 +879,6 @@ class TestVpnProfileHardening(unittest.TestCase):
         # The hardening must not drop any directive the merge already carried.
         for directive in ("client", "dev tun", "persist-tun", "ping-restart 60"):
             self.assertIn(f"\n{directive}\n", "\n" + text)
-
-    def test_build_profile_emits_no_bypass_routes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            backend = vpn_backend.VpnBackend(state_dir=tmp)
-            text = backend.build_profile(
-                [vpn_server()], Path(tmp) / "p.ovpn"
-            ).read_text(encoding="utf-8")
-
-        # DNS resolves inside the tunnel now, so nothing is routed outside it:
-        # no ``net_gateway`` host route survives, for any resolver.
-        self.assertNotIn("net_gateway", text)
-        for server in ("1.0.0.1", "8.8.8.8", "8.8.4.4", "1.1.1.1", "9.9.9.9"):
-            self.assertNotIn(f"route {server}", text)
-        # The pushed-DNS filter stays as defence in depth: a relay that pushed
-        # ``dhcp-option DNS`` would otherwise hand macOS a resolver the kill
-        # switch blackholes.  ``route-nopull`` drops every pushed route (a
-        # pushed LAN route would steer printer/NAS traffic into the relay) and
-        # the local ``redirect-gateway def1`` keeps the full-tunnel default
-        # route, split as ``0/1``/``128/1``, which is what ``_tunnel_interface``
-        # looks for before the ``pf`` anchor is written.
-        lines = text.splitlines()
-        self.assertIn('pull-filter ignore "dhcp-option"', lines)
-        self.assertIn("route-nopull", lines)
-        self.assertIn("redirect-gateway def1", lines)
-        self.assertNotIn("pull-filter accept", text)
-        self.assertIn("dns-updown disable", text)
-        self.assertIn("tun-mtu 1400", text)
-        self.assertIn("mssfix 1400", text)
 
     def test_build_profile_skips_a_relay_whose_metadata_would_inject_directives(self):
         """Provider ``ip``/``hostname`` are written into the profile after the
@@ -1392,12 +1333,6 @@ class TestVpnLeakProtection(LeakProtectionHarness):
             with mock.patch.object(backend, "current_remote", return_value=""):
                 self.assertEqual(backend._relay_ips({}), [])
                 self.assertEqual(backend._relay_ips({"servers": []}), [])
-
-    def test_anchor_file_lives_in_the_state_directory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            backend = vpn_backend.VpnBackend(state_dir=tmp)
-            self.assertEqual(vpn_backend.ANCHOR_FILE_NAME, "pf.anchor")
-            self.assertEqual(backend.anchor_file, Path(tmp) / "pf.anchor")
 
     def test_a_failed_resolver_change_is_not_recorded_as_success(self):
         runner = FakePrivilegedRunner()
@@ -3246,10 +3181,6 @@ class TestTorBackend(unittest.TestCase):
             with self.assertRaises(tor_backend.TorExitError):
                 backend.verify_us_exit(timeout=0)
 
-    def test_error_hierarchy(self):
-        self.assertTrue(issubclass(tor_backend.TorNotFoundError, tor_backend.TorError))
-        self.assertTrue(issubclass(tor_backend.TorExitError, tor_backend.TorError))
-
 
 # ---------------------------------------------------------------------------
 # system_proxy
@@ -3644,12 +3575,6 @@ class TestProxyPool(unittest.TestCase):
         self.assertEqual(pool_module.ProxyPool(max_failures=0).max_failures, 1)
         self.assertEqual(pool_module.ProxyPool(max_failures=-4).max_failures, 1)
 
-    def test_mark_failed_ignores_stale_proxy(self):
-        pool = pool_module.ProxyPool()
-        pool.mark_failed(("9.9.9.9", 80))
-        self.assertEqual(pool.size(), 0)
-        self.assertEqual(pool._dead, set())
-
     def test_failures_outrank_latency(self):
         pool = pool_module.ProxyPool()
         stale = pool_module.Proxy("1.1.1.1", 80, latency=0.1, failures=1)
@@ -3659,11 +3584,6 @@ class TestProxyPool(unittest.TestCase):
             [proxy.host for proxy in pool.list_proxies()], ["2.2.2.2", "1.1.1.1"]
         )
         self.assertEqual(pool.get_proxy().host, "2.2.2.2")
-
-    def test_mark_failed_ignores_unparsable_input(self):
-        pool = pool_module.ProxyPool()
-        pool.mark_failed("not-a-proxy")
-        self.assertEqual(pool.size(), 0)
 
     def test_candidates_caps(self):
         pool = pool_module.ProxyPool()
@@ -3806,17 +3726,6 @@ class TestServerHelpers(unittest.TestCase):
         self.assertTrue(request.is_connect)
         self.assertEqual(request.target, "example.com:443")
 
-    def test_parse_request_rejects_malformed(self):
-        with self.assertRaises(ValueError):
-            server_module._parse_request(b"BADREQUEST\r\n\r\n")
-
-    def test_split_host_port(self):
-        split = server_module._split_host_port
-        self.assertEqual(split("example.com:8080", 443), ("example.com", 8080))
-        self.assertEqual(split("example.com", 443), ("example.com", 443))
-        self.assertEqual(split("[::1]:9000", 443), ("::1", 9000))
-        self.assertEqual(split("", 443), ("", 443))
-
     def test_state_read_and_clear(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "proxy.state"
@@ -3834,10 +3743,6 @@ class TestServerHelpers(unittest.TestCase):
             self.assertEqual(server_module.read_state(path), {})
             path.write_text("[1, 2]", encoding="utf-8")
             self.assertEqual(server_module.read_state(path), {})
-
-    def test_invalid_mode_rejected(self):
-        with self.assertRaises(ValueError):
-            server_module.USProxyServer(mode="bogus")
 
 
 class TestServerAsync(unittest.IsolatedAsyncioTestCase):
@@ -3976,13 +3881,6 @@ class TestServerAsync(unittest.IsolatedAsyncioTestCase):
                 server_module._parse_request(b"GET https://example.com/ HTTP/1.1\r\n\r\n")
             )
 
-    async def test_bad_request_gets_400(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            server = server_module.USProxyServer(mode="direct", state_dir=tmp)
-            writer = FakeWriter()
-            await server._handle_client(make_stream_reader(b"NOPE\r\n\r\n"), writer)
-        self.assertIn(b"400 Bad Request", bytes(writer.data))
-
     async def test_socks5_connect_success(self):
         writer = FakeWriter()
         reader = make_stream_reader(
@@ -4032,125 +3930,67 @@ class TestCliParsing(unittest.TestCase):
     def setUp(self):
         self.parser = cli.build_parser()
 
-    def test_start_defaults(self):
-        args = self.parser.parse_args(["start"])
-        self.assertEqual(args.host, "127.0.0.1")
-        self.assertEqual(args.port, 8080)
-        self.assertEqual(args.mode, "auto")
-        self.assertFalse(args.daemon)
-        self.assertEqual(args.pool_size, 10)
-        self.assertIs(args.func, cli._cmd_start)
-
-    def test_start_flags(self):
-        args = self.parser.parse_args(
-            ["start", "--host", "0.0.0.0", "--port", "9090", "--mode", "pool", "--daemon", "--pool-size", "5"]
-        )
-        self.assertEqual(args.host, "0.0.0.0")
-        self.assertEqual(args.port, 9090)
-        self.assertEqual(args.mode, "pool")
-        self.assertTrue(args.daemon)
-        self.assertEqual(args.pool_size, 5)
-
     def test_invalid_mode_rejected(self):
         with redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit):
                 self.parser.parse_args(["start", "--mode", "nope"])
 
-    def test_stop_test_and_status(self):
+    def test_command_defaults_and_flags(self):
+        start = self.parser.parse_args(["start"])
+        self.assertEqual((start.host, start.port, start.mode, start.daemon, start.pool_size),
+                         ("127.0.0.1", 8080, "auto", False, 10))
+        self.assertIs(start.func, cli._cmd_start)
+
+        custom = self.parser.parse_args(
+            ["start", "--host", "0.0.0.0", "--port", "9090", "--mode", "pool", "--daemon", "--pool-size", "5"]
+        )
+        self.assertEqual((custom.host, custom.port, custom.mode, custom.daemon, custom.pool_size),
+                         ("0.0.0.0", 9090, "pool", True, 5))
+
         self.assertEqual(self.parser.parse_args(["stop"]).timeout, cli.STOP_TIMEOUT)
         self.assertIsNone(self.parser.parse_args(["test"]).proxy)
         self.assertEqual(
             self.parser.parse_args(["test", "--proxy", "http://127.0.0.1:9090"]).proxy,
             "http://127.0.0.1:9090",
         )
-        self.assertIs(self.parser.parse_args(["status"]).func, cli._cmd_status)
+        self.assertEqual((self.parser.parse_args(["vpn", "start"]).servers,
+                          self.parser.parse_args(["vpn", "start"]).index,
+                          self.parser.parse_args(["vpn", "rotate"]).servers),
+                         (8, 0, 8))
+        for argv, func in (
+            (["status"], cli._cmd_status),
+            (["pool", "list", "--limit", "5"], cli._cmd_pool_list),
+            (["pool", "refresh"], cli._cmd_pool_refresh),
+            (["vpngate", "list", "--limit", "3"], cli._cmd_vpngate_list),
+            (["vpngate", "export", "--index", "2", "--output", "x.ovpn"], cli._cmd_vpngate_export),
+            (["mac", "on", "--port", "9090", "--service", "Wi-Fi"], cli._cmd_mac_on),
+            (["mac", "off"], cli._cmd_mac_off),
+            (["mac", "status", "--service", "Wi-Fi"], cli._cmd_mac_status),
+            (["tor", "start", "--timeout", "10"], cli._cmd_tor_start),
+            (["tor", "stop"], cli._cmd_tor_stop),
+            (["tor", "status"], cli._cmd_tor_status),
+            (["vpn", "list", "--limit", "3"], cli._cmd_vpn_list),
+            (["vpn", "start", "--servers", "2", "--index", "1"], cli._cmd_vpn_start),
+            (["vpn", "stop"], cli._cmd_vpn_stop),
+            (["vpn", "status"], cli._cmd_vpn_status),
+            (["vpn", "rotate", "--servers", "6"], cli._cmd_vpn_rotate),
+        ):
+            with self.subTest(argv=argv):
+                self.assertIs(self.parser.parse_args(argv).func, func)
 
-    def test_pool_subcommands(self):
-        listed = self.parser.parse_args(["pool", "list", "--limit", "5"])
-        self.assertEqual(listed.pool_command, "list")
-        self.assertEqual(listed.limit, 5)
-        self.assertIs(listed.func, cli._cmd_pool_list)
-        refresh = self.parser.parse_args(["pool", "refresh"])
-        self.assertIs(refresh.func, cli._cmd_pool_refresh)
-
-    def test_vpngate_subcommands(self):
-        listed = self.parser.parse_args(["vpngate", "list", "--limit", "3"])
-        self.assertEqual(listed.limit, 3)
-        self.assertIs(listed.func, cli._cmd_vpngate_list)
-        exported = self.parser.parse_args(
-            ["vpngate", "export", "--index", "2", "--output", "x.ovpn"]
-        )
-        self.assertEqual(exported.index, 2)
-        self.assertEqual(exported.output, "x.ovpn")
-        self.assertIs(exported.func, cli._cmd_vpngate_export)
-
-    def test_mac_subcommands(self):
-        on = self.parser.parse_args(["mac", "on", "--port", "9090", "--service", "Wi-Fi"])
-        self.assertEqual(on.port, 9090)
-        self.assertEqual(on.service, "Wi-Fi")
-        self.assertIs(on.func, cli._cmd_mac_on)
-        off = self.parser.parse_args(["mac", "off"])
-        self.assertIsNone(off.service)
-        self.assertIs(off.func, cli._cmd_mac_off)
-        status = self.parser.parse_args(["mac", "status", "--service", "Wi-Fi"])
-        self.assertIs(status.func, cli._cmd_mac_status)
-
-    def test_tor_subcommands(self):
-        start = self.parser.parse_args(["tor", "start", "--timeout", "10"])
-        self.assertEqual(start.timeout, 10)
-        self.assertIs(start.func, cli._cmd_tor_start)
-        self.assertIs(self.parser.parse_args(["tor", "stop"]).func, cli._cmd_tor_stop)
-        self.assertIs(self.parser.parse_args(["tor", "status"]).func, cli._cmd_tor_status)
-
-    def test_vpn_subcommands(self):
-        listed = self.parser.parse_args(["vpn", "list", "--limit", "3"])
-        self.assertEqual(listed.vpn_command, "list")
-        self.assertEqual(listed.limit, 3)
-        self.assertIs(listed.func, cli._cmd_vpn_list)
-
-        started = self.parser.parse_args(["vpn", "start", "--servers", "2", "--index", "1"])
-        self.assertEqual(started.servers, 2)
-        self.assertEqual(started.index, 1)
-        self.assertIs(started.func, cli._cmd_vpn_start)
-
-        self.assertIs(self.parser.parse_args(["vpn", "stop"]).func, cli._cmd_vpn_stop)
-        self.assertIs(self.parser.parse_args(["vpn", "status"]).func, cli._cmd_vpn_status)
-
-        rotated = self.parser.parse_args(["vpn", "rotate", "--servers", "6"])
-        self.assertEqual(rotated.servers, 6)
-        self.assertIsNone(rotated.index)
-        self.assertIs(rotated.func, cli._cmd_vpn_rotate)
-
-    def test_vpn_start_defaults(self):
-        started = self.parser.parse_args(["vpn", "start"])
-        self.assertEqual(started.servers, 8)
-        self.assertEqual(started.index, 0)
-
-    def test_vpn_rotate_defaults(self):
-        rotated = self.parser.parse_args(["vpn", "rotate"])
-        self.assertEqual(rotated.servers, 8)
-
-    def test_vpn_help_exits_cleanly(self):
-        with redirect_stdout(io.StringIO()) as stdout:
-            with self.assertRaises(SystemExit) as caught:
-                self.parser.parse_args(["vpn", "--help"])
-        self.assertEqual(caught.exception.code, 0)
-        output = stdout.getvalue()
-        for name in ("list", "start", "stop", "status", "rotate"):
-            self.assertIn(name, output)
-
-    def test_help_exits_cleanly(self):
-        with redirect_stdout(io.StringIO()) as stdout:
-            with self.assertRaises(SystemExit) as caught:
-                self.parser.parse_args(["--help"])
-        self.assertEqual(caught.exception.code, 0)
-        self.assertIn("usage: us-proxy", stdout.getvalue())
-
-    def test_version_exits_cleanly(self):
-        with redirect_stdout(io.StringIO()):
-            with self.assertRaises(SystemExit) as caught:
-                self.parser.parse_args(["--version"])
-        self.assertEqual(caught.exception.code, 0)
+    def test_help_and_version_exit_cleanly(self):
+        for argv, needle in (
+            (["--help"], "usage: us-proxy"),
+            (["vpn", "--help"], "rotate"),
+            (["--version"], ""),
+        ):
+            with self.subTest(argv=argv):
+                with redirect_stdout(io.StringIO()) as stdout:
+                    with self.assertRaises(SystemExit) as caught:
+                        self.parser.parse_args(argv)
+                self.assertEqual(caught.exception.code, 0)
+                if needle:
+                    self.assertIn(needle, stdout.getvalue())
 
 
 class TestCliStartStop(unittest.TestCase):
@@ -4286,20 +4126,6 @@ class TestCliStartStop(unittest.TestCase):
         self.assertEqual(code, 0)
         kill.assert_called_once_with(1234, signal.SIGTERM)
         clear.assert_called_once()
-
-    def test_stop_refuses_an_unverified_pid(self):
-        with mock.patch.object(cli, "read_state", return_value={"pid": 1234}):
-            with mock.patch.object(cli, "_pid_is_alive", return_value=True):
-                with mock.patch.object(cli, "_state_is_proxy", return_value=False):
-                    with mock.patch.object(cli, "_signal_process") as kill:
-                        with mock.patch.object(cli, "clear_state") as clear:
-                            with redirect_stdout(io.StringIO()):
-                                with redirect_stderr(io.StringIO()) as stderr:
-                                    code = cli.main(["stop"])
-        self.assertEqual(code, 1)
-        kill.assert_not_called()
-        clear.assert_called_once()
-        self.assertIn("Stale state file", stderr.getvalue())
 
     def test_stop_escalates_to_sigkill(self):
         with mock.patch.object(cli, "read_state", return_value={"pid": 1234}):

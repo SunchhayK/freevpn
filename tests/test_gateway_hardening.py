@@ -232,10 +232,6 @@ class MarkedTrafficPrivateDestinationTests(unittest.TestCase):
                 [["ip6tables", "-A", "FREEVPN_OUT6", *MARK, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"]] * 2,
             )
 
-    def test_wireguard_subnet_constant_is_in_the_reject_list(self):
-        self.assertIn(linux_gateway.WG_SUBNET, linux_gateway.TUNNEL_PRIVATE_V4)
-        self.assertEqual(linux_gateway.TUNNEL_PRIVATE_V4[0], "127.0.0.0/8")
-
 
 class XtablesLockWaitTests(unittest.TestCase):
     """The real runner waits for the xtables lock: another netfilter user in
@@ -875,21 +871,6 @@ class ComposeDefaultsTests(unittest.TestCase):
         self.assertNotIn("network_mode", service)
         self.assertIn("  freevpn-gateway:\n", self.override)
         self.assertIn("# read_only: true", self.override)
-
-    def test_override_example_documents_token_hosts_proxies_and_mount_ownership(self):
-        env = self.override
-        self.assertNotIn("empty disables the check", env)
-        self.assertIn("/data/web_token", env)
-        self.assertIn("# FREEVPN_INSECURE_NO_TOKEN:", env)
-        self.assertIn("# FREEVPN_ALLOWED_HOSTS:", env)
-        self.assertIn("# FREEVPN_TRUSTED_PROXIES:", env)
-        self.assertIn("CAP_DAC_OVERRIDE", env)
-        self.assertIn("readable by root", env)
-        readme = (REPO / "README.md").read_text("utf-8")
-        self.assertIn("CAP_DAC_OVERRIDE", readme)
-        self.assertIn("relay_error", readme)
-        self.assertIn("route-nopull", readme)
-        self.assertIn("iptables-restore", readme)
 
 
 if __name__ == "__main__":

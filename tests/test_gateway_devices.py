@@ -175,7 +175,8 @@ class TestSessionHistory(unittest.TestCase):
                 with mock.patch.object(
                     vpn_providers, "fetch_all_servers",
                     return_value=([make_server("coopvpn", "198.51.100.20")], {}),
-                ), mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                ), mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                        mock.patch.object(gw, "_stop_openvpn_process"):
                     gw.rotate()
                 counters["v"] = (50, 5)  # new tun0 starts near zero
                 gw._sample_usage()
@@ -247,7 +248,8 @@ class TestScheduler(unittest.TestCase):
             connect(gw)
             with mock.patch.object(
                 vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "198.51.100.30")], {})
-            ), mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+            ), mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                    mock.patch.object(gw, "_stop_openvpn_process"):
                 gw.rotate(_end_reason="auto_rotate")
             self.assertEqual(gw.history()["sessions"][1]["end_reason"], "auto_rotate")
 

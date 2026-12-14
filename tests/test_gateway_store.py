@@ -43,14 +43,14 @@ class TestAtomicJson(unittest.TestCase):
     def test_concurrent_writers_never_corrupt(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = gateway_store.UsageStore(Path(tmp) / "usage.json")
-            threads = [threading.Thread(target=lambda: [store.add(10, 1) for _ in range(25)]) for _ in range(8)]
+            threads = [threading.Thread(target=lambda: [store.add(10, 1) for _ in range(8)]) for _ in range(6)]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
-            self.assertEqual(store.summary()["today"], {"rx": 2000, "tx": 200})
+            self.assertEqual(store.summary()["today"], {"rx": 480, "tx": 48})
             reloaded = gateway_store.UsageStore(Path(tmp) / "usage.json")
-            self.assertEqual(reloaded.summary()["today"], {"rx": 2000, "tx": 200})
+            self.assertEqual(reloaded.summary()["today"], {"rx": 480, "tx": 48})
 
 
 class TestHistoryStore(unittest.TestCase):

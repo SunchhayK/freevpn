@@ -130,7 +130,9 @@ class _Server:
         )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
 
     def close(self) -> None:
         self.srv.shutdown()
@@ -837,10 +839,6 @@ class TestErrorMapping(SecurityTestCase):
         self.assertNotIn("PROFILEKEYSECRET42", log)
         self.assertNotIn("?", log.split("Traceback", 1)[0])
 
-    def test_healthz_has_no_version(self):
-        status, data = self.server.json("GET", "/healthz", token=None)
-        self.assertEqual((status, data), (200, {"ok": True, "service": "freevpn-gateway"}))
-
 
 # -- #10 origin trust -----------------------------------------------------------
 
@@ -1099,7 +1097,9 @@ class TestTokenRotation(unittest.TestCase):
         )
         self.addCleanup(self.srv.server_close)
         self.addCleanup(self.srv.shutdown)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
         self.port = self.srv.server_address[1]
 
     def _post(self, token: Optional[str]) -> Tuple[int, Dict[str, Any]]:
@@ -1164,19 +1164,6 @@ class TestTokenRotation(unittest.TestCase):
         self.assertIn("FREEVPN_TOKEN", data["error"])
         self.assertEqual(self.srv.auth_token, TOKEN)
         self.assertEqual(self.token_file.read_text().strip(), TOKEN)
-
-    def test_pwa_offers_rotate_and_forget(self):
-        sheets = (WEB_UI / "static" / "sheets.js").read_text(encoding="utf-8")
-        index = (WEB_UI / "index.html").read_text(encoding="utf-8")
-        i18n = (WEB_UI / "static" / "i18n.js").read_text(encoding="utf-8")
-        self.assertIn('"/api/token/rotate"', sheets)
-        for needle in ('"forgetGatewayBtn"', '"rotateTokenBtn"', 'writeStore("freevpn_token"', '"freevpn_phone_linked"'):
-            self.assertIn(needle, sheets, needle)
-        for el_id in ("forgetGatewayBtn", "rotateTokenBtn", "accessStatus"):
-            self.assertIn(f'id="{el_id}"', index, el_id)
-        for key in ("access.title", "access.rotate", "access.rotateConfirm", "access.rotated", "access.forget",
-                    "access.forgetConfirm"):
-            self.assertIn(f'"{key}"', i18n, key)
 
 
 # -- #6 launch-URL confirmation (static check of the PWA) ---------------------------

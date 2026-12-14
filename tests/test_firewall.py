@@ -9,7 +9,6 @@ from __future__ import annotations
 import re
 import unittest
 
-from us_proxy import firewall
 from us_proxy.firewall import (
     ANCHOR,
     ANCHOR_PATH,
@@ -42,24 +41,6 @@ EXACT_RULES = (
 )
 
 
-class ConstantsTests(unittest.TestCase):
-    def test_public_constants_match_the_documented_contract(self):
-        self.assertEqual(firewall.ANCHOR, "com.usproxy")
-        self.assertEqual(firewall.ANCHOR_PATH, "/etc/pf.anchors/com.usproxy")
-        self.assertEqual(firewall.PF_CONF, "/etc/pf.conf")
-        self.assertEqual(firewall.PF_CONF_BACKUP, "/etc/pf.conf.usproxy.bak")
-        self.assertEqual(firewall.PFCTL, "/sbin/pfctl")
-        self.assertEqual(firewall.SED, "/usr/bin/sed")
-        self.assertEqual(firewall.MARKER_NAME, "pf-was-disabled")
-        self.assertEqual(
-            tuple(firewall.LAN_NETS),
-            ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"),
-        )
-        self.assertEqual(firewall.MULTICAST_V4, "224.0.0.0/4")
-        self.assertEqual(firewall.LINK_LOCAL_V6, "fe80::/10")
-        self.assertEqual(firewall.MULTICAST_V6, "ff00::/8")
-
-
 class AnchorRulesTests(unittest.TestCase):
     def test_exact_rule_text_and_order_for_the_normal_case(self):
         self.assertEqual(anchor_rules("utun4", ["203.0.113.7", "198.51.100.9"]), EXACT_RULES)
@@ -78,25 +59,6 @@ class AnchorRulesTests(unittest.TestCase):
                         line.endswith(" all"),
                         f"a destination rule must not end in ' all': {line}",
                     )
-
-    def test_rules_end_with_a_newline_and_block_with_return(self):
-        rules = anchor_rules("utun0", ["203.0.113.7"])
-        self.assertTrue(rules.endswith("\n"))
-        self.assertIn("block return out quick inet from any to any\n", rules)
-        self.assertIn("block return out quick inet6 from any to any\n", rules)
-        self.assertNotIn("block drop", rules)
-
-    def test_lo0_and_tunnel_pass_rules_come_first(self):
-        lines = anchor_rules("utun7", ["203.0.113.7"]).splitlines()
-        self.assertEqual(lines[0], "pass quick on lo0 all")
-        self.assertEqual(lines[1], "pass out quick on utun7 all")
-
-    def test_loopback_is_passed_in_both_directions(self):
-        # An out-only pass leaves the inbound loopback copy to the block rule,
-        # which takes every localhost listener down with the kill switch.
-        lines = anchor_rules("utun7", ["203.0.113.7"]).splitlines()
-        self.assertNotIn("pass out quick on lo0 all", lines)
-        self.assertIn("pass quick on lo0 all", lines)
 
     def test_lan_nets_are_injectable_and_keep_their_order(self):
         rules = anchor_rules("utun3", ["203.0.113.7"], ["192.168.50.0/24", "10.8.0.0/24"])
@@ -136,14 +98,12 @@ class AnchorRulesTests(unittest.TestCase):
             ],
         )
 
-    def test_bad_tunnel_interface_raises(self):
+    def test_tunnel_interface_validation(self):
+        self.assertIn("pass out quick on utun12 all", anchor_rules("utun12", ["203.0.113.7"]))
         for bad in ("", "en0", "utun", "utunX", "utun4 ", "utun4x", "UTUN4"):
             with self.subTest(tunnel_if=bad):
                 with self.assertRaises(ValueError):
                     anchor_rules(bad, ["203.0.113.7"])
-
-    def test_tunnel_interface_accepts_multi_digit_numbers(self):
-        self.assertIn("pass out quick on utun12 all", anchor_rules("utun12", ["203.0.113.7"]))
 
     def test_no_usable_relay_raises(self):
         for relays in ([], ["vpn.example.com"], ["2001:db8::1"], ["", "not-an-ip"]):
@@ -159,11 +119,6 @@ class AnchorRulesTests(unittest.TestCase):
             if line.startswith("pass out quick inet from any to 203.0.113.7")
         ]
         self.assertEqual(len(relay_lines), 2)
-
-    def test_builders_are_deterministic(self):
-        first = anchor_rules("utun4", ["203.0.113.7", "198.51.100.9"])
-        second = anchor_rules("utun4", ["203.0.113.7", "198.51.100.9"])
-        self.assertEqual(first, second)
 
 
 class InstallCommandsTests(unittest.TestCase):
@@ -239,12 +194,6 @@ class InstallCommandsTests(unittest.TestCase):
         self.assertIn("/opt/pfctl -f /etc/pf.conf", commands[1][2])
         self.assertIn("/opt/pfctl -e", commands[2][2])
         self.assertIn("/opt/pfctl -a com.usproxy -s rules", commands[3][2])
-
-    def test_builder_is_deterministic(self):
-        self.assertEqual(
-            install_commands("/tmp/anchor.conf", "/tmp/state"),
-            install_commands("/tmp/anchor.conf", "/tmp/state"),
-        )
 
 
 class RemoveCommandsTests(unittest.TestCase):

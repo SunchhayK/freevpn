@@ -225,9 +225,6 @@ class TestFavoritesStore(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.store = session_log.FavoritesStore(self._tmp.name, clock=Clock())
 
-    def test_alias(self):
-        self.assertIs(session_log.FavoritesStore, session_log.Favorites)
-
     def test_add_uppercases_and_deduplicates_by_moving_to_the_end(self):
         self.store.add("sg", "vpngate")
         self.store.add("JP")

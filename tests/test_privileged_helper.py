@@ -61,67 +61,81 @@ class TestRenderedHelperScript(unittest.TestCase):
                 ver.stdout.strip(), f"us-proxy-helper {privileged_helper.HELPER_VERSION}"
             )
 
-            # 2. reject root / invalid usernames
-            for bad_user in ("root", "../evil", "bad;user"):
-                res = subprocess.run(
-                    [
-                        "/usr/bin/python3", "-I", str(helper_file),
-                        "killswitch-remove", "--state-dir", "/tmp/x", "--user", bad_user,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(res.returncode, 0)
-
-            # 3. path traversal outside ~/.us-proxy rejected
+            # 2-5. Run all rejection CLI cases in one /usr/bin/python3 -I process
+            # to avoid paying 6 separate macOS system-python cold starts.
+            cases = [
+                ("bad_user:" + bad_user, ["killswitch-remove", "--state-dir", "/tmp/x", "--user", bad_user], None)
+                for bad_user in ("root", "../evil", "bad;user")
+            ]
             current_user = privileged_helper._current_user()
             if current_user and current_user != "root":
-                traversal = subprocess.run(
+                state_dir = str(Path.home() / ".us-proxy" / "openvpn")
+                cases.extend(
                     [
-                        "/usr/bin/python3", "-I", str(helper_file),
-                        "killswitch-remove", "--state-dir", "/tmp/outside", "--user", current_user,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
+                        (
+                            "traversal",
+                            ["killswitch-remove", "--state-dir", "/tmp/outside", "--user", current_user],
+                            ".us-proxy",
+                        ),
+                        (
+                            "bad_if",
+                            [
+                                "killswitch-install",
+                                "--state-dir", state_dir,
+                                "--user", current_user,
+                                "--tunnel-if", "en0",
+                                "--relay", "1.1.1.1",
+                            ],
+                            "utun",
+                        ),
+                        (
+                            "bad_relay",
+                            [
+                                "killswitch-install",
+                                "--state-dir", state_dir,
+                                "--user", current_user,
+                                "--tunnel-if", "utun4",
+                                "--relay", "evil.example.com",
+                            ],
+                            "IPv4",
+                        ),
+                    ]
                 )
-                self.assertNotEqual(traversal.returncode, 0)
-                self.assertIn(".us-proxy", traversal.stderr)
 
-                # 4. invalid utun interface rejected before touching /etc
-                bad_if = subprocess.run(
-                    [
-                        "/usr/bin/python3", "-I", str(helper_file),
-                        "killswitch-install",
-                        "--state-dir", str(Path.home() / ".us-proxy" / "openvpn"),
-                        "--user", current_user,
-                        "--tunnel-if", "en0",
-                        "--relay", "1.1.1.1",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(bad_if.returncode, 0)
-                self.assertIn("utun", bad_if.stderr)
-
-                # 5. non-IPv4 relay rejected
-                bad_relay = subprocess.run(
-                    [
-                        "/usr/bin/python3", "-I", str(helper_file),
-                        "killswitch-install",
-                        "--state-dir", str(Path.home() / ".us-proxy" / "openvpn"),
-                        "--user", current_user,
-                        "--tunnel-if", "utun4",
-                        "--relay", "evil.example.com",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertNotEqual(bad_relay.returncode, 0)
-                self.assertIn("IPv4", bad_relay.stderr)
+            driver = (
+                "import contextlib, io, json, runpy, sys\n"
+                "helper = sys.argv[1]\n"
+                "cases = json.loads(sys.argv[2])\n"
+                "out = []\n"
+                "for argv in cases:\n"
+                "    err = io.StringIO()\n"
+                "    sys.argv = [helper] + argv\n"
+                "    code = 0\n"
+                "    try:\n"
+                "        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):\n"
+                "            runpy.run_path(helper, run_name='__main__')\n"
+                "    except SystemExit as exc:\n"
+                "        code = exc.code if isinstance(exc.code, int) else 1\n"
+                "    out.append([code, err.getvalue()])\n"
+                "print(json.dumps(out))\n"
+            )
+            batch = subprocess.run(
+                [
+                    "/usr/bin/python3", "-I", "-c", driver,
+                    str(helper_file),
+                    json.dumps([argv for _, argv, _ in cases]),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(batch.returncode, 0, batch.stderr)
+            results = json.loads(batch.stdout)
+            for (label, _argv, expected_err), (code, stderr) in zip(cases, results):
+                with self.subTest(case=label):
+                    self.assertNotEqual(code, 0)
+                    if expected_err is not None:
+                        self.assertIn(expected_err, stderr)
 
     def test_anchor_rules_match_firewall_byte_for_byte(self):
         ns = _load_helper_module(privileged_helper.render_helper_script())

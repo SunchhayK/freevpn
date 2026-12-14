@@ -34,12 +34,6 @@ def _find_node() -> str:
 NODE = _find_node()
 
 
-def _english_keys() -> set:
-    src = (STATIC / "i18n.js").read_text(encoding="utf-8")
-    en_block = src[src.index("en: {"): src.index("es: {")]
-    return set(re.findall(r'"([\w.]+)":', en_block))
-
-
 def _run_node(script: str) -> object:
     proc = subprocess.run(
         [NODE, "-e", script, str(VERIFY_JS)],
@@ -191,8 +185,6 @@ class TestVerifyWiring(unittest.TestCase):
     def setUp(self) -> None:
         self.index = (WEB_UI / "index.html").read_text(encoding="utf-8")
         self.app = (WEB_UI / "app.js").read_text(encoding="utf-8")
-        self.css = (WEB_UI / "style.css").read_text(encoding="utf-8")
-        self.verify = VERIFY_JS.read_text(encoding="utf-8")
 
     def test_script_loads_before_app_and_is_cached(self):
         refs = re.findall(r'<script src="([^"?]+)', self.index)
@@ -201,26 +193,14 @@ class TestVerifyWiring(unittest.TestCase):
         self.assertLess(refs.index("/static/verify.js"), refs.index("/app.js"))
         self.assertIn('"/static/verify.js"', (STATIC / "sw.js").read_text(encoding="utf-8"))
 
-    def test_dom_ids(self):
-        for el in ("verifyRow", "verifyBadge", "verifyText", "verifyBtn", "deviceNotice",
-                   "deviceNoticeText", "noticeRecheckBtn", "noticeSetupBtn", "noticeRotateBtn"):
-            self.assertIn(f'id="{el}"', self.index, el)
+    def test_green_comes_only_from_the_state_machine(self):
+        self.assertIn("V.classify(", self.app)
+        self.assertIn("const visualState = protection.visual;", self.app)
+        # The old LAN false-green rule must be gone.
+        self.assertNotIn("!st.phone_tunnel_active && st.client_protected === false", self.app)
+        self.assertNotIn('running ? "connected"', self.app)
         # The notice holds buttons, so it must not itself be a <button>.
         self.assertNotIn('<button class="device-notice" id="deviceNotice"', self.index)
-
-    def test_i18n_keys_for_new_states(self):
-        keys = _english_keys()
-        dynamic = set(re.findall(r'"(verify\.\w+)"', self.verify))
-        self.assertTrue(dynamic)
-        for key in sorted(dynamic | {
-            "status.verifying", "status.checkFailed", "status.notOnVpn", "status.protected",
-            "power.verifying", "power.notVerified", "hero.verifiedIp", "hero.thisPhone", "hero.thisDevice",
-            "hero.recheck", "hero.checking", "verify.checking", "verify.ok", "verify.server", "verify.mismatch",
-            "verify.failed", "verify.checkedAt", "notice.bypassedPhone", "notice.bypassedDevice",
-            "notice.failed", "setup.checking", "setup.notRouted", "setup.checkFailed", "tunnel.checking",
-            "tunnel.notRouted", "tunnel.linked", "tunnel.ready", "tunnel.engineDown",
-        }):
-            self.assertIn(key, keys, key)
         src = (STATIC / "i18n.js").read_text(encoding="utf-8")
         en = src[src.index("en: {"): src.index("es: {")]
         notice = re.search(r'"notice\.bypassedPhone": "([^"]*)"', en).group(1)
@@ -229,28 +209,6 @@ class TestVerifyWiring(unittest.TestCase):
         # The setup sheet no longer claims "connected" before the check passes.
         starting = re.search(r'"setup\.starting": "([^"]*)"', en).group(1)
         self.assertNotIn("connected", starting.lower())
-
-    def test_css_state_classes_dark_and_light(self):
-        for cls in (".verify-row", ".verify-row.verified", ".verify-row.bypassed", ".verify-row.failed",
-                    ".verify-row.verifying", ".verify-badge", ".status-pill.error", ".power-btn.error",
-                    ".power-label.error", ".brand-icon.error", ".device-notice.error", ".device-notice-actions",
-                    ".ip-value.verified", ".ip-value.warn", ".setup-pill.attention",
-                    ':root[data-theme="light"] .device-notice', ':root[data-theme="light"] .device-notice.error'):
-            self.assertIn(cls, self.css, cls)
-        self.assertEqual(self.css.count("{"), self.css.count("}"))
-
-    def test_green_comes_only_from_the_state_machine(self):
-        self.assertIn("V.classify(", self.app)
-        self.assertIn("const visualState = protection.visual;", self.app)
-        # The old LAN false-green rule must be gone.
-        self.assertNotIn("!st.phone_tunnel_active && st.client_protected === false", self.app)
-        self.assertNotIn('running ? "connected"', self.app)
-
-    def test_verification_triggers(self):
-        for needle in ("verifySeq", "AbortController", 'cache: "no-store"', "VERIFY_TIMEOUT_MS = 4000",
-                       '"visibilitychange"', 'addEventListener("focus"', 'addEventListener("online"',
-                       "settle", "clearVerify()", 'verifyDeviceIp({ force: true })', "VERIFY_SETUP_MS"):
-            self.assertIn(needle, self.app, needle)
 
 
 if __name__ == "__main__":

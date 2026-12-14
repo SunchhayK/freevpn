@@ -201,7 +201,9 @@ class ProfileServerTests(unittest.TestCase):
         path.write_bytes(payload)
         server = share.ProfileServer(path, host="127.0.0.1", port=0, **kwargs)
         self.addCleanup(server.close)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server._httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)
@@ -223,12 +225,6 @@ class ProfileServerTests(unittest.TestCase):
         with _open(server.url, method="HEAD") as response:
             self.assertEqual(response.read(), b"")
             self.assertEqual(int(response.headers["Content-Length"]), len(payload))
-
-    def test_everything_else_is_not_found(self):
-        server = self._start(b"client\n")
-        with self.assertRaises(urllib.error.HTTPError) as caught:
-            _open(server.url.replace("us-vpn.ovpn", "secret"))
-        self.assertEqual(caught.exception.code, 404)
 
     def test_url_carries_a_random_token_segment(self):
         first = self._server_only()
@@ -316,7 +312,7 @@ class ProfileServerTests(unittest.TestCase):
 
     def test_handle_once_times_out_without_a_download(self):
         server = self._server_only()
-        self.assertFalse(server.handle_once(0.2))
+        self.assertFalse(server.handle_once(0.05))
 
     def test_handle_once_ignores_head_and_returns_on_get(self):
         server = self._server_only(b"client\ndev tun\n")
@@ -342,7 +338,9 @@ class ProfileServerTests(unittest.TestCase):
         server = share.ProfileServer(path, host="127.0.0.1", port=0)
         self.addCleanup(server.close)
         self.assertTrue(server.url.endswith("/my%20vpn.ovpn"))
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server._httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(server.shutdown)

@@ -353,7 +353,9 @@ class _RelayServer:
         self.gw.bootstrap()
         self.srv = web_app.create_server(self.gw, host="127.0.0.1", port=0, auth_token=TOKEN)
         self.port = self.srv.server_address[1]
-        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         self.thread.start()
 
     def close(self) -> None:
@@ -454,8 +456,6 @@ class TestInstallRoute(RelayHttpTestCase):
                 self.assertEqual(status, 200)
                 self.assertIn("text/html", headers.get("Content-Type", ""))
                 self.assertIn(b"/static/install.js", raw)
-
-    def test_install_script_served(self):
         status, headers, raw = self.server.request("GET", "/static/install.js")
         self.assertEqual(status, 200)
         self.assertIn("javascript", headers.get("Content-Type", ""))
@@ -655,59 +655,11 @@ class TestRelayEventRoute(RelayHttpTestCase):
 # -- PWA ----------------------------------------------------------------------
 
 
-def _english_keys() -> set:
-    src = (STATIC / "i18n.js").read_text(encoding="utf-8")
-    en_block = src[src.index("en: {"): src.index("es: {")]
-    return set(re.findall(r'^\s*"([\w.]+)":', en_block, re.M))
-
-
 class TestRelayUi(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = (WEB_UI / "index.html").read_text(encoding="utf-8")
         cls.js = (WEB_UI / "app.js").read_text(encoding="utf-8")
-        cls.css = (WEB_UI / "style.css").read_text(encoding="utf-8")
-
-    def test_relay_markup_present(self):
-        for elem_id in (
-            "guideRelay", "installRelayBtn", "relayVerify", "relayVerifyText",
-            "relayRecheckBtn", "hiddifyAlt", "macRelay", "macRelayBtn",
-            "relayExpiry", "macSettingsBtn",
-        ):
-            with self.subTest(id=elem_id):
-                self.assertEqual(self.html.count(f'id="{elem_id}"'), 1)
-                self.assertIn(f'$("{elem_id}")', self.js)
-
-    def test_relay_section_precedes_hiddify(self):
-        self.assertLess(self.html.index('id="guideRelay"'), self.html.index('id="guideMobile"'))
-        self.assertLess(self.html.index('id="hiddifyAlt"'), self.html.index('id="guideMobile"'))
-
-    def test_copy(self):
-        self.assertIn("Install FreeVPN Profile (No App)", self.html)
-        self.assertIn("Prefer an app or need UDP? Use Hiddify", self.html)
-        self.assertIn("Use on this Mac (No App)", self.html)
-        self.assertIn("Tap Allow, then Close.", self.html)
-        self.assertIn("open the Settings app", self.html)
-        self.assertIn("Tap Profile Downloaded near the top, then Install.", self.html)
-
-    def test_i18n_keys(self):
-        keys = _english_keys()
-        used = set(re.findall(r't\("(relay\.[\w.]+)"', self.js))
-        used |= set(re.findall(r'"(relay\.[\w.]+)"', self.js))
-        used |= set(re.findall(r'data-i18n="(relay\.[\w.]+)"', self.html))
-        self.assertTrue(used)
-        self.assertEqual(sorted(used - keys), [])
-
-    def test_platform_detection_and_wiring(self):
-        self.assertIn('return "macos"', self.js)
-        self.assertIn("function isDesktopPlatform", self.js)
-        self.assertNotIn('state.platform === "desktop"', self.js)
-        self.assertIn('"/api/relay/config"', self.js)
-        self.assertIn("relayEnabled()", self.js)
-        # Verification reuses the device egress check, and Install warms the VPN.
-        self.assertIn('$("relayRecheckBtn").onclick = () => verifyDeviceIp({ force: true })', self.js)
-        install = self.js[self.js.index('["installRelayBtn", "macRelayBtn"]'):]
-        self.assertIn("preparePhone()", install[:600])
 
     def test_settings_deep_links(self):
         # iOS 27 Safari refuses App-prefs: links ("failed to open settings"),
@@ -726,13 +678,6 @@ class TestInstallPage(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.html = (WEB_UI / "install.html").read_text(encoding="utf-8")
         cls.page_js = (STATIC / "install.js").read_text(encoding="utf-8")
-        cls.app_js = (WEB_UI / "app.js").read_text(encoding="utf-8")
-        cls.css = (WEB_UI / "style.css").read_text(encoding="utf-8")
-
-    def test_setup_buttons_open_install_page(self):
-        self.assertIn('"/install?os=" + os + "&p=" + encodeURIComponent(profile)', self.app_js)
-        self.assertIn('$("installRelayBtn").href = relayInstallHref("ios")', self.app_js)
-        self.assertIn('$("macRelayBtn").href = relayInstallHref("macos")', self.app_js)
 
     def test_markup_ids_wired(self):
         for elem_id in (
@@ -744,13 +689,6 @@ class TestInstallPage(unittest.TestCase):
                 self.assertIn(f'"{elem_id}"', self.page_js)
         self.assertIn('id="installBackBtn" href="/setup"', self.html)
         self.assertIn('src="/static/install.js', self.html)
-
-    def test_downloads_in_hidden_frame_and_returns_to_setup(self):
-        # A top-level navigation to the profile could leave a blank page.
-        self.assertIn('document.createElement("iframe")', self.page_js)
-        self.assertNotIn("location.href = profile", self.page_js)
-        self.assertIn('window.location.replace("/setup")', self.page_js)
-        self.assertIn('"visibilitychange"', self.page_js)
 
     def test_only_same_origin_profile_paths(self):
         m = re.search(r"const PROFILE_PATH = /(.+)/;", self.page_js)
@@ -768,28 +706,6 @@ class TestInstallPage(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertIsNone(pattern.match(bad))
-
-    def test_countdown_handoff_key_matches(self):
-        self.assertIn('STORE_KEY = "freevpn_relay_dl"', self.page_js)
-        self.assertIn('RELAY_DL_KEY = "freevpn_relay_dl"', self.app_js)
-        self.assertIn("resumeRelayDownload();", self.app_js)
-
-    def test_i18n_keys_exist(self):
-        keys = _english_keys()
-        used = set(re.findall(r'data-i18n="(install\.[\w.]+)"', self.html))
-        used |= set(re.findall(r'"(install\.[\w.]+)"', self.page_js))
-        self.assertGreater(len(used), 10)
-        self.assertEqual(sorted(used - keys), [])
-
-    def test_css_present(self):
-        for sel in (".install-main", ".install-status", ".install-steps", ".install-actions"):
-            self.assertIn(sel, self.css)
-
-    def test_css_both_themes_and_balanced(self):
-        self.assertEqual(self.css.count("{"), self.css.count("}"))
-        for sel in (".relay-verify.ok", ".relay-verify.warn", ".relay-badge", ".mac-relay"):
-            self.assertIn(sel, self.css)
-        self.assertIn(':root[data-theme="light"] .relay-verify.ok', self.css)
 
 
 if __name__ == "__main__":

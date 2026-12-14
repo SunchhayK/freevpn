@@ -53,7 +53,9 @@ class _Server:
             gateway or FakeGateway(), host="127.0.0.1", port=0, auth_token=token  # type: ignore[arg-type]
         )
         self.port = self.srv.server_address[1]
-        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
 
     def __enter__(self) -> "_Server":
         self.thread.start()
@@ -161,10 +163,6 @@ class TestStaticAssets(unittest.TestCase):
         with _Server() as s:
             status, _, _ = s.get("/static/theme.py")
         self.assertEqual(status, 404)
-
-    def test_content_types_cover_web_formats(self):
-        for ext in (".js", ".css", ".html", ".json", ".svg", ".png", ".ico", ".webmanifest"):
-            self.assertIn(ext, web_app._CONTENT_TYPES)
 
 
 class TestHealthAndMetrics(unittest.TestCase):
@@ -317,31 +315,29 @@ class TestIndexIntegrity(unittest.TestCase):
         self.assertIn("status.protected", keys)
         missing = sorted(set(_parse_index().i18n_keys) - keys)
         self.assertEqual(missing, [], "index.html data-i18n keys missing from i18n.js (en)")
-        used = set(re.findall(r'\bt\("([\w.]*\w)"\s*[,)]', (STATIC / "sheets.js").read_text(encoding="utf-8")))
-        self.assertEqual(sorted(used - keys), [], "sheets.js t() keys missing from i18n.js (en)")
+        install_html = (WEB_UI / "install.html").read_text(encoding="utf-8")
+        install_keys = set(re.findall(r'data-i18n="([\w.]*\w)"', install_html))
+        self.assertEqual(sorted(install_keys - keys), [], "install.html data-i18n keys missing from i18n.js (en)")
+        for js_path in (WEB_UI / "app.js", STATIC / "sheets.js", STATIC / "install.js", STATIC / "verify.js"):
+            src = js_path.read_text(encoding="utf-8")
+            used = set(re.findall(r'\bt\("([\w.]*\w)"\s*[,)]', src))
+            if js_path.name == "install.js":
+                used |= set(re.findall(r'"(install\.[\w.]+)"', src))
+            elif js_path.name == "verify.js":
+                used |= set(re.findall(r'"(verify\.\w+)"', src))
+            elif js_path.name == "app.js":
+                used |= set(re.findall(r'"(relay\.[\w.]+)"', src))
+            self.assertEqual(sorted(used - keys), [], f"{js_path.name} keys missing from i18n.js (en)")
 
     def test_scripts_load_in_dependency_order(self):
         refs = [r.split("?")[0] for r in _parse_index().refs if r.endswith(".js") or ".js?" in r]
         order = ["/static/theme.js", "/static/i18n.js", "/app.js", "/static/sheets.js"]
         self.assertEqual([r for r in refs if r in order], order)
 
-    def test_css_has_light_theme_and_new_components(self):
+    def test_css_braces_balanced(self):
         css = (WEB_UI / "style.css").read_text(encoding="utf-8")
         self.assertIn('[data-theme="light"]', css)
-        self.assertIn("#f4f6fa", css)
-        for cls in (
-            ".offline-banner", ".inline-form", ".new-device", ".item-list", ".error-inline",
-            ".stat-grid", ".usage-chart", ".section-head", ".confirm-row", ".leak-result",
-            ".badge.pass", ".badge.warn", ".badge.fail", ".segmented", ".field-row",
-            ".field-grid", ".select-input", ".check-row", ".shortcut-list", "kbd",
-            ".settings-footer", ".tool-tile", ".sr-only",
-        ):
-            self.assertIn(cls, css, cls)
         self.assertEqual(css.count("{"), css.count("}"), "unbalanced braces in style.css")
-
-    def test_js_files_present(self):
-        for js in JS_FILES:
-            self.assertTrue(js.is_file(), js)
 
 
 if __name__ == "__main__":

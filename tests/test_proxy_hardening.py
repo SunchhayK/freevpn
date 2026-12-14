@@ -22,6 +22,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -803,7 +804,8 @@ class ResourceCapTests(ServerTestCase):
         self.assertEqual(captured["max_connections"], server.MAX_CONNECTIONS)
 
     async def test_idle_tunnel_is_closed_but_traffic_keeps_it_alive(self) -> None:
-        proxy = await self.start(idle_timeout=0.3)
+        self.assertIsNone(self.make(idle_timeout=0).idle_timeout)
+        proxy = await self.start(idle_timeout=0.15)
         async with Origin() as origin:
             reader, writer = await self.open(proxy)
             writer.write(f"CONNECT 127.0.0.1:{origin.port} HTTP/1.1\r\n\r\n".encode())
@@ -811,12 +813,12 @@ class ResourceCapTests(ServerTestCase):
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IO_TIMEOUT)
             self.assertTrue(head.startswith(b"HTTP/1.1 200"))
             started = time.monotonic()
-            for _ in range(4):
-                await asyncio.sleep(0.15)
+            for _ in range(3):
+                await asyncio.sleep(0.07)
                 writer.write(b"ping")
                 await writer.drain()
                 self.assertEqual(await asyncio.wait_for(reader.readexactly(4), IO_TIMEOUT), b"ping")
-            self.assertGreater(time.monotonic() - started, 0.5)  # lived past the idle timeout
+            self.assertGreater(time.monotonic() - started, 0.2)  # lived past the idle timeout
             # Now go quiet: the proxy tears the tunnel down.
             self.assertEqual(await asyncio.wait_for(reader.read(), IO_TIMEOUT), b"")
             writer.close()
@@ -846,13 +848,6 @@ class ResourceCapTests(ServerTestCase):
         self.assertFalse(proxy.state_file.exists())
         self.assertEqual(proxy._clients, set())
 
-    def test_constructor_defaults(self) -> None:
-        proxy = self.make()
-        self.assertEqual(proxy.max_connections, server.MAX_CONNECTIONS)
-        self.assertEqual(proxy.max_connections_per_peer, server.MAX_CONNECTIONS_PER_PEER)
-        self.assertEqual(proxy.idle_timeout, server.IDLE_TIMEOUT)
-        self.assertIsNone(self.make(idle_timeout=0).idle_timeout)
-
 
 # ---------------------------------------------------------------------------
 # finding 8: local endpoints
@@ -874,6 +869,7 @@ class LocalEndpointTests(ServerTestCase):
                 self.assertNotIn(b"corp.test", remote.body)
                 local = await self.serve(proxy, f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n", LOCAL_PEER)
                 self.assertEqual(local.status, 200)
+        self.assertEqual(proxy.stats.policy_rejections, 3)
         # A peer connecting from one of the host's own addresses is local.
         proxy._own_addresses = {ipaddress.ip_address("192.168.1.5")}
         own = await self.serve(proxy, "GET /__us-proxy/stats HTTP/1.1\r\n\r\n", ("192.168.1.5", 4000))
@@ -910,6 +906,16 @@ class LocalEndpointTests(ServerTestCase):
 # ---------------------------------------------------------------------------
 
 
+def _wait_proc_start(pid: int, timeout: float = 2.0) -> Optional[str]:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        start = server.process_start_time(pid)
+        if start is not None:
+            return start
+        time.sleep(0.01)
+    return server.process_start_time(pid)
+
+
 class StateFileTests(ServerTestCase):
     async def test_state_records_process_start_and_stats_report_pid(self) -> None:
         proxy = await self.start()
@@ -929,8 +935,7 @@ class StateFileTests(ServerTestCase):
         self.assertEqual(server.process_start_time(os.getpid()), mine)
         proc = subprocess.Popen(["sleep", "30"])
         try:
-            time.sleep(0.2)
-            other = server.process_start_time(proc.pid)
+            other = _wait_proc_start(proc.pid)
             self.assertIsNotNone(other)
         finally:
             proc.kill()
@@ -970,12 +975,11 @@ class CliStopIdentityTests(unittest.TestCase):
     def test_stop_does_not_kill_an_unrelated_process(self) -> None:
         proc = subprocess.Popen(["sleep", "30"])
         try:
-            time.sleep(0.2)
-            state = self._state(proc, proc_start=server.process_start_time(proc.pid))
+            state = self._state(proc, proc_start=_wait_proc_start(proc.pid))
             code, stderr = self._run_stop(state)
             self.assertEqual(code, 1)
             self.assertIn("Stale state file", stderr)
-            time.sleep(0.2)
+            time.sleep(0.05)
             self.assertIsNone(proc.poll(), "us-proxy stop killed an unrelated process")
             self.assertFalse(cli._state_is_proxy(state))
             # Even a matching start time is not enough without a us_proxy command line.
@@ -989,8 +993,7 @@ class CliStopIdentityTests(unittest.TestCase):
             self.skipTest("no ps on this platform")
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "us-proxy"])
         try:
-            time.sleep(0.3)
-            state = self._state(proc, proc_start=server.process_start_time(proc.pid))
+            state = self._state(proc, proc_start=_wait_proc_start(proc.pid))
             with mock.patch.object(cli, "_stats_pid", return_value=None):
                 self.assertTrue(cli._state_is_proxy(state))
                 # A recorded start time that does not match means a recycled PID.
@@ -1000,9 +1003,14 @@ class CliStopIdentityTests(unittest.TestCase):
                 self.assertFalse(cli._state_is_proxy({k: v for k, v in state.items() if k != "proc_start"}))
                 with mock.patch.object(cli, "process_start_time", return_value=None):
                     self.assertFalse(cli._state_is_proxy(state))
+            # Reap the child as soon as SIGTERM ends it so os.kill(pid, 0)
+            # does not see a zombie and wait out the full STOP_TIMEOUT.
+            reaper = threading.Thread(target=proc.wait, daemon=True)
+            reaper.start()
             code, _ = self._run_stop(state)
+            reaper.join(timeout=5)
             self.assertEqual(code, 0)
-            self.assertIsNotNone(proc.wait(timeout=5))
+            self.assertIsNotNone(proc.returncode)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1014,7 +1022,7 @@ class CliStopIdentityTests(unittest.TestCase):
         # line, while nothing answers on the recorded port: a recycled PID.
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "us-proxy"])
         try:
-            time.sleep(0.3)
+            _wait_proc_start(proc.pid)
             state = self._state(proc)
             state.pop("proc_start", None)
             with mock.patch.object(cli, "_stats_pid", return_value=None):
@@ -1030,7 +1038,7 @@ class CliStopIdentityTests(unittest.TestCase):
             code, stderr = self._run_stop(state)
             self.assertEqual(code, 1)
             self.assertIn("Stale state file", stderr)
-            time.sleep(0.2)
+            time.sleep(0.05)
             self.assertIsNone(proc.poll(), "us-proxy stop killed a process it could not verify")
         finally:
             proc.kill()

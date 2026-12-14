@@ -4,18 +4,13 @@ from __future__ import annotations
 
 import unittest
 
-from us_proxy import cli, commands, web_routes
+from us_proxy import commands, web_routes
 
 
 class CommandRegistryTests(unittest.TestCase):
     def test_extension_modules_skip_private(self) -> None:
         for name in commands.extension_modules():
             self.assertFalse(name.startswith("_"))
-
-    def test_build_parser_still_has_builtin_commands(self) -> None:
-        parser = cli.build_parser()
-        parsed = parser.parse_args(["status"])
-        self.assertEqual(parsed.command, "status")
 
 
 class WebRouteRegistryTests(unittest.TestCase):

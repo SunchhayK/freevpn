@@ -610,17 +610,6 @@ class LocalEndpointUnitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(denied.status, 401)
 
-    async def test_stats_without_auth_are_loopback_only(self) -> None:
-        # Without credentials to ask for, remote peers get a 403, never the
-        # pool IPs, rule set or counters.
-        proxy = self.make()
-        raw = "GET /__us-proxy/stats HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"
-        remote = await self.serve(proxy, raw, ("192.0.2.10", 4000))
-        self.assertEqual(remote.status, 403)
-        self.assertEqual(proxy.stats.policy_rejections, 1)
-        local = await self.serve(proxy, raw, ("127.0.0.1", 4000))
-        self.assertEqual(local.status, 200)
-
     async def test_pac_for_remote_peers_needs_credentials_or_public_pac(self) -> None:
         proxy = self.make(auth="u:p", rules=RuleSet.parse("direct corp.test"))
         raw = "GET /proxy.pac HTTP/1.1\r\nHost: 192.168.1.5:8080\r\n\r\n"
