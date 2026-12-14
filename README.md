@@ -148,7 +148,7 @@ Helper `v4` validates usernames, confines state directories inside `~/.us-proxy`
 Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
 - One-click power toggle, live speed sparkline, latency-sorted country & provider picker, and favorites strip.
-- Menu bar live status modes (icon, country code, and optional real-time down/up speed) plus footer version and helper status (`FreeVPN v3.2.0`, `Helper v4`).
+- Menu bar live status modes (icon, country code, and optional real-time down/up speed) plus footer version and helper status (`FreeVPN v3.2.1`, `Helper v4`).
 - **Preferences window** with five tabs: **General** (Launch at Login, default country/provider, menu bar display, About), **Connection** (macOS notifications, auto-reconnect with exponential backoff on drops or network recovery via `NWPathMonitor`), **Shortcut** (custom global hotkey recorder), **History** (session log and totals), and **Diagnostics** (live `us-proxy doctor --json` checks).
 
 ## Home gateway & Phone PWA (Docker)
@@ -187,7 +187,7 @@ sudo tailscale funnel --bg --tcp=443 tcp://127.0.0.1:8443
 
 Then publish `127.0.0.1:8443:8443/tcp`, mount the certificate directory at `/certs:ro`, and set `FREEVPN_RELAY_HOST` (see [docker-compose.override.example.yml](docker-compose.override.example.yml)). The relay starts only when the host is set and both certificate files exist; a renewed certificate is picked up without a restart.
 
-On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**: tap Allow, then Settings → Profile Downloaded → Install. The banner turns green only when the iPhone's own IP matches the gateway VPN IP. Hiddify stays one tap away under **Prefer an app or need UDP?**. On a Mac, the setup sheet adds **Use on this Mac (No App)**. Turn the relay on or off in Settings → General → VPN & Device Management. The profile keeps the PWA host, the relay host, `localhost` and `.local` direct. Relay connections count as phone arrivals, so **Auto-connect VPN when phone connects** works the same way.
+On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**. Tap Allow and Close, then tap **Open Settings** (Safari asks once) and tap **Profile Downloaded** at the top of Settings → Install. iOS deletes a downloaded profile after 8 minutes, so the sheet counts down and offers a fresh download. The banner turns green only when the iPhone's own IP matches the gateway VPN IP. Hiddify stays one tap away under **Prefer an app or need UDP?**. On a Mac, the setup sheet adds **Use on this Mac (No App)**. Turn the relay on or off in Settings → General → VPN & Device Management. The profile keeps the PWA host, the relay host, `localhost` and `.local` direct. Relay connections count as phone arrivals, so **Auto-connect VPN when phone connects** works the same way.
 
 ### Phone PWA features
 
@@ -199,7 +199,7 @@ On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**: 
   - **Devices:** Add, rename, inspect handshake/traffic, download `.conf`/QR, or revoke WireGuard peers.
   - **History & Usage:** Today/month totals, 30-day usage bar chart, and session log.
   - **Diagnostics:** Gateway health checks and live IPv4/IPv6/DNS/WebRTC leak tests.
-  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, phone auto-connect, quiet hours, 1-tap phone shortcuts, version badge (`v3.2.0` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
+  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, phone auto-connect, quiet hours, 1-tap phone shortcuts, version badge (`v3.2.1` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
 
 ### Gateway environment variables
 

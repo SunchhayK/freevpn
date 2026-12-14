@@ -2264,6 +2264,18 @@ kbd {
   letter-spacing: 0.02em;
 }
 .relay-guide .step-title + .import-btn { margin-bottom: 14px; }
+.relay-guide .settings-btn { margin-top: 2px; }
+.relay-guide.downloaded .settings-btn { animation: settings-nudge 1.6s ease-in-out 3; }
+@keyframes settings-nudge {
+  0%, 100% { box-shadow: 0 0 0 0 var(--tint-emerald); }
+  50% { box-shadow: 0 0 0 8px var(--tint-emerald); }
+}
+.relay-guide.downloaded #installRelayBtn { min-height: 44px; font-size: 14px; }
+.relay-expiry { color: var(--amber); font-weight: 600; }
+.mac-relay #macSettingsBtn { margin-left: 8px; }
+@media (prefers-reduced-motion: reduce) {
+  .relay-guide.downloaded .settings-btn { animation: none; }
+}
 .relay-verify {
   display: flex;
   align-items: center;

@@ -12,6 +12,8 @@
   const QUICK_COUNTRIES = ["US", "GB", "JP", "SG", "DE"];
   const QUICK_MAX = 8;
   const PAIR_TTL = 300;
+  // iOS keeps a downloaded profile for 8 minutes, then deletes it.
+  const PROFILE_PENDING_MS = 8 * 60 * 1000;
   const STORE_LINKS = {
     ios: "https://apps.apple.com/app/id6596777532",
     android: "https://play.google.com/store/apps/details?id=app.hiddify.com",
@@ -100,6 +102,8 @@
     tunnel: null,
     // /api/relay/config: Apple Network Relay (no-app iPhone / Mac profile).
     relay: null,
+    // When this device last downloaded the relay profile (Install tapped).
+    relayDownload: { at: 0, timer: null },
     pollTimer: null,
     // This device's own egress check (see static/verify.js). status is
     // idle | checking | ok | error; gatewayIp is the VPN IP it was measured
@@ -1796,6 +1800,7 @@
               : t("setup.step1of2");
     }
     renderRelayVerify();
+    renderRelayDownload();
     state.phoneWasLinked = Boolean(p.verified);
   }
 
@@ -1838,6 +1843,9 @@
     applyPlatformGuide();
     renderSetupProgress();
     maybeAutoVerify(); // faster re-checks while the sheet waits for this phone
+    if (state.relayDownload.at && !state.relayDownload.timer) {
+      state.relayDownload.timer = setInterval(renderRelayDownload, 1000);
+    }
     loadTunnelConfig();
     if (relayEnabled()) loadRelayConfig();
     if (!$("guideDesktop").hidden) loadPairing();
@@ -1880,6 +1888,43 @@
 
   // Step 1 of the no-app flow: warm the VPN up, then let Safari download the
   // profile (a plain navigation: iOS ignores fetch() downloads of profiles).
+  // After the download, step 2 ("Open Settings") becomes the primary button.
+  // App-prefs: makes Safari ask "Open this page in Settings?"; Settings then
+  // lists "Profile Downloaded" at the top (no public link goes further).
+  function renderRelayDownload() {
+    const started = state.relayDownload.at > 0;
+    const left = started ? state.relayDownload.at + PROFILE_PENDING_MS - Date.now() : 0;
+    const live = started && left > 0;
+    $("guideRelay").classList.toggle("downloaded", live);
+    $("installRelayBtn").classList.toggle("primary-btn", !live);
+    $("installRelayBtn").classList.toggle("secondary-btn", live);
+    $("installRelayBtn").textContent = t(started ? "relay.downloadAgain" : "relay.install");
+    $("openSettingsBtn").classList.toggle("primary-btn", live);
+    $("openSettingsBtn").classList.toggle("secondary-btn", !live);
+    $("macSettingsBtn").hidden = !started;
+    const expiry = $("relayExpiry");
+    expiry.hidden = !started || state.protection.verified;
+    if (live) {
+      const secs = Math.ceil(left / 1000);
+      expiry.textContent = t("relay.expires", {
+        time: `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`,
+      });
+    } else if (started) {
+      expiry.textContent = t("relay.expired");
+    }
+    if (!live || $("setupModal").hidden) {
+      clearInterval(state.relayDownload.timer);
+      state.relayDownload.timer = null;
+    }
+  }
+
+  function startRelayDownload() {
+    state.relayDownload.at = Date.now();
+    clearInterval(state.relayDownload.timer);
+    state.relayDownload.timer = setInterval(renderRelayDownload, 1000);
+    renderRelayDownload();
+  }
+
   ["installRelayBtn", "macRelayBtn"].forEach((id) => {
     $(id).addEventListener("click", (e) => {
       if ($(id).getAttribute("href") === "#") {
@@ -1888,6 +1933,8 @@
         return;
       }
       preparePhone();
+      // The navigation only downloads the profile; this page stays open.
+      startRelayDownload();
     });
   });
   $("relayRecheckBtn").onclick = () => verifyDeviceIp({ force: true });

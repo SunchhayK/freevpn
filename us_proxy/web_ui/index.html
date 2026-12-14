@@ -13,8 +13,8 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.svg">
-  <script src="/static/theme.js?v=3.2.0"></script>
-  <link rel="stylesheet" href="/style.css?v=3.2.0">
+  <script src="/static/theme.js?v=3.2.1"></script>
+  <link rel="stylesheet" href="/style.css?v=3.2.1">
 </head>
 <body>
   <div class="sr-only" id="liveRegion" role="status" aria-live="polite" aria-atomic="true"></div>
@@ -218,6 +218,7 @@
           <!-- macOS 14+: the Apple Network Relay profile works on the Mac too. -->
           <div class="mac-relay" id="macRelay" hidden>
             <a class="secondary-btn" id="macRelayBtn" href="#" data-i18n="relay.mac">Use on this Mac (No App)</a>
+            <a class="secondary-btn" id="macSettingsBtn" href="x-apple.systempreferences:com.apple.Profiles-Settings.extension" data-i18n="relay.macOpenSettings" hidden>Open System Settings</a>
             <p class="guide-note" data-i18n="relay.macHint">Then open System Settings → General → Device Management (or Privacy &amp; Security → Profiles) and install FreeVPN.</p>
           </div>
         </section>
@@ -227,8 +228,13 @@
           <h3 class="guide-title" id="relayTitle"><span data-i18n="relay.title">No app needed</span> <span class="relay-badge" data-i18n="relay.badge">Recommended</span></h3>
           <div class="step-title"><span class="step-num">1</span><span data-i18n="relay.step1">Install the FreeVPN profile</span></div>
           <a class="primary-btn import-btn" id="installRelayBtn" href="#" data-i18n="relay.install">Install FreeVPN Profile (No App)</a>
-          <div class="step-title"><span class="step-num">2</span><span data-i18n="relay.step2">Allow, then install it in Settings</span></div>
-          <p class="guide-note" data-i18n="relay.step2Hint">Tap Allow, then open Settings → Profile Downloaded → Install. Toggle it anytime in Settings → General → VPN &amp; Device Management.</p>
+          <div class="step-title"><span class="step-num">2</span><span data-i18n="relay.step2">Open Settings and tap Install</span></div>
+          <!-- Safari asks "Open this page in Settings?"; iOS lists the pending
+               profile as "Profile Downloaded" at the top of Settings. -->
+          <a class="secondary-btn import-btn settings-btn" id="openSettingsBtn" href="App-prefs:root=General&amp;path=ManagedConfigurationList" data-i18n="relay.openSettings">Open Settings</a>
+          <p class="guide-note" data-i18n="relay.step2Hint">Tap Allow, then Close. In Settings, tap Profile Downloaded at the top, then Install.</p>
+          <p class="guide-note relay-expiry" id="relayExpiry" aria-live="polite" hidden></p>
+          <p class="guide-note" data-i18n="relay.manageHint">Turn it on or off anytime in Settings → General → VPN &amp; Device Management.</p>
           <div class="relay-verify" id="relayVerify" role="status" aria-live="polite">
             <span class="relay-verify-dot" aria-hidden="true"></span>
             <span id="relayVerifyText">Waiting for this iPhone to use the VPN...</span>
@@ -547,9 +553,9 @@
     </form>
   </div>
 
-  <script src="/static/i18n.js?v=3.2.0"></script>
-  <script src="/static/verify.js?v=3.2.0"></script>
-  <script src="/app.js?v=3.2.0"></script>
-  <script src="/static/sheets.js?v=3.2.0"></script>
+  <script src="/static/i18n.js?v=3.2.1"></script>
+  <script src="/static/verify.js?v=3.2.1"></script>
+  <script src="/app.js?v=3.2.1"></script>
+  <script src="/static/sheets.js?v=3.2.1"></script>
 </body>
 </html>
