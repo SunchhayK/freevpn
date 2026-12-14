@@ -65,14 +65,25 @@ _TICKET_PATHS = frozenset(
         "/api/tunnel/sub",
     }
 )
-TICKET_TTL = 300.0
+#: Ticket paths whose JSON variant must not be ticketed (``download=1`` required).
+_TICKET_DOWNLOAD_ONLY = frozenset({"/api/ovpn/profile", "/api/wireguard/config", "/api/devices/config"})
+TICKET_TTL = 120.0
+#: A ticket is spent by its first 200 response; phones often fetch a download
+#: twice, so one more use is allowed this many seconds after the first.
+TICKET_GRACE = 10.0
 TICKET_MAX_ACTIVE = 32
 
 WS_MAX_SESSIONS = 128
+WS_MAX_PER_CLIENT = 8  # concurrent /ws splices per client address
 WS_IDLE_LIMIT = 300.0  # seconds without traffic before a splice is dropped
+#: Seconds a splice may stay unauthenticated (no VLESS response from sing-box).
+WS_AUTH_DEADLINE = 20.0
 _WS_SELECT_TIMEOUT = 30.0
-CLAIM_RATE = 10  # pairing-code claims per peer per CLAIM_PERIOD seconds
+_WS_HEAD_LIMIT = 16 * 1024  # largest HTTP response head accepted from sing-box
+CLAIM_RATE = 10  # failed pairing-code claims per client per CLAIM_PERIOD seconds
 CLAIM_PERIOD = 60.0
+CLAIM_MAX_KEYS = 1024
+CLAIM_FAIL_DELAY = 0.25  # seconds a failed claim is held before it is answered
 
 _CSP = "; ".join(
     (
@@ -83,7 +94,9 @@ _CSP = "; ".join(
         # verify.js asks these echo services for the phone's public IP.
         "connect-src 'self' https://ipv4.icanhazip.com https://api4.ipify.org https://ifconfig.me",
         "frame-src 'self'",  # install.html downloads the mobileconfig in a hidden iframe
-        "frame-ancestors 'none'",
+        # 'self', not 'none': WebKit applies frame-ancestors to the framed
+        # mobileconfig response before it can become a profile download.
+        "frame-ancestors 'self'",
         "base-uri 'none'",
         "form-action 'self'",
     )
@@ -92,7 +105,7 @@ _SECURITY_HEADERS = (
     ("Content-Security-Policy", _CSP),
     ("X-Content-Type-Options", "nosniff"),
     ("Referrer-Policy", "no-referrer"),
-    ("X-Frame-Options", "DENY"),
+    ("X-Frame-Options", "SAMEORIGIN"),
     ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
 )
 
@@ -149,16 +162,22 @@ class _DownloadTickets:
     """Short-lived capabilities for header-less GET downloads.
 
     ``POST /api/download/ticket`` mints one bound to an exact path and query;
-    the QR / download URL carries it instead of the admin token. A ticket is
-    valid until it expires (phones often fetch a download twice), capped at
-    ``TICKET_MAX_ACTIVE`` live tickets, oldest evicted first.
+    the QR / download URL carries it instead of the admin token. A ticket
+    expires after ``ttl`` seconds and is spent by its first 200 response
+    (``consume``), except that one more use is allowed within ``grace``
+    seconds because phones often fetch a download twice. At most
+    ``TICKET_MAX_ACTIVE`` tickets are live, oldest evicted first.
     """
 
-    def __init__(self, ttl: float = TICKET_TTL, max_active: int = TICKET_MAX_ACTIVE) -> None:
+    def __init__(
+        self, ttl: float = TICKET_TTL, max_active: int = TICKET_MAX_ACTIVE, grace: float = TICKET_GRACE
+    ) -> None:
         self.ttl = float(ttl)
+        self.grace = float(grace)
         self.max_active = int(max_active)
         self._lock = threading.Lock()
-        self._live: Dict[str, Tuple[str, float]] = {}
+        # ticket -> (bound path?query, expiry, first successful use or 0.0)
+        self._live: Dict[str, Tuple[str, float, float]] = {}
 
     @staticmethod
     def canonical(path: str, query: str) -> str:
@@ -167,9 +186,25 @@ class _DownloadTickets:
         )
         return path + "?" + urllib.parse.urlencode(pairs)
 
+    @staticmethod
+    def presented(query: str) -> str:
+        ticket = (urllib.parse.parse_qs(query).get("ticket") or [""])[0]
+        return ticket if len(ticket) <= 128 else ""
+
     def _prune(self, now: float) -> None:
-        for ticket in [t for t, (_bound, exp) in self._live.items() if exp <= now]:
+        for ticket in [
+            t for t, (_bound, exp, used) in self._live.items() if exp <= now or (used and now - used > self.grace)
+        ]:
             del self._live[ticket]
+
+    def _match(self, presented: str) -> Optional[str]:
+        """The live ticket equal to ``presented``; constant time per live ticket."""
+        raw = presented.encode("utf-8", "surrogateescape")
+        match = None
+        for live in list(self._live):
+            if hmac.compare_digest(live.encode("utf-8"), raw):
+                match = live
+        return match
 
     def mint(self, path: str, query: str) -> str:
         now = time.monotonic()
@@ -179,25 +214,37 @@ class _DownloadTickets:
             while len(self._live) >= self.max_active:
                 oldest = min(self._live, key=lambda t: self._live[t][1])
                 del self._live[oldest]
-            self._live[ticket] = (self.canonical(path, query), now + self.ttl)
+            self._live[ticket] = (self.canonical(path, query), now + self.ttl, 0.0)
         return ticket
 
     def check(self, path: str, query: str) -> bool:
-        presented = (urllib.parse.parse_qs(query).get("ticket") or [""])[0]
-        if not presented or len(presented) > 128:
+        presented = self.presented(query)
+        if not presented:
             return False
-        raw = presented.encode("utf-8", "surrogateescape")
         with self._lock:
             self._prune(time.monotonic())
-            match = None
-            # Constant time per live ticket, like claim_pairing_code.
-            for live in list(self._live):
-                if hmac.compare_digest(live.encode("utf-8"), raw):
-                    match = live
+            match = self._match(presented)
             if match is None:
                 return False
-            bound, _exp = self._live[match]
+            bound = self._live[match][0]
         return bound == self.canonical(path, query)
+
+    def consume(self, query: str) -> None:
+        """Spend the ticket in ``query`` after a 200: the first use starts the
+        grace clock, the second ends the ticket."""
+        presented = self.presented(query)
+        if not presented:
+            return
+        now = time.monotonic()
+        with self._lock:
+            match = self._match(presented)
+            if match is None:
+                return
+            bound, exp, used = self._live[match]
+            if used:
+                del self._live[match]
+            else:
+                self._live[match] = (bound, exp, now)
 
     def live_count(self) -> int:
         with self._lock:
@@ -206,27 +253,62 @@ class _DownloadTickets:
 
 
 class _RateLimiter:
-    """Per-peer token bucket: ``rate`` events per ``period`` seconds."""
+    """Per-key token bucket: ``rate`` events per ``period`` seconds.
 
-    def __init__(self, rate: int = CLAIM_RATE, period: float = CLAIM_PERIOD) -> None:
+    ``allow`` checks and spends in one step; ``blocked`` / ``hit`` split the
+    two so a caller can charge only failed attempts. The table never holds
+    more than ``max_keys`` buckets: refilled ones are forgotten first, then
+    the least recently seen.
+    """
+
+    def __init__(self, rate: int = CLAIM_RATE, period: float = CLAIM_PERIOD, max_keys: int = CLAIM_MAX_KEYS) -> None:
         self.rate = float(rate)
         self.period = float(period)
+        self.max_keys = int(max_keys)
         self._lock = threading.Lock()
         self._buckets: Dict[str, Tuple[float, float]] = {}
+
+    def _tokens(self, key: str, now: float) -> float:
+        tokens, last = self._buckets.get(key, (self.rate, now))
+        return min(self.rate, tokens + (now - last) * self.rate / self.period)
+
+    def _bound(self, keep: str, now: float) -> None:
+        if len(self._buckets) <= self.max_keys:
+            return
+        for peer, (left, seen) in list(self._buckets.items()):
+            if peer != keep and left + (now - seen) * self.rate / self.period >= self.rate:
+                del self._buckets[peer]
+        while len(self._buckets) > self.max_keys:
+            oldest = min((p for p in self._buckets if p != keep), key=lambda p: self._buckets[p][1], default=None)
+            if oldest is None:
+                break
+            del self._buckets[oldest]
+
+    def blocked(self, key: str) -> bool:
+        """True when ``key`` has no token left; spends nothing."""
+        with self._lock:
+            return self._tokens(key, time.monotonic()) < 1.0
+
+    def hit(self, key: str) -> None:
+        """Spend one token for ``key`` (a failed attempt)."""
+        now = time.monotonic()
+        with self._lock:
+            tokens = self._tokens(key, now)
+            self._buckets[key] = (max(0.0, tokens - 1.0), now)
+            self._bound(key, now)
 
     def allow(self, key: str) -> bool:
         now = time.monotonic()
         with self._lock:
-            tokens, last = self._buckets.get(key, (self.rate, now))
-            tokens = min(self.rate, tokens + (now - last) * self.rate / self.period)
+            tokens = self._tokens(key, now)
             allowed = tokens >= 1.0
             self._buckets[key] = (tokens - 1.0 if allowed else tokens, now)
-            if len(self._buckets) > 4096:
-                # Forget peers whose bucket has refilled; they carry no state.
-                for peer, (left, seen) in list(self._buckets.items()):
-                    if peer != key and left + (now - seen) * self.rate / self.period >= self.rate:
-                        del self._buckets[peer]
+            self._bound(key, now)
             return allowed
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._buckets)
 
 
 class GatewayHTTPServer(ThreadingHTTPServer):
@@ -241,9 +323,13 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         auth_token: str = "",
         allowed_hosts: Iterable[str] = (),
         trusted_proxies: Optional[str] = None,
+        token_file: Optional[Path] = None,
     ) -> None:
         self.gateway = gateway
         self.auth_token = auth_token.strip()
+        # Where ``POST /api/token/rotate`` persists a new token; None when the
+        # token came from FREEVPN_TOKEN / the command line (rotation refused).
+        self.token_file = Path(token_file) if token_file else None
         # Extra Host names this gateway answers for (DNS-rebinding guard);
         # public_url / WireGuard hosts on the gateway are always allowed.
         names = list(allowed_hosts) + os.environ.get("FREEVPN_ALLOWED_HOSTS", "").split(",")
@@ -252,8 +338,48 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         self.trusted_proxies = _parse_networks(spec)
         self.tickets = _DownloadTickets()
         self.ws_slots = threading.BoundedSemaphore(WS_MAX_SESSIONS)
+        self.ws_per_client = WS_MAX_PER_CLIENT
+        self._ws_clients: Dict[str, int] = {}
+        self._ws_clients_lock = threading.Lock()
         self.claim_limiter = _RateLimiter()
         super().__init__(server_address, GatewayRequestHandler)
+
+    def ws_client_acquire(self, key: str) -> bool:
+        """Take one of ``ws_per_client`` splice slots for ``key``; False when full."""
+        with self._ws_clients_lock:
+            held = self._ws_clients.get(key, 0)
+            if held >= self.ws_per_client:
+                return False
+            self._ws_clients[key] = held + 1
+            return True
+
+    def ws_client_release(self, key: str) -> None:
+        with self._ws_clients_lock:
+            held = self._ws_clients.get(key, 0) - 1
+            if held > 0:
+                self._ws_clients[key] = held
+            else:
+                self._ws_clients.pop(key, None)
+
+    def ws_clients(self) -> Dict[str, int]:
+        with self._ws_clients_lock:
+            return dict(self._ws_clients)
+
+    def rotate_token(self) -> str:
+        """Replace the bearer token in place and in ``token_file``; return the new one."""
+        if not self.auth_token:
+            raise ValueError("No admin token is configured; nothing to rotate")
+        if self.token_file is None:
+            raise ValueError(
+                "The admin token comes from FREEVPN_TOKEN (or --token); change it there and restart the gateway"
+            )
+        new = secrets.token_urlsafe(32)
+        # Write-then-rename: a crash mid-write never leaves a truncated token.
+        tmp = self.token_file.with_name(self.token_file.name + ".tmp")
+        linux_gateway._write_private(tmp, new + "\n")
+        os.replace(tmp, self.token_file)
+        self.auth_token = new
+        return new
 
 
 _SPLICE_CHUNK = 32 * 1024
@@ -309,15 +435,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             pass
         if name == "localhost" or "." not in name or name.endswith(_PRIVATE_HOST_SUFFIXES):
             return True
-        if name in self.server.allowed_hosts:
-            return True
-        gw = self.server.gateway
-        configured = [
-            urllib.parse.urlsplit(str(getattr(gw, "public_url", "") or "")).hostname or "",
-            str(getattr(gw, "wg_lan_host", "") or ""),
-            str(getattr(gw, "wg_public_host", "") or ""),
-        ]
-        return name in {_host_name(h) for h in configured if h}
+        return name in self._configured_hosts()
 
     def _reject_unknown_host(self) -> bool:
         """Answer 421 for a Host we were not configured to serve (DNS rebinding)."""
@@ -349,13 +467,41 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             addr = addr.ipv4_mapped
         return any(addr in net for net in self.server.trusted_proxies)
 
+    def _configured_hosts(self) -> Set[str]:
+        """Names the operator configured for this gateway (never IP-literal or LAN-style guesses)."""
+        gw = self.server.gateway
+        configured = [
+            urllib.parse.urlsplit(str(getattr(gw, "public_url", "") or "")).hostname or "",
+            str(getattr(gw, "wg_lan_host", "") or ""),
+            str(getattr(gw, "wg_public_host", "") or ""),
+        ]
+        return self.server.allowed_hosts | {_host_name(h) for h in configured if _host_name(h)}
+
     def _origin_matches_request(self, origin: str) -> bool:
-        """``Origin`` must name the host this request arrived on (CSRF guard)."""
+        """``Origin`` must be this gateway (CSRF guard): the host this request
+        arrived on, or a name the operator configured for it (FREEVPN_PUBLIC_URL,
+        FREEVPN_ALLOWED_HOSTS, WireGuard hosts). The latter keeps the PWA working
+        behind a reverse proxy that rewrites ``Host`` to the upstream address;
+        arbitrary IP literals and LAN-style names are not accepted here, since any
+        page on the LAN could claim one.
+        """
         parsed = urllib.parse.urlsplit(origin.strip())
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        if parsed.scheme not in ("http", "https") or not parsed.netloc or "@" in parsed.netloc:
             return False
         own = urllib.parse.urlsplit(self._request_origin({})).netloc
-        return bool(own) and parsed.netloc.lower() == own.lower()
+        if bool(own) and parsed.netloc.lower() == own.lower():
+            return True
+        name = _host_name(parsed.netloc)
+        return bool(name) and name in self._configured_hosts()
+
+    def _client_key(self) -> str:
+        """Who to rate-limit: the forwarded client behind a trusted proxy (every
+        internet client arrives from one cloudflared peer), else the TCP peer.
+        Forwarding headers from anyone else are attacker-controlled and ignored."""
+        peer = str(self.client_address[0]) if self.client_address else ""
+        if self._peer_is_trusted_proxy():
+            return self._client_ip()[:64] or peer
+        return peer
 
     def _client_ip(self) -> str:
         cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
@@ -460,7 +606,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         """``POST /api/relay/event``: freevpn-relay reports tunnel activity."""
         gw = self.server.gateway
         key = self.headers.get("X-FreeVPN-Internal-Key", "")
-        if not self._is_direct_loopback() or not (key and gw.verify_profile_key(key)):
+        # Gateways that hand the relay its own notify key check that one; the
+        # profile key (which every phone profile carries) is only the fallback.
+        verify = getattr(gw, "verify_relay_notify_key", None) or gw.verify_profile_key
+        if not self._is_direct_loopback() or not (key and verify(key)):
             self._send_json({"ok": False, "error": "Forbidden"}, HTTPStatus.FORBIDDEN)
             return
         try:
@@ -472,7 +621,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             gw.record_relay_event(
                 str(body.get("event") or ""), body.get("rx", 0), body.get("tx", 0)
             )
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
         self._send_json({"ok": True})
@@ -525,14 +674,26 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
-        slots = self.server.ws_slots
-        if not slots.acquire(blocking=False):
+        # Global cap, then a per-client cap so one address cannot hold every
+        # slot; both are taken before any upstream byte and always given back.
+        srv = self.server
+        client_key = self._client_key()
+        if not srv.ws_slots.acquire(blocking=False):
             self._send_json({"ok": False, "error": "Too many tunnel sessions"}, HTTPStatus.SERVICE_UNAVAILABLE)
             return
         try:
-            self._splice_ws()
+            if not srv.ws_client_acquire(client_key):
+                self._send_json(
+                    {"ok": False, "error": "Too many tunnel sessions from this address"},
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+                return
+            try:
+                self._splice_ws()
+            finally:
+                srv.ws_client_release(client_key)
         finally:
-            slots.release()
+            srv.ws_slots.release()
 
     def _splice_ws(self) -> None:
         gw = self.server.gateway
@@ -556,12 +717,20 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             value = self.headers.get(name)
             if value:
                 lines.append(f"{name}: {value}")
-        # A TCP upgrade is not a phone: sing-box only answers once the VLESS
-        # UUID checked out, so the session counts (and may auto-connect the
-        # VPN) from the first upstream byte, never before.
+        # A TCP upgrade is not a phone. sing-box writes the HTTP 101 before it
+        # reads the VLESS header, so the 101 proves nothing; it answers again
+        # (the VLESS response) only after the UUID checked out and the
+        # destination was dialled, and on a bad UUID it just closes. So the
+        # session counts (and may auto-connect the VPN) only from the first
+        # upstream byte that follows both the response head and a client byte
+        # (the frame carrying the VLESS header). Early-data sessions, whose
+        # header rides in the upgrade request, are counted one frame later.
+        head = b""  # upstream bytes until the HTTP response head has passed
+        head_done = False
+        client_sent = False
         connected = False
         rx = tx = 0
-        last_io = last_flush = time.monotonic()
+        started = last_io = last_flush = time.monotonic()
         sel = selectors.DefaultSelector()
         try:
             upstream.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
@@ -569,8 +738,14 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             sel.register(upstream, selectors.EVENT_READ, client)
             open_sides = 2
             while open_sides:
-                events = sel.select(timeout=_WS_SELECT_TIMEOUT)
+                timeout = _WS_SELECT_TIMEOUT
+                if not connected:
+                    # Unauthenticated splices get WS_AUTH_DEADLINE, not WS_IDLE_LIMIT.
+                    timeout = min(timeout, max(0.01, WS_AUTH_DEADLINE - (time.monotonic() - started)))
+                events = sel.select(timeout=timeout)
                 now = time.monotonic()
+                if not connected and now - started >= WS_AUTH_DEADLINE:
+                    break
                 if not events:
                     if now - last_io > WS_IDLE_LIMIT:
                         break  # idle splice: free the thread and the sing-box slot
@@ -580,6 +755,13 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                     src, dst = key.fileobj, key.data
                     data = src.recv(_SPLICE_CHUNK)  # type: ignore[union-attr]
                     if not data:
+                        if src is upstream:
+                            # sing-box is done (bad UUID, or the session ended):
+                            # never wait for the client to notice.
+                            if head:
+                                client.sendall(head)
+                            open_sides = 0
+                            break
                         sel.unregister(src)
                         open_sides -= 1
                         try:
@@ -587,14 +769,37 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                         except OSError:
                             pass
                         continue
-                    dst.sendall(data)
                     if src is client:
+                        dst.sendall(data)
                         rx += len(data)
-                    else:
-                        tx += len(data)
-                        if not connected:
-                            connected = True
-                            gw.record_tunnel_connect()
+                        client_sent = True
+                        continue
+                    payload = data
+                    if not head_done:
+                        head += data
+                        end = head.find(b"\r\n\r\n")
+                        if end < 0:
+                            if len(head) > _WS_HEAD_LIMIT:
+                                open_sides = 0  # not an HTTP response: give up
+                                break
+                            continue
+                        head_done = True
+                        if not head.startswith(b"HTTP/1.1 101 "):
+                            # Rejected upgrade (400/404): hand it over and stop.
+                            client.sendall(head)
+                            tx += len(head)
+                            open_sides = 0
+                            break
+                        client.sendall(head[: end + 4])
+                        tx += end + 4
+                        payload, head = head[end + 4 :], b""
+                        if not payload:
+                            continue
+                    dst.sendall(payload)
+                    tx += len(payload)
+                    if not connected and client_sent:
+                        connected = True
+                        gw.record_tunnel_connect()
                 if connected and (rx or tx) and now - last_flush >= 1.0:
                     gw.record_tunnel_activity(rx, tx)
                     rx = tx = 0
@@ -693,21 +898,33 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self._send_json(result)
         return True
 
+    #: How this request authenticated: "bearer", "ticket", "open" (no token) or "".
+    auth_via = ""
+
     def _authorized(self) -> bool:
         token = self.server.auth_token
         if not token:
+            self.auth_via = "open"
             return True
         header = self.headers.get("Authorization", "")
         if header.startswith("Bearer "):
-            return _same_secret(header[7:].strip(), token)
+            ok = _same_secret(header[7:].strip(), token)
+            self.auth_via = "bearer" if ok else ""
+            return ok
         # The admin token never travels in a URL (logs, history, QR photos).
         # A download ticket from POST /api/download/ticket may stand in, for
         # the GET download endpoints only.
         if self.command == "GET":
             parsed = urllib.parse.urlparse(self.path)
-            if parsed.path in _TICKET_PATHS:
-                return self.server.tickets.check(parsed.path, parsed.query)
+            if parsed.path in _TICKET_PATHS and self.server.tickets.check(parsed.path, parsed.query):
+                self.auth_via = "ticket"
+                return True
+        self.auth_via = ""
         return False
+
+    def send_response(self, code: int, message: Optional[str] = None) -> None:
+        self.status_sent = int(code)
+        super().send_response(code, message)
 
     def _read_json_body(self) -> Dict[str, Any]:
         # Any failure here leaves unread bytes on the socket, so callers close
@@ -755,11 +972,26 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST,
             )
         else:
-            print(f"{SERVICE_NAME}: unhandled error for {self.command} {self.path}", file=sys.stderr)
+            # Method and path only: the query may carry a profile key or ticket.
+            path = urllib.parse.urlsplit(self.path).path
+            print(f"{SERVICE_NAME}: unhandled error for {self.command} {path}", file=sys.stderr)
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
             self._send_json({"ok": False, "error": "Internal error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
+    status_sent = 0
+
     def do_GET(self) -> None:
+        # One handler serves every request on a keep-alive connection: reset.
+        self.auth_via = ""
+        self.status_sent = 0
+        try:
+            self._do_get()
+        finally:
+            if self.auth_via == "ticket" and self.status_sent == HTTPStatus.OK:
+                # Spent by its first 200 (one more use within TICKET_GRACE).
+                self.server.tickets.consume(urllib.parse.urlsplit(self.path).query)
+
+    def _do_get(self) -> None:
         if self._reject_unknown_host():
             return
         parsed = urllib.parse.urlparse(self.path)
@@ -909,8 +1141,9 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             if value:
                 params[name] = value
         qs = urllib.parse.urlencode(params)
-        if self.server.auth_token:
-            # A short-lived ticket, never the admin token, goes into the QR.
+        if self.server.auth_token and self.auth_via == "bearer":
+            # A short-lived ticket, never the admin token, goes into the QR; and
+            # only for the admin, so a leaked ticket never chains to a fresh one.
             qs += "&ticket=" + self.server.tickets.mint("/api/ovpn/profile", qs)
         origin = self._tunnel_origin(query) or "http://127.0.0.1:8787"
         url = f"{origin}/api/ovpn/profile?{qs}"
@@ -928,34 +1161,48 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(target)
         if parsed.scheme or parsed.netloc or parsed.fragment or parsed.path not in _TICKET_PATHS:
             raise ValueError("path is not a download endpoint")
-        if "ticket" in urllib.parse.parse_qs(parsed.query, keep_blank_values=True):
+        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        if "ticket" in params:
             raise ValueError("path already carries a ticket")
+        if parsed.path in _TICKET_DOWNLOAD_ONLY and (params.get("download") or [""])[0] not in ("1", "true"):
+            # The JSON variants carry more than the file (e.g. a fresh download
+            # URL): a ticket unlocks the attachment only.
+            raise ValueError("path must request the download (download=1)")
         ticket = self.server.tickets.mint(parsed.path, parsed.query)
         url = parsed.path + "?" + (parsed.query + "&" if parsed.query else "") + "ticket=" + ticket
         return {"ok": True, "url": url, "expires_in": int(self.server.tickets.ttl)}
 
     def _claim_pairing_code(self) -> None:
         """Trade a live one-time pairing code for the gateway token, exactly once."""
-        # Keyed on the TCP peer, never X-Forwarded-For (attacker-controlled).
-        peer = str(self.client_address[0]) if self.client_address else ""
-        if not self.server.claim_limiter.allow(peer):
+        # Only failed claims count, per client (the forwarded address behind a
+        # trusted proxy, else the TCP peer): a stranger's guesses never lock a
+        # phone with a real code out beyond its own bucket.
+        limiter = self.server.claim_limiter
+        key = self._client_key()
+        if limiter.blocked(key):
             self._reject_body("Too many pairing attempts; try again in a minute", HTTPStatus.TOO_MANY_REQUESTS)
             return
+
+        def failed(message: str, status: int, close: bool = False) -> None:
+            limiter.hit(key)
+            time.sleep(CLAIM_FAIL_DELAY)  # slows guessing loops without hurting a real phone
+            if close:
+                self._reject_body(message, status)
+            else:
+                self._send_json({"ok": False, "error": message}, status)
+
         try:
             body = self._read_json_body()
         except (ValueError, UnicodeDecodeError):
-            self._reject_body("Invalid JSON body")
+            failed("Invalid JSON body", HTTPStatus.BAD_REQUEST, close=True)
             return
         code = body.get("code")
         if not isinstance(code, str) or not code.strip():
-            self._send_json({"ok": False, "error": "code is required"}, HTTPStatus.BAD_REQUEST)
+            failed("code is required", HTTPStatus.BAD_REQUEST)
             return
         claim = getattr(self.server.gateway, "claim_pairing_code", None)
         if claim is None or not claim(code):
-            self._send_json(
-                {"ok": False, "error": "This pairing link is invalid or expired. Make a new one."},
-                HTTPStatus.UNAUTHORIZED,
-            )
+            failed("This pairing link is invalid or expired. Make a new one.", HTTPStatus.UNAUTHORIZED)
             return
         self._send_json({"ok": True, "token": self.server.auth_token})
 
@@ -988,9 +1235,12 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self._claim_pairing_code()
             return
         if path == "/api/relay/event":
-            # Loopback + profile key, not the Bearer token: freevpn-relay
-            # runs in the same container and only knows the profile key.
-            self._relay_event()
+            # Loopback + the relay's internal key, not the Bearer token:
+            # freevpn-relay runs in the same container and never sees the token.
+            try:
+                self._relay_event()
+            except Exception as exc:
+                self._send_exception(exc)
             return
         if not self._authorized():
             self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
@@ -1005,6 +1255,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/download/ticket":
                 self._send_json(self._mint_download_ticket(body))
+            elif path == "/api/token/rotate":
+                # The new token is returned exactly once; every other paired
+                # device is logged out and must pair again.
+                self._send_json({"ok": True, "token": self.server.rotate_token()})
             elif path == "/api/connect":
                 connect = gw.connect_async if body.get("async") else gw.connect
                 # No provider (or "auto"/"all") connects in Auto lowest-latency mode.
@@ -1068,8 +1322,36 @@ def create_server(
     port: int = DEFAULT_WEB_PORT,
     auth_token: str = "",
     allowed_hosts: Iterable[str] = (),
+    token_file: Optional[Path] = None,
 ) -> GatewayHTTPServer:
-    return GatewayHTTPServer((host, int(port)), gateway, auth_token=auth_token, allowed_hosts=allowed_hosts)
+    return GatewayHTTPServer(
+        (host, int(port)), gateway, auth_token=auth_token, allowed_hosts=allowed_hosts, token_file=token_file
+    )
+
+
+def _token_file_for(host: str, auth_token: str, data_dir: str | Path) -> Optional[Path]:
+    """``<data_dir>/web_token`` when that is where the running token lives, else None.
+
+    A token given explicitly or via FREEVPN_TOKEN would come back after a
+    restart, so ``POST /api/token/rotate`` must refuse to rotate it.
+    """
+    if (auth_token or os.environ.get("FREEVPN_TOKEN", "")).strip() or _is_loopback_host(host):
+        return None
+    if os.environ.get("FREEVPN_INSECURE_NO_TOKEN", "").strip() == "1":
+        return None
+    return Path(data_dir) / WEB_TOKEN_FILE
+
+
+def _public_url_warning(host: str, public_url: str) -> str:
+    """One line for stderr when pair links will be built from the request origin."""
+    if _is_loopback_host(host) or public_url.strip():
+        return ""
+    return (
+        f"{SERVICE_NAME}: FREEVPN_PUBLIC_URL is not set; pairing links, QR codes and phone profiles "
+        f"use the address each request arrives with. Behind a reverse proxy or cloudflared that is not "
+        f"on loopback, set FREEVPN_PUBLIC_URL or list the proxy network in FREEVPN_TRUSTED_PROXIES "
+        f"so https:// and the public host are recognised."
+    )
 
 
 def _resolve_auth_token(host: str, auth_token: str, data_dir: str | Path) -> str:
@@ -1140,12 +1422,17 @@ def run_gateway_server(
     )
     if bootstrap:
         gw.bootstrap()
+    token_file = _token_file_for(host, auth_token, data_dir)
     srv = create_server(
         gw,
         host=host,
         port=port,
         auth_token=_resolve_auth_token(host, auth_token, data_dir),
+        token_file=token_file,
     )
+    warning = _public_url_warning(host, gw.public_url)
+    if warning:
+        print(warning, file=sys.stderr, flush=True)
     print(f"FreeVPN gateway listening on http://{host}:{port} (WireGuard UDP :{wg_port})", flush=True)
     try:
         srv.serve_forever()

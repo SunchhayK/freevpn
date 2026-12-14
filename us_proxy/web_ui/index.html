@@ -535,6 +535,16 @@
           <ul class="shortcut-urls" id="shortcutUrlList"></ul>
         </section>
 
+        <section id="gatewayAccess" aria-labelledby="gatewayAccessTitle">
+          <h3 class="section-title" id="gatewayAccessTitle" data-i18n="access.title">Gateway access</h3>
+          <p class="hint" data-i18n="access.hint">This device holds the gateway's admin token. Rotate it if a paired phone was lost or sold (every other device must pair again), or forget this gateway to sign this device out.</p>
+          <div class="modal-actions">
+            <button class="secondary-btn" id="rotateTokenBtn" type="button" data-i18n="access.rotate">Rotate admin token</button>
+            <button class="secondary-btn" id="forgetGatewayBtn" type="button" data-i18n="access.forget">Forget this gateway</button>
+          </div>
+          <div class="hint" id="accessStatus" role="status"></div>
+        </section>
+
         <div class="modal-actions">
           <button class="secondary-btn" id="openHelpBtn" type="button" data-i18n="set.shortcuts">Keyboard shortcuts</button>
         </div>

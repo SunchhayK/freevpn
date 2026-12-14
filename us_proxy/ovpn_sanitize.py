@@ -114,8 +114,29 @@ DANGEROUS_OVPN_DIRECTIVES = frozenset(
 PROXY_DIRECTIVES = frozenset({"http-proxy", "socks-proxy"})
 #: OpenVPN reads its config with fgets() into a 256-byte buffer, so a longer
 #: line is split and its tail is parsed as a new directive. Such lines are
-#: refused rather than trusted to be harmless.
+#: refused rather than trusted to be harmless.  The cap is on UTF-8 *bytes*,
+#: which is what the buffer counts: a line of 150 multi-byte code points is
+#: still over 256 bytes to OpenVPN.
 MAX_OVPN_LINE = 240
+#: Client-side guards against what an untrusted relay pushes, written into
+#: every profile the macOS launcher builds and re-asserted by the root helper
+#: (so a profile edited on disk cannot drop them).  ``route-nopull`` refuses
+#: every pushed route and ``dhcp-option``; the local ``redirect-gateway def1``
+#: still sends everything through the tunnel (OpenVPN installs the ``0/1`` and
+#: ``128/1`` halves the kill switch keys on).  The ``pull-filter`` lines cover
+#: what ``route-nopull`` leaves: pushed IPv6 set-up, ``setenv`` and
+#: ``block-outside-dns``.  ``pull-filter`` applies the first matching filter,
+#: so these must precede any other ``pull-filter`` line in the profile.
+HARDENING_DIRECTIVES = (
+    "route-nopull",
+    "redirect-gateway def1",
+    'pull-filter ignore "dhcp-option"',
+    'pull-filter ignore "route-ipv6"',
+    'pull-filter ignore "ifconfig-ipv6"',
+    'pull-filter ignore "tun-ipv6"',
+    'pull-filter ignore "setenv"',
+    'pull-filter ignore "block-outside-dns"',
+)
 _DIRECTIVE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 _TAG_FORBIDDEN = (chr(34), chr(39), chr(92))  # double quote, single quote, backslash
 
@@ -137,14 +158,34 @@ def extract_inline_block(config: str, tag: str) -> str:
     return match.group(0).strip("\n") if match else ""
 
 
+def _line_bytes(raw: str) -> int:
+    """Length of ``raw`` as OpenVPN's line buffer counts it (UTF-8 bytes)."""
+    return len(raw.encode("utf-8"))
+
+
+def harden_ovpn_lines(lines: List[str]) -> List[str]:
+    """Return ``lines`` with :data:`HARDENING_DIRECTIVES` in force.
+
+    The hardening lines go FIRST, because ``pull-filter`` applies the first
+    matching filter: a later ``pull-filter accept "dhcp-option"`` in a tampered
+    profile can then never win.  Copies of them already present elsewhere in
+    ``lines`` are dropped so the result carries each exactly once.
+    """
+    wanted = {" ".join(line.split()) for line in HARDENING_DIRECTIVES}
+    kept = [line for line in lines if " ".join(line.split()) not in wanted]
+    return list(HARDENING_DIRECTIVES) + kept
+
+
 def sanitize_ovpn_config(config: str) -> str:
     """Strip dangerous/runtime-managed directives from an untrusted OpenVPN config.
 
     * Directives are matched on their first token, which must be a plain option
       name: OpenVPN strips a leading ``--`` from config-file directives, so
       ``--up x`` is ``up x`` and any non-alphanumeric first token is dropped.
-    * Lines longer than :data:`MAX_OVPN_LINE` are dropped (OpenVPN would split
-      them and parse the tail as a new directive).
+    * Lines longer than :data:`MAX_OVPN_LINE` UTF-8 bytes are dropped (OpenVPN
+      would split them and parse the tail as a new directive), and so is any
+      directive line carrying a non-ASCII character: no option needs one, and
+      a multi-byte line is how the byte cap used to be slipped past.
     * Only the inline blocks in :data:`ALLOWED_INLINE_BLOCKS` are kept, with
       their tags normalised; block bodies may not contain tag characters.
     * ``http-proxy``/``socks-proxy`` are truncated to host and port.
@@ -172,12 +213,12 @@ def sanitize_ovpn_config(config: str) -> str:
             # Key material never contains tag characters, and OpenVPN may end
             # a block on a line this filter would not; such lines and overlong
             # ones (split by OpenVPN's line buffer) are dropped.
-            if "<" in stripped or ">" in stripped or len(raw) > MAX_OVPN_LINE:
+            if "<" in stripped or ">" in stripped or _line_bytes(raw) > MAX_OVPN_LINE:
                 continue
             cleaned.append(stripped)
             continue
 
-        if len(raw) > MAX_OVPN_LINE:
+        if _line_bytes(raw) > MAX_OVPN_LINE or not stripped.isascii():
             continue
 
         if stripped.startswith("<"):

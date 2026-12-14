@@ -104,7 +104,7 @@ func startRelay(t *testing.T, allowPrivate bool, n *notifier) testRelay {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := config{Fwmark: 0, AllowPrivate: allowPrivate}
+	cfg := config{Fwmark: 0, AllowPrivate: allowPrivate, MaxTunnels: testMaxTunnels}
 	srv := newServer(newRelay(cfg, testKey, n), certs)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -148,6 +148,50 @@ func (tr testRelay) h2Connect(t *testing.T, target string, hdr http.Header) (*ht
 }
 
 func keyHeaders() http.Header { return http.Header{keyHeader: {testKey}} }
+
+// testMaxTunnels keeps the concurrency cap small enough to hit in a test
+// while leaving room for TestHTTP2ConcurrentStreams' five streams.
+const testMaxTunnels = 8
+
+func TestTunnelCapAnswers503(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	var writers []*io.PipeWriter
+	for i := 0; i < testMaxTunnels; i++ {
+		resp, pw := tr.h2Connect(t, echo, keyHeaders())
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("tunnel %d: status %d, want 200", i, resp.StatusCode)
+		}
+		writers = append(writers, pw)
+	}
+	resp, _ := tr.h2Connect(t, echo, keyHeaders())
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("over-cap tunnel: status %d, want 503", resp.StatusCode)
+	}
+	for _, pw := range writers {
+		pw.Close()
+	}
+}
+
+func TestIdleConnDeadlineRolls(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	idle := &idleConn{Conn: a, idle: 50 * time.Millisecond}
+	go func() { _, _ = b.Write([]byte("x")); time.Sleep(20 * time.Millisecond); _, _ = b.Write([]byte("y")) }()
+	buf := make([]byte, 1)
+	for _, want := range []string{"x", "y"} {
+		if _, err := idle.Read(buf); err != nil || string(buf) != want {
+			t.Fatalf("read %q: %v", want, err)
+		}
+	}
+	// Nothing more arrives: the rolling deadline must fire rather than hang.
+	if _, err := idle.Read(buf); err == nil {
+		t.Fatal("expected an idle timeout error")
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		t.Fatalf("expected a timeout, got %v", err)
+	}
+}
 
 func basicHeaders(user, pass string) http.Header {
 	v := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))

@@ -232,10 +232,27 @@ class NormalizeDestinationTests(unittest.TestCase):
         self.assertEqual(normalize_destination("xn--bcher-kva.example"), "xn--bcher-kva.example")
         self.assertEqual(normalize_destination("a-b.c1"), "a-b.c1")
 
+    def test_underscore_labels_are_accepted(self) -> None:
+        # Not RFC 1123 host names, but legal DNS labels that browsers, curl and
+        # most resolvers accept; main forwarded them and so must we.
+        for raw, expected in (
+            ("dev_box.corp", "dev_box.corp"),
+            ("My_Host", "my_host"),
+            ("_dmarc.example.com", "_dmarc.example.com"),
+            ("a_b-c.example.", "a_b-c.example"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_destination(raw), expected)
+                server._assert_clean_host(expected, 443)
+        for raw in ("-bad_.example", "bad_-.example", "_" * 64 + ".com"):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    normalize_destination(raw)
+
     def test_rejects_empty_and_malformed(self) -> None:
         for raw in (
             "", " ", "[]", "-bad.example", "bad-.example", "a..b", ".example.com",
-            "under_score.example", "a" * 64 + ".com", "a." * 127 + "com",
+            "a" * 64 + ".com", "a." * 127 + "com",
             "evil\nhost", "evil\rhost", "host name", "host:443", "1.2.3.4.5",
             "b\xfccher.example", "*.example.com", "ex!ample",
         ):
@@ -309,7 +326,7 @@ class CanonicalLoopGuardTests(ServerTestCase):
         name = b"127.1"
         reply = await self.socks(proxy, b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", port))
         self.assertEqual(reply[:2], b"\x05\x02")
-        name = b"bad_name"
+        name = b"bad name"  # underscores are legal labels now; whitespace is not
         reply = await self.socks(proxy, b"\x05\x01\x00\x03" + bytes([len(name)]) + name + struct.pack(">H", 80))
         self.assertEqual(reply[:2], b"\x05\x01")
         reply = await self.socks(proxy, b"\x05\x01\x00\x01\x7f\x00\x00\x01" + struct.pack(">H", 0))
@@ -360,11 +377,11 @@ class HeaderInjectionTests(ServerTestCase):
 
     async def test_connect_target_validation(self) -> None:
         proxy = await self.start()
-        for target in ("example.com:0", "example.com:70000", "bad_host:443", "exa mple.com:443", "1.2.3.4.5:80"):
+        for target in ("example.com:0", "example.com:70000", "bad!host:443", "exa mple.com:443", "1.2.3.4.5:80"):
             with self.subTest(target=target):
                 status, _, _ = await self.http(proxy, f"CONNECT {target} HTTP/1.1\r\n\r\n")
                 self.assertEqual(status, 400)
-        status, _, _ = await self.http(proxy, "GET http://bad_host/ HTTP/1.1\r\n\r\n")
+        status, _, _ = await self.http(proxy, "GET http://bad!host/ HTTP/1.1\r\n\r\n")
         self.assertEqual(status, 400)
         status, _, _ = await self.http(proxy, "GET http://example.com:99999/ HTTP/1.1\r\n\r\n")
         self.assertEqual(status, 400)
@@ -394,6 +411,8 @@ class DestinationPolicyTests(ServerTestCase):
         "127.0.0.1", "127.1", "0x7f000001", "::1", "[::ffff:127.0.0.1]", "0.0.0.0", "::",
         "169.254.169.254", "fe80::1", "224.0.0.1", "ff02::1", "255.255.255.255", "240.0.0.1",
         "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.0.1", "fc00::1",
+        # 6to4 and Teredo with loopback / unspecified embedded, "this network"
+        "2002:7f00:1::", "2001:0:7f00:1::", "2001::1", "0.1.2.3", "2001:db8::1",
     )
 
     async def test_remote_connect_to_internal_literals_is_forbidden(self) -> None:
@@ -468,6 +487,40 @@ class DestinationPolicyTests(ServerTestCase):
         for host in ("127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1"):
             self.assertIsNotNone(lan._destination_policy(host, remote), host)
         self.assertIsNone(strict._destination_policy("8.8.8.8", remote))
+
+    def test_transition_addresses_and_this_network(self) -> None:
+        strict = self.make()
+        lan = self.make(allow_lan_destinations=True)
+        remote = FakeWriter(REMOTE_PEER)
+        local = FakeWriter(LOCAL_PEER)
+        expectations = {
+            "2002:7f00:1::": "loopback (embedded IPv4 127.0.0.1)",  # 6to4
+            "2001:0:7f00:1::": "loopback (embedded IPv4 127.0.0.1)",  # Teredo server
+            "2001::1": "unspecified (embedded IPv4 0.0.0.0)",
+            "0.1.2.3": "unspecified",
+            "0.0.0.0": "unspecified",
+            "2001:db8::1": "reserved",
+            "100::1": "reserved",
+            "203.0.113.5": "reserved",  # TEST-NET-3, not globally routable
+        }
+        for host, reason in expectations.items():
+            with self.subTest(host=host):
+                self.assertEqual(strict._destination_policy(host, remote), reason)
+                self.assertEqual(lan._destination_policy(host, remote), reason)
+                self.assertIsNone(strict._destination_policy(host, local))
+        # An embedded private address follows the LAN opt-in like the plain one.
+        self.assertEqual(
+            strict._destination_policy("2002:a00:1::", remote),
+            "private network (embedded IPv4 10.0.0.1)",
+        )
+        self.assertNotEqual(lan._destination_policy("2002:a00:1::", remote), "private network")
+        # Public IPv6 (and IPv4) still works for remote clients.
+        for host in ("2a00:1450:4001:80e::200e", "2001:4860:4860::8888", "2606:4700::6810:84e5", "8.8.8.8"):
+            with self.subTest(host=host):
+                self.assertIsNone(strict._destination_policy(host, remote))
+                self.assertIsNone(lan._destination_policy(host, remote))
+        for host in ("2002:7f00:1::", "0.1.2.3"):
+            self.assertIsNotNone(server._forbidden_reason(ipaddress.ip_address(host), allow_lan=True))
         self.assertIsNone(strict._destination_policy("example.com", remote))  # vetted on resolve
 
     async def test_direct_connections_vet_every_resolved_address(self) -> None:
@@ -568,6 +621,54 @@ class TransferEncodingTests(ServerTestCase):
             self.assertIn("X-Keep: 1\r\n", head)
             self.assertEqual(origin.bodies[-1], b"hello world")
 
+    async def test_content_length_is_validated_and_canonicalised(self) -> None:
+        proxy = await self.start()
+        async with Origin("http") as origin:
+            target = f"127.0.0.1:{origin.port}"
+            # Values int() would take but the next hop may read differently.
+            for value in ("5_0", "+50", "-0", "5 0", "0x32", "", "1" * 19, "5, 5"):
+                with self.subTest(value=value):
+                    status, _, _ = await self.http(
+                        proxy,
+                        f"POST http://{target}/cl HTTP/1.1\r\nHost: {target}\r\n"
+                        f"Content-Length: {value}\r\n\r\n" + "A" * 50,
+                    )
+                    self.assertEqual(status, 400)
+            # Unicode digits: int() takes them, the next hop may not.
+            self.assertEqual(int("\u0665"), 5)
+            self.assertIsNone(server._CONTENT_LENGTH.match("\u0665"))
+            # Differing duplicates are a framing error ...
+            status, _, _ = await self.http(
+                proxy,
+                f"POST http://{target}/cl HTTP/1.1\r\nHost: {target}\r\n"
+                "Content-Length: 5\r\nContent-Length: 10\r\n\r\nAAAAAAAAAA",
+            )
+            self.assertEqual(status, 400)
+            await asyncio.sleep(0.05)
+            self.assertEqual(origin.requests, [])
+            # ... identical ones collapse into a single canonical header.
+            status, _, body = await self.http(
+                proxy,
+                f"POST http://{target}/cl HTTP/1.1\r\nHost: {target}\r\n"
+                "Content-Length: 05\r\ncontent-length: 05\r\nX-Keep: 1\r\n\r\nhello",
+            )
+            self.assertEqual((status, body), (200, b"hello"))
+            head = origin.requests[-1].decode("latin-1")
+            self.assertEqual(head.lower().count("content-length:"), 1)
+            self.assertIn("Content-Length: 5\r\n", head)
+            self.assertNotIn("05", head)
+            self.assertIn("X-Keep: 1\r\n", head)
+            self.assertEqual(origin.bodies[-1], b"hello")
+            # Content-Length: 0 is forwarded as such; no header means no header.
+            status, _, _ = await self.http(
+                proxy, f"POST http://{target}/cl HTTP/1.1\r\nHost: {target}\r\nContent-Length: 0\r\n\r\n"
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("Content-Length: 0\r\n", origin.requests[-1].decode("latin-1"))
+            status, _, _ = await self.http(proxy, f"GET http://{target}/cl HTTP/1.1\r\nHost: {target}\r\n\r\n")
+            self.assertEqual(status, 200)
+            self.assertNotIn("content-length", origin.requests[-1].decode("latin-1").lower())
+
     async def test_chunked_body_limits_and_framing(self) -> None:
         proxy = await self.start()
         target = "127.0.0.1:1"
@@ -650,20 +751,56 @@ class ResourceCapTests(ServerTestCase):
         status, _, _ = await self.http(proxy, f"GET /__us-proxy/stats HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
         self.assertEqual(status, 200)
 
-    async def test_per_peer_cap(self) -> None:
+    async def test_per_peer_cap_applies_to_remote_peers_only(self) -> None:
         proxy = await self.start(max_connections_per_peer=1)
-        reader, writer = await self.open(proxy)
+        # Loopback clients share one address when the proxy is the system
+        # proxy; only the global cap applies to them.
+        held = []
         try:
+            for _ in range(3):
+                held.append(await self.open(proxy))
             await asyncio.sleep(0.05)
-            second_reader, second_writer = await self.open(proxy)
-            second_writer.write(b"GET / HTTP/1.1\r\n\r\n")
-            await second_writer.drain()
-            status, _, _ = await _read_response(second_reader)
-            second_writer.close()
-            self.assertEqual(status, 503)
-            self.assertEqual(proxy._peer_connections, {"127.0.0.1": 1})
+            self.assertEqual(proxy._peer_connections, {"127.0.0.1": 3})
+            port = proxy.bound_address[1]
+            status, _, _ = await self.http(
+                proxy, f"GET /__us-proxy/stats HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(proxy.stats.overloaded, 0)
         finally:
-            writer.close()
+            for _, writer in held:
+                writer.close()
+        await asyncio.sleep(0.05)
+        self.assertEqual(proxy._peer_connections, {})
+        # A remote address at the cap is refused; a different one is not.
+        proxy._peer_connections[REMOTE_PEER[0]] = 1
+        self.assertTrue(proxy._over_capacity(REMOTE_PEER[0], local=False))
+        self.assertFalse(proxy._over_capacity("198.51.100.7", local=False))
+        self.assertFalse(proxy._over_capacity(REMOTE_PEER[0], local=True))
+        writer = FakeWriter(REMOTE_PEER)
+        await proxy._handle_client(make_reader(b"GET / HTTP/1.1\r\n\r\n"), writer)
+        self.assertEqual(writer.status, 503)
+        self.assertEqual(proxy.stats.overloaded, 1)
+        self.assertEqual(proxy._peer_connections, {REMOTE_PEER[0]: 1})
+        # The global cap still binds loopback clients.
+        proxy._peer_connections.clear()
+        proxy._connections = proxy.max_connections
+        self.assertTrue(proxy._over_capacity("127.0.0.1", local=True))
+        proxy._connections = 0
+
+    async def test_run_server_threads_the_per_peer_cap(self) -> None:
+        captured: Dict[str, Any] = {}
+
+        class Fake(USProxyServer):
+            def __init__(self, **kwargs: Any) -> None:
+                captured.update(kwargs)
+                raise RuntimeError("stop here")
+
+        with mock.patch.object(server, "USProxyServer", Fake):
+            with self.assertRaises(RuntimeError):
+                server.run_server(host="127.0.0.1", port=0, mode="direct", max_connections_per_peer=7)
+        self.assertEqual(captured["max_connections_per_peer"], 7)
+        self.assertEqual(captured["max_connections"], server.MAX_CONNECTIONS)
 
     async def test_idle_tunnel_is_closed_but_traffic_keeps_it_alive(self) -> None:
         proxy = await self.start(idle_timeout=0.3)
@@ -850,7 +987,7 @@ class CliStopIdentityTests(unittest.TestCase):
     def test_stop_kills_a_verified_proxy_process(self) -> None:
         if server.process_start_time(os.getpid()) is None:
             self.skipTest("no ps on this platform")
-        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "us_proxy"])
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "us-proxy"])
         try:
             time.sleep(0.3)
             state = self._state(proc, proc_start=server.process_start_time(proc.pid))
@@ -858,6 +995,11 @@ class CliStopIdentityTests(unittest.TestCase):
                 self.assertTrue(cli._state_is_proxy(state))
                 # A recorded start time that does not match means a recycled PID.
                 self.assertFalse(cli._state_is_proxy(dict(state, proc_start="Thu Jan  1 00:00:00 1970")))
+                # No recorded start time, or none the OS can report: fail closed.
+                self.assertFalse(cli._state_is_proxy(dict(state, proc_start=None)))
+                self.assertFalse(cli._state_is_proxy({k: v for k, v in state.items() if k != "proc_start"}))
+                with mock.patch.object(cli, "process_start_time", return_value=None):
+                    self.assertFalse(cli._state_is_proxy(state))
             code, _ = self._run_stop(state)
             self.assertEqual(code, 0)
             self.assertIsNotNone(proc.wait(timeout=5))
@@ -866,8 +1008,27 @@ class CliStopIdentityTests(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_stop_fails_closed_without_a_recorded_start_time(self) -> None:
+        # A legacy state file (no proc_start) whose PID now belongs to a process
+        # that merely mentions us_proxy on its command line: not the proxy.
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "us_proxy", "fake"])
+        try:
+            time.sleep(0.3)
+            state = self._state(proc)
+            state.pop("proc_start", None)
+            with mock.patch.object(cli, "_stats_pid", return_value=None):
+                self.assertFalse(cli._state_is_proxy(state))
+            code, stderr = self._run_stop(state)
+            self.assertEqual(code, 1)
+            self.assertIn("Stale state file", stderr)
+            time.sleep(0.2)
+            self.assertIsNone(proc.poll(), "us-proxy stop killed a process it could not verify")
+        finally:
+            proc.kill()
+            proc.wait()
+
     def test_stats_pid_settles_identity(self) -> None:
-        state = {"pid": 4242, "host": "127.0.0.1", "port": 1}
+        state = {"pid": 4242, "host": "127.0.0.1", "port": 1, "proc_start": "Mon Jan  1 00:00:00 2024"}
         with mock.patch.object(cli, "_stats_pid", return_value=4242):
             with mock.patch.object(cli, "_process_command") as command:
                 self.assertTrue(cli._state_is_proxy(state))
@@ -878,8 +1039,39 @@ class CliStopIdentityTests(unittest.TestCase):
             with mock.patch.object(cli, "_process_command", return_value=None):
                 self.assertFalse(cli._state_is_proxy(state))
             with mock.patch.object(cli, "_process_command", return_value="python -m us_proxy.cli start"):
-                self.assertTrue(cli._state_is_proxy(state))
+                with mock.patch.object(cli, "process_start_time", return_value=state["proc_start"]):
+                    self.assertTrue(cli._state_is_proxy(state))
+                    # Without a recorded start time nothing but the stats PID settles it.
+                    self.assertFalse(cli._state_is_proxy({k: v for k, v in state.items() if k != "proc_start"}))
+                with mock.patch.object(cli, "process_start_time", return_value=None):
+                    self.assertFalse(cli._state_is_proxy(state))
+                with mock.patch.object(cli, "process_start_time", return_value="Tue Jan  2 00:00:00 2024"):
+                    self.assertFalse(cli._state_is_proxy(state))
         self.assertFalse(cli._state_is_proxy({}))
+
+    def test_proxy_command_line_is_matched_as_a_token(self) -> None:
+        for command in (
+            "/usr/bin/python3 -m us_proxy.cli start --daemon",
+            "python -m us_proxy start",
+            "./us-proxy start",
+            "/Applications/FreeVPN.app/Contents/Resources/us-proxy start",
+            "us-proxy",
+            "python3 us_proxy/cli.py start",
+            "python3 /opt/app/us_proxy/cli.py start",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNotNone(cli._PROXY_COMMAND.search(command))
+        for command in (
+            "vim us_proxy/server.py",
+            "sleep us_proxy fake 60",
+            "python3 -c pass us_proxy",
+            "python3 -m us_proxy_tools",
+            "notus-proxy start",
+            "cat us-proxy.log",
+            "python3 -m pytest tests/test_us_proxy.py",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(cli._PROXY_COMMAND.search(command))
         self.assertIsNone(cli._stats_pid({"host": "127.0.0.1", "port": _free_port()}))
 
     def test_stats_pid_reads_the_live_proxy(self) -> None:
@@ -954,20 +1146,27 @@ class CliAuthTests(unittest.TestCase):
         self.assertEqual(stderr, "")
 
     def test_new_flags_reach_run_server_and_the_daemon_command(self) -> None:
-        code, run_server, _ = self._start(
-            ["--allow-lan-destinations", "--public-pac", "--max-connections", "64", "--idle-timeout", "30"]
-        )
+        code, run_server, _ = self._start([
+            "--allow-lan-destinations", "--public-pac", "--max-connections", "64",
+            "--max-connections-per-peer", "8", "--idle-timeout", "30",
+        ])
         self.assertEqual(code, 0)
         kwargs = run_server.call_args.kwargs
         self.assertTrue(kwargs["allow_lan_destinations"])
         self.assertTrue(kwargs["public_pac"])
         self.assertEqual(kwargs["max_connections"], 64)
+        self.assertEqual(kwargs["max_connections_per_peer"], 8)
         self.assertEqual(kwargs["idle_timeout"], 30.0)
         code, run_server, _ = self._start(["--idle-timeout", "0"])
         self.assertIsNone(run_server.call_args.kwargs["idle_timeout"])
         code, run_server, _ = self._start([])
-        for key in ("allow_lan_destinations", "public_pac", "max_connections", "idle_timeout"):
+        for key in (
+            "allow_lan_destinations", "public_pac", "max_connections", "max_connections_per_peer", "idle_timeout",
+        ):
             self.assertNotIn(key, run_server.call_args.kwargs)
+        self.assertEqual(
+            cli.build_parser().parse_args(["start"]).max_connections_per_peer, server.MAX_CONNECTIONS_PER_PEER
+        )
 
         state = {"pid": 4242, "host": "0.0.0.0", "port": 8080, "mode": "direct"}
         with tempfile.TemporaryDirectory() as tmp:
@@ -982,13 +1181,15 @@ class CliAuthTests(unittest.TestCase):
                                 code = cli.main([
                                     "start", "--daemon", "--host", "0.0.0.0", "--auth-file", str(auth_file),
                                     "--allow-lan-destinations", "--public-pac",
-                                    "--max-connections", "64", "--idle-timeout", "30",
+                                    "--max-connections", "64", "--max-connections-per-peer", "8",
+                                    "--idle-timeout", "30",
                                 ])
         self.assertEqual(code, 0)
         command = popen.call_args.args[0]
         self.assertIn("--allow-lan-destinations", command)
         self.assertIn("--public-pac", command)
         self.assertEqual(command[command.index("--max-connections") + 1], "64")
+        self.assertEqual(command[command.index("--max-connections-per-peer") + 1], "8")
         self.assertEqual(command[command.index("--idle-timeout") + 1], "30.0")
         self.assertEqual(command[command.index("--auth-file") + 1], str(auth_file))
         self.assertNotIn("--auth", command)
@@ -1029,6 +1230,29 @@ class PoolAndTorTests(unittest.TestCase):
                     with mock.patch.object(tor_backend, "_port_open", return_value=True):
                         self.assertFalse(backend.is_running())
             self.assertFalse(tor_backend._pid_is_tor(2**22 - 1))
+
+    def test_pid_is_tor_matches_the_executable_name_exactly(self) -> None:
+        with mock.patch.object(tor_backend, "_pid_alive", return_value=True):
+            for name in ("tor", "Tor", "tor.real", "/opt/homebrew/bin/tor", "/usr/bin/tor.real"):
+                with self.subTest(name=name):
+                    with mock.patch.object(tor_backend, "_process_name", return_value=name):
+                        self.assertTrue(tor_backend._pid_is_tor(4242))
+            for name in (
+                "monitor", "editor", "storaged", "/usr/libexec/storaged", "Activity Monitor",
+                "orchestrator", "tor-browser", "tord", "torrent", "python3", "",
+            ):
+                with self.subTest(name=name):
+                    with mock.patch.object(tor_backend, "_process_name", return_value=name):
+                        self.assertFalse(tor_backend._pid_is_tor(4242))
+        # stop() must leave a recycled PID with a tor-like name alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = tor_backend.TorBackend(data_dir=tmp, which=lambda name: None)
+            backend.pid_file.write_text("4242", encoding="utf-8")
+            with mock.patch.object(tor_backend, "_pid_alive", return_value=True):
+                with mock.patch.object(tor_backend, "_process_name", return_value="monitor"):
+                    with mock.patch.object(tor_backend.os, "kill") as kill:
+                        self.assertFalse(backend.stop())
+            kill.assert_not_called()
 
     def test_process_name_of_this_process(self) -> None:
         name = tor_backend._process_name(os.getpid())

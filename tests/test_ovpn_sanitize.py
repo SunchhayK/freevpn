@@ -171,8 +171,55 @@ class TestRootLaunchPath(unittest.TestCase):
         submit = commands[-1]
         self.assertIn("--script-security", submit)
         self.assertEqual(submit[submit.index("--script-security") + 1], "1")
-        # script-security precedes --config so a profile cannot override it.
-        self.assertLess(submit.index("--script-security"), submit.index("--config"))
+        # OpenVPN applies options in order and the LAST one wins, so the clamp
+        # must follow --config: placed before it, a ``script-security 2`` line
+        # inside the profile would silently override it (verified against
+        # OpenVPN 2.7.9: only the trailing flag logs "'--script-security 2' or
+        # higher is required").
+        self.assertGreater(submit.index("--script-security"), submit.index("--config"))
+
+    def test_helper_argv_forces_script_security_1_after_the_config(self):
+        """The root helper's own OpenVPN argv obeys the same ordering rule."""
+        script = privileged_helper.render_helper_script()
+        start = script.index("openvpn_cmd = [")
+        end = script.index("]", start)
+        argv_src = script[start:end]
+        self.assertIn('"--script-security",\n        "1",', argv_src)
+        self.assertGreater(argv_src.index("--script-security"), argv_src.index("--config"))
+
+    def test_line_cap_counts_utf8_bytes_and_drops_non_ascii_directives(self):
+        # 130 code points of U+00E9 are 260 bytes: over OpenVPN's 256-byte line
+        # buffer although well under the cap in code points.  Both the byte
+        # cap and the ASCII rule have to drop it, and the helper must agree.
+        ns = _load_helper_namespace()
+        multibyte = "remote " + "\u00e9" * 130 + "up /tmp/x\n"
+        short_non_ascii = "remote caf\u00e9.example 1194\n"
+        for text in (multibyte, short_non_ascii):
+            with self.subTest(text=text[:20]):
+                cleaned = ovpn_sanitize.sanitize_ovpn_config(GOOD + text)
+                self.assertNotIn("\u00e9", cleaned)
+                self.assertNotIn("/tmp/x", cleaned)
+                self.assertIn("remote 1.2.3.4 1194", cleaned)
+                self.assertEqual(ns["sanitize_ovpn_config"](GOOD + text), cleaned)
+        # A 250-byte ASCII line is over the cap too; a 200-byte one is kept.
+        self.assertNotIn("A" * 200, ovpn_sanitize.sanitize_ovpn_config(GOOD + "remote " + "A" * 243 + "\n"))
+        self.assertIn("A" * 200, ovpn_sanitize.sanitize_ovpn_config(GOOD + "remote " + "A" * 200 + "\n"))
+        self.assertEqual(ovpn_sanitize.MAX_OVPN_LINE, 240)
+
+    def test_hardening_directives_are_shared_and_put_first(self):
+        ns = _load_helper_namespace()
+        self.assertEqual(tuple(ns["HARDENING_DIRECTIVES"]), ovpn_sanitize.HARDENING_DIRECTIVES)
+        for option in ("dhcp-option", "route-ipv6", "ifconfig-ipv6", "tun-ipv6", "setenv", "block-outside-dns"):
+            self.assertIn(f'pull-filter ignore "{option}"', ovpn_sanitize.HARDENING_DIRECTIVES)
+        self.assertIn("route-nopull", ovpn_sanitize.HARDENING_DIRECTIVES)
+        self.assertIn("redirect-gateway def1", ovpn_sanitize.HARDENING_DIRECTIVES)
+        # A tampered profile that re-accepts pushed resolvers after dropping
+        # the guards gets them back, FIRST, so its accept can never match first.
+        tampered = ["client", 'pull-filter accept "dhcp-option"', "redirect-gateway   def1"]
+        hardened = ovpn_sanitize.harden_ovpn_lines(tampered)
+        self.assertEqual(hardened[: len(ovpn_sanitize.HARDENING_DIRECTIVES)], list(ovpn_sanitize.HARDENING_DIRECTIVES))
+        self.assertEqual(hardened[len(ovpn_sanitize.HARDENING_DIRECTIVES) :], ["client", 'pull-filter accept "dhcp-option"'])
+        self.assertEqual(ns["harden_ovpn_lines"](tampered), hardened)
 
 
 if __name__ == "__main__":

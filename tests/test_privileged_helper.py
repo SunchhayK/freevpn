@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from us_proxy import cli, firewall, geo, privileged_helper, vpn_backend
+from us_proxy import cli, firewall, geo, ovpn_sanitize, privileged_helper, vpn_backend
 
 
 SAMPLE_CA = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----"
@@ -34,7 +34,10 @@ def _load_helper_module(script_text: str):
 
 class TestRenderedHelperScript(unittest.TestCase):
     def test_python39_ast_and_real_system_python_version_and_rejections(self):
-        self.assertEqual(privileged_helper.HELPER_VERSION, "4")
+        # v5: --script-security after --config, pushed-option guards re-asserted,
+        # owner-only management socket.  A v4 helper on disk must report a
+        # version mismatch so the user is asked to reinstall.
+        self.assertEqual(privileged_helper.HELPER_VERSION, "5")
         script = privileged_helper.render_helper_script()
         self.assertTrue(script.startswith("#!/usr/bin/python3 -I\n"))
         ast.parse(script)
@@ -338,14 +341,16 @@ class TestRenderedHelperScript(unittest.TestCase):
                     with mock.patch.object(ns["pwd"], "getpwnam", return_value=fake_pw):
                         with mock.patch.object(ns["subprocess"], "run", side_effect=fake_run):
                             with mock.patch.object(ns["os"], "chown"):
-                                with mock.patch.object(ns["time"], "sleep"):
-                                    rc = ns["_cmd_start"](
-                                        SimpleNamespace(
-                                            state_dir=str(us_dir),
-                                            user="alice",
-                                            auth=True,
+                                with mock.patch.object(ns["os"], "chmod") as chmod_mock:
+                                    with mock.patch.object(ns["time"], "sleep"):
+                                        rc = ns["_cmd_start"](
+                                            SimpleNamespace(
+                                                state_dir=str(us_dir),
+                                                user="alice",
+                                                auth=True,
+                                            )
                                         )
-                                    )
+            chmod_calls = list(chmod_mock.call_args_list)
             self.assertEqual(rc, 0)
             written_profile = (runtime_dir / "profile.ovpn").read_text(encoding="utf-8")
             self.assertNotIn("auth-user-pass", written_profile)
@@ -360,9 +365,24 @@ class TestRenderedHelperScript(unittest.TestCase):
 
             ovpn_cmd = next(c for c in seen_cmds if Path(c[0]).name == "openvpn")
             self.assertEqual(ovpn_cmd[1:3], ["--daemon", "us-proxy-vpn"])
-            self.assertEqual(ovpn_cmd[3:5], ["--script-security", "1"])
-            self.assertNotIn("0", ovpn_cmd[3:5])
+            self.assertEqual(ovpn_cmd[ovpn_cmd.index("--script-security") + 1], "1")
+            # Last option wins in OpenVPN: the clamp must FOLLOW --config so a
+            # ``script-security 2`` inside the profile cannot override it.
+            self.assertGreater(ovpn_cmd.index("--script-security"), ovpn_cmd.index("--config"))
             self.assertLess(ovpn_cmd.index("--log-append"), ovpn_cmd.index("--config"))
+            # The pushed-option guards are re-asserted first in the runtime
+            # profile even though SAMPLE_OVPN carries none of them.
+            runtime_lines = written_profile.splitlines()
+            hardening = list(ovpn_sanitize.HARDENING_DIRECTIVES)
+            self.assertEqual(runtime_lines[: len(hardening)], hardening)
+            self.assertEqual(runtime_lines.count("route-nopull"), 1)
+            self.assertTrue(runtime_lines[-1].startswith("management "))
+            # The management socket is handed back owner-only (the helper
+            # works on the resolved state dir, so compare resolved paths).
+            self.assertIn(
+                (stale_sock.resolve(), 0o600),
+                [(Path(c.args[0]).resolve(), c.args[1]) for c in chmod_calls],
+            )
             self.assertIn("--auth-user-pass", ovpn_cmd)
             self.assertEqual(
                 ovpn_cmd[ovpn_cmd.index("--auth-user-pass") + 1],

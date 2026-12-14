@@ -261,7 +261,7 @@ class TestScheduler(unittest.TestCase):
             gw2, _ = make_gateway(tmp)
             with mock.patch.object(gw2, "connect_async", return_value={}) as ca:
                 gw2.bootstrap()
-            ca.assert_called_once_with(country="DE", provider=None)
+            ca.assert_called_once_with(country="DE", provider=None, _automatic=True)
 
     def test_scheduler_thread_is_opt_in_for_injected_runner(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -112,7 +112,10 @@ def _pid_is_tor(pid: int) -> bool:
     name = _process_name(pid)
     if name is None:
         return False
-    return "tor" in os.path.basename(name).lower()
+    # Exact executable name only: ``tor`` or ``tor.real`` (Tor Browser), never
+    # a substring match that would accept ``monitor``, ``editor``, ``storaged``.
+    base = os.path.basename(name).lower()
+    return base == "tor" or base.startswith("tor.")
 
 # ``is_running`` is consulted on every request in ``auto``/``tor`` mode; cache
 # the (ps + connect) answer briefly.

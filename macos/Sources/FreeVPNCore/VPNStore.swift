@@ -1201,7 +1201,7 @@ public extension VPNStore {
             ok: true,
             installed: true,
             upToDate: true,
-            version: "4",
+            version: "5",
             helperPath: "",
             sudoersPath: ""
         )

@@ -8,7 +8,9 @@ is tested in ``relay/main_test.go``.
 from __future__ import annotations
 
 import base64
+import contextlib
 import http.client
+import io
 import json
 import plistlib
 import re
@@ -248,7 +250,8 @@ class TestRelayGateway(RelayGatewayTestCase):
         self.assertEqual(opts["--fwmark"], "0x100")
         self.assertEqual(opts["--key-file"], str(Path(self.tmp) / "tunnel" / "relay_key"))
         self.assertEqual(opts["--notify-url"], "http://127.0.0.1:8899/api/relay/event")
-        self.assertEqual(opts["--notify-secret-file"], str(Path(self.tmp) / "tunnel" / "profile_key"))
+        # The relay gets its own internal secret, never the key phones carry.
+        self.assertEqual(opts["--notify-secret-file"], str(Path(self.tmp) / "tunnel" / "relay_notify_key"))
         self.assertTrue(opts["--cert"].endswith("relay.crt"))
         self.assertTrue(opts["--key"].endswith("relay.key"))
 
@@ -305,7 +308,7 @@ class TestRelayEvents(RelayGatewayTestCase):
         self.gw._state["country"] = "JP"
         self.gw.record_relay_event("connect")
         self._settle()
-        self.connect.assert_called_once_with(country="JP", provider=None)
+        self.connect.assert_called_once_with(country="JP", provider=None, _automatic=True)
         self.assertTrue(self.gw.tunnel_stats()["tunnel_connected"])
 
     def test_auto_connect_respects_setting(self):
@@ -324,12 +327,21 @@ class TestRelayEvents(RelayGatewayTestCase):
         self.assertEqual((stats["tunnel_rx_bytes"], stats["tunnel_tx_bytes"]), (105, 257))
 
     def test_bad_events_rejected(self):
-        for event, rx in (("hack", 0), ("", 0), ("activity", "lots"), ("activity", True)):
+        # json.loads also yields floats, Infinity and NaN; int(inf) would raise
+        # OverflowError out of the handler thread.
+        for event, rx in (("hack", 0), ("", 0), ("activity", "lots"), ("activity", True), ("activity", 1.5),
+                          ("activity", 1e300), ("activity", float("inf")), ("activity", float("nan")),
+                          ("activity", "7"), ("activity", [7])):
             with self.subTest(event=event, rx=rx), self.assertRaises(ValueError):
                 self.gw.record_relay_event(event, rx=rx)
-        # Negative counters never subtract.
+        self.assertEqual(self.gw.tunnel_stats()["tunnel_rx_bytes"], 0)
+        # Negative counters never subtract; absurd ones are capped; None is zero.
         self.gw.record_relay_event("activity", rx=-50, tx=-1)
         self.assertEqual(self.gw.tunnel_stats()["tunnel_rx_bytes"], 0)
+        self.gw.record_relay_event("activity", rx=10**40, tx=None)
+        stats = self.gw.tunnel_stats()
+        self.assertEqual((stats["tunnel_rx_bytes"], stats["tunnel_tx_bytes"]), (linux_gateway.RELAY_COUNTER_MAX, 0))
+        self.assertEqual(linux_gateway.RELAY_COUNTER_MAX, 2**53)
 
 
 # -- HTTP ---------------------------------------------------------------------
@@ -371,6 +383,18 @@ class _RelayServer:
 
     def profile_key(self) -> str:
         return self.gw._ensure_tunnel_secrets()[1]
+
+    def relay_notify_key(self) -> str:
+        """The secret ``/api/relay/event`` wants: the relay's own notify key on
+        gateways that hand one to freevpn-relay, else the profile key."""
+        gw = self.gw
+        if not hasattr(gw, "verify_relay_notify_key"):
+            return self.profile_key()
+        for name in ("ensure_relay_notify_key", "relay_notify_key", "_ensure_relay_notify_key"):
+            fn = getattr(gw, name, None)
+            if callable(fn):
+                return str(fn())
+        return (Path(gw.tunnel_dir) / "relay_notify_key").read_text(encoding="utf-8").strip()
 
 
 class RelayHttpTestCase(unittest.TestCase):
@@ -459,6 +483,11 @@ class TestMobileconfigRoute(RelayHttpTestCase):
         self.assertEqual(headers["Content-Type"], "application/x-apple-aspen-config")
         self.assertEqual(headers["Content-Disposition"], 'attachment; filename="FreeVPN-Relay.mobileconfig"')
         self.assertEqual(headers["Cache-Control"], "no-store")
+        # install.js loads this in a same-origin iframe; WebKit checks these on
+        # the framed response before it can become a profile download.
+        self.assertEqual(headers["X-Frame-Options"], "SAMEORIGIN")
+        self.assertIn("frame-ancestors 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn("'none'", headers["Content-Security-Policy"].split("frame-ancestors", 1)[1].split(";")[0])
         return _relay_payload(raw)
 
     def test_download_with_profile_key(self):
@@ -528,11 +557,44 @@ class TestRelayEventRoute(RelayHttpTestCase):
         self.addCleanup(patcher.stop)
 
     def internal(self, **extra: str) -> Dict[str, str]:
-        return {"X-FreeVPN-Internal-Key": self.server.profile_key(), **extra}
+        return {"X-FreeVPN-Internal-Key": self.server.relay_notify_key(), **extra}
 
     def post(self, body: Dict[str, Any], headers: Dict[str, str]) -> Tuple[int, Dict[str, Any]]:
         status, _h, raw = self.server.request("POST", self.PATH, body=body, headers=headers)
         return status, json.loads(raw)
+
+    def _post_raw(self, raw_body: bytes) -> Tuple[int, Dict[str, Any]]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=10)
+        try:
+            conn.request("POST", self.PATH, body=raw_body, headers={"Content-Type": "application/json", **self.internal()})
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def test_non_integer_counters_are_a_400_not_a_dropped_connection(self):
+        for body in (b'{"event":"activity","rx":Infinity}', b'{"event":"activity","rx":1e400}',
+                     b'{"event":"activity","rx":NaN}', b'{"event":"activity","rx":1e300}',
+                     b'{"event":"activity","rx":1.5}', b'{"event":"activity","rx":"12"}'):
+            with self.subTest(body=body):
+                status, data = self._post_raw(body)
+                self.assertEqual(status, 400)
+                self.assertFalse(data["ok"])
+                self.assertIn("integers", data["error"])
+        self.assertEqual(self.server.gw.tunnel_stats()["tunnel_rx_bytes"], 0)
+        status, data = self._post_raw(b'{"event":"activity","rx":1e400}')  # the server is still serving
+        self.assertEqual(status, 400)
+        status, _ = self._post_raw(b'{"event":"activity","rx":99999999999999999999999}')
+        self.assertEqual(status, 200)
+        self.assertEqual(self.server.gw.tunnel_stats()["tunnel_rx_bytes"], 2**53)
+
+    def test_unexpected_error_is_a_json_500(self):
+        err = io.StringIO()
+        with mock.patch.object(self.server.gw, "record_relay_event", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stderr(err):
+            status, data = self.post({"event": "connect"}, self.internal())
+        self.assertEqual((status, data), (500, {"ok": False, "error": "Internal error"}))
+        self.assertIn("POST /api/relay/event", err.getvalue())
 
     def test_connect_event_triggers_auto_connect(self):
         status, data = self.post({"event": "connect"}, self.internal())
@@ -558,6 +620,9 @@ class TestRelayEventRoute(RelayHttpTestCase):
             {"X-FreeVPN-Internal-Key": "wrong"},
             {"Authorization": f"Bearer {TOKEN}"},  # the web token is not enough
             {"X-FreeVPN-Internal-Key": self.server.gw.ensure_relay_key()},
+            # Once the relay has its own notify key, the phone-facing profile key is not enough either.
+            *([{"X-FreeVPN-Internal-Key": self.server.profile_key()}]
+              if hasattr(self.server.gw, "verify_relay_notify_key") else []),
         ):
             with self.subTest(headers=headers):
                 status, data = self.post({"event": "connect"}, headers)

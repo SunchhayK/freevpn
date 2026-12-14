@@ -529,12 +529,61 @@ class TestAdminDevices(AdminTestCase):
         self.assertEqual((code, json.loads(out)), (0, DEVICES))
 
     def test_url_and_token_flags_override_env(self):
-        code, _out, _err, fake = self.run_cli(
+        code, _out, err, fake = self.run_cli(
             ["--url", "http://other:1/", "--token", "", "devices", "list"], {("GET", "/api/devices"): DEVICES}
         )
         self.assertEqual(code, 0)
         self.assertEqual(fake.requests[0]["url"], "http://other:1/api/devices")
         self.assertIsNone(fake.requests[0]["auth"])
+        self.assertEqual(err, "")  # an empty --token exposes nothing
+
+    def test_token_on_argv_warns(self):
+        code, _out, err, fake = self.run_cli(["--token", "argv-secret", "devices", "list"], {("GET", "/api/devices"): DEVICES})
+        self.assertEqual(code, 0)
+        self.assertEqual(fake.requests[0]["auth"], "Bearer argv-secret")
+        self.assertIn("gateway-admin: warning: --token", err)
+        self.assertIn("--token-file", err)
+        self.assertNotIn("argv-secret", err)
+        # The environment form stays quiet.
+        _code, _out, err, fake = self.run_cli(["devices", "list"], {("GET", "/api/devices"): DEVICES})
+        self.assertEqual((fake.requests[0]["auth"], err), ("Bearer tok", ""))
+
+    def test_token_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "token"
+            path.write_text("# gateway admin token\n\n  file-secret  \n")
+            path.chmod(0o600)
+            code, _out, err, fake = self.run_cli(
+                ["--token-file", str(path), "devices", "list"], {("GET", "/api/devices"): DEVICES}
+            )
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(fake.requests[0]["auth"], "Bearer file-secret")  # beats $FREEVPN_TOKEN
+
+            path.chmod(0o644)
+            code, _out, err, fake = self.run_cli(
+                ["--token-file", str(path), "devices", "list"], {("GET", "/api/devices"): DEVICES}
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("readable by other users", err)
+            self.assertIn("chmod 600", err)
+            self.assertNotIn("file-secret", err)
+            self.assertEqual(fake.requests, [])  # never sent anything
+
+            path.write_text("\n# nothing\n")
+            path.chmod(0o600)
+            code, _out, err, _fake = self.run_cli(["--token-file", str(path), "status"], {})
+            self.assertEqual(code, 1)
+            self.assertIn("is empty", err)
+            code, _out, err, _fake = self.run_cli(["--token-file", str(Path(tmp) / "missing"), "status"], {})
+            self.assertEqual(code, 1)
+            self.assertIn("cannot read token file", err)
+
+    def test_help_and_docs_prefer_env_or_file(self):
+        self.assertIn("--token-file", gateway_admin.__doc__)
+        self.assertNotIn("--token SECRET devices", gateway_admin.__doc__)
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertIn("gateway-admin --token-file", readme)
+        self.assertNotRegex(readme, r"gateway-admin [^\n]*--token [A-Za-z]")
 
     def test_add_prints_config_and_qr(self):
         code, out, err, fake = self.run_cli(

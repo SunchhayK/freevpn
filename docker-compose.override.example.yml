@@ -12,9 +12,20 @@ services:
       FREEVPN_WG_PUBLIC: "203.0.113.10"
       # Public origin the Quick Tunnel links use (e.g. a Cloudflare Tunnel host).
       FREEVPN_PUBLIC_URL: "https://vpn.example.com"
-      # Bearer token for /api/* (empty disables the check; set one on any
-      # gateway reachable beyond your LAN).
+      # Bearer token for /api/*. Leave it unset to have one generated at
+      # first start and stored 0600 at /data/web_token (read it with
+      # `docker compose exec freevpn-gateway cat /data/web_token`, or pair a
+      # phone from the PWA). Set FREEVPN_INSECURE_NO_TOKEN=1 only to run
+      # deliberately open on a trusted LAN.
       # FREEVPN_TOKEN: "change-me"
+      # FREEVPN_INSECURE_NO_TOKEN: "0"
+      # Extra Host names the web app answers (anything else is a 421). The
+      # FREEVPN_PUBLIC_URL host and the LAN/WireGuard addresses are implied;
+      # list a second public name or a reverse-proxy hostname here.
+      # FREEVPN_ALLOWED_HOSTS: "vpn.example.com,nas.lan"
+      # Reverse proxies whose X-Forwarded-For / X-Forwarded-Proto to trust
+      # (CIDRs); anything else is treated as the direct client.
+      # FREEVPN_TRUSTED_PROXIES: "172.16.0.0/12"
       # FREEVPN_ENABLE_TAILSCALE: "1"
       # Apple Network Relay: no-app iPhone (iOS 17+) / Mac (macOS 14+) setup
       # through a .mobileconfig profile. Needs a public TLS hostname that
@@ -54,6 +65,11 @@ services:
     # ports:
     #   - "127.0.0.1:8443:8443/tcp"
     # Mount the source for live edits without rebuilding (restart to reload).
+    # The container drops every capability but NET_ADMIN, so root inside it
+    # no longer has CAP_DAC_OVERRIDE: a bind-mounted /certs or /data must be
+    # readable by root (and /data writable), i.e. owned by root or mode
+    # 0644/0640 root:root (`sudo chown root:root relay.key && sudo chmod 0640
+    # relay.key`). An unreadable key shows up as relay_error in /api/status.
     # volumes:
     #   - ./us_proxy:/app/us_proxy:ro
     #   # Apple Network Relay certificate (renewals are picked up live):

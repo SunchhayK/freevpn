@@ -33,16 +33,28 @@ TOKEN = "s3cret-token"
 WEB_UI = Path(web_app.WEB_UI_DIR)
 
 
-class _Upstream:
-    """Loopback stand-in for sing-box that answers only when told to."""
+UPGRADE_101 = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
 
-    def __init__(self) -> None:
+
+class _Upstream:
+    """Loopback stand-in for sing-box's VLESS/WS inbound.
+
+    Like sing-box it answers the upgrade as soon as the request head is in,
+    before anything resembling a VLESS header was seen; what follows (the
+    VLESS response after a good UUID, or a close after a bad one) is up to
+    the test. Bytes the client sends after the upgrade land in ``frames``.
+    """
+
+    def __init__(self, status: bytes = UPGRADE_101) -> None:
+        self.status = status
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
         self.conns: list = []
+        self.frames: list = []  # per connection: bytes received after the request head
         self.accepted = threading.Event()
+        self.got_frame = threading.Event()
         threading.Thread(target=self._serve, daemon=True).start()
 
     def _serve(self) -> None:
@@ -52,10 +64,46 @@ class _Upstream:
             except OSError:
                 return
             self.conns.append(conn)
-            self.accepted.set()
+            self.frames.append(b"")
+            threading.Thread(target=self._handle, args=(conn, len(self.conns) - 1), daemon=True).start()
 
-    def reply(self, data: bytes = b"HTTP/1.1 101 Switching Protocols\r\n\r\n") -> None:
+    def _handle(self, conn: socket.socket, index: int) -> None:
+        buf = b""
+        try:
+            while b"\r\n\r\n" not in buf:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                buf += chunk
+            _head, early = buf.split(b"\r\n\r\n", 1)
+            conn.sendall(self.status)  # the upgrade: written before any UUID check
+            self.accepted.set()
+            if early:
+                self.frames[index] += early
+                self.got_frame.set()
+            while True:
+                data = conn.recv(4096)
+                if not data:
+                    return
+                self.frames[index] += data
+                self.got_frame.set()
+        except OSError:
+            return
+
+    def wait_frame(self, timeout: float = 5.0) -> bool:
+        return self.got_frame.wait(timeout)
+
+    def send(self, data: bytes) -> None:
+        """What sing-box writes after it accepted the UUID and dialled: the VLESS response."""
         self.conns[-1].sendall(data)
+
+    def close_last(self) -> None:
+        """sing-box drops a session whose first frame was not a valid VLESS header."""
+        try:
+            self.conns[-1].shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.conns[-1].close()
 
     def close(self) -> None:
         for c in self.conns:
@@ -203,6 +251,27 @@ class TestPostGuards(SecurityTestCase):
         )
         self.assertEqual(status, 200)
 
+    def test_origin_may_be_a_configured_host_when_the_proxy_rewrites_host(self):
+        # nginx's default proxy_set_header Host $proxy_host hands us the upstream
+        # address; the browser's Origin still names the public host, which the
+        # operator listed (FREEVPN_ALLOWED_HOSTS / FREEVPN_PUBLIC_URL / WireGuard).
+        own_host = f"127.0.0.1:{self.server.port}"
+        self.gw.public_url = "https://public.example.net"
+        for origin in ("https://vpn.example.com", "https://public.example.net", "http://192.168.1.5:8787"):
+            with self.subTest(origin=origin):
+                status, _h, _b = self.server.request(
+                    "POST", "/api/schedule", body={}, headers={"Origin": origin, "Host": own_host}
+                )
+                self.assertEqual(status, 200)
+        # Not every host the Host check tolerates: a LAN page could claim these.
+        for origin in ("http://192.168.1.77:8000", "http://printer.lan", "http://localhost:9", "http://nas",
+                       "https://vpn.example.com.evil.example", "https://user@vpn.example.com"):
+            with self.subTest(origin=origin):
+                status, _h, raw = self.server.request(
+                    "POST", "/api/schedule", body={}, headers={"Origin": origin, "Host": own_host}
+                )
+                self.assertEqual(status, 403, raw)
+
     def test_open_endpoints_also_require_json_and_same_origin(self):
         status, _h, _b = self.server.request(
             "POST", "/api/pair/claim", raw_body=b'{"code": "x"}', headers={"Content-Type": "text/plain"}, token=None
@@ -297,20 +366,12 @@ class TestDownloadTickets(SecurityTestCase):
         status, data = self._mint()
         self.assertEqual(status, 200)
         self.assertTrue(data["url"].startswith(self.PATH + "&ticket="))
-        self.assertEqual(data["expires_in"], 300)
+        self.assertEqual(data["expires_in"], 120)
         ticket = data["url"].rsplit("ticket=", 1)[1]
         self.assertGreaterEqual(len(ticket), 32)
 
-        status, headers, raw = self.server.request("GET", data["url"], token=None)
-        self.assertEqual(status, 200)
-        self.assertIn("attachment", headers["Content-Disposition"])
-        self.assertIn("[Interface]", raw.decode("utf-8"))
-
-        # Reusable within its lifetime (phones often fetch a download twice).
-        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 200)
-        # Parameter order does not matter, the parameter set does.
-        reordered = f"/api/devices/config?id=default&ticket={ticket}&download=1"
-        self.assertEqual(self.server.request("GET", reordered, token=None)[0], 200)
+        # Parameter order does not matter, the parameter set does; a refused
+        # check never spends the ticket.
         for other in (
             f"/api/devices/config?download=1&id=other&ticket={ticket}",
             f"/api/devices/config?download=1&ticket={ticket}",
@@ -323,6 +384,53 @@ class TestDownloadTickets(SecurityTestCase):
         ):
             with self.subTest(path=other):
                 self.assertEqual(self.server.request("GET", other, token=None)[0], 401)
+        reordered = f"/api/devices/config?id=default&ticket={ticket}&download=1"
+        status, headers, raw = self.server.request("GET", reordered, token=None)
+        self.assertEqual(status, 200)
+        self.assertIn("attachment", headers["Content-Disposition"])
+        self.assertIn("[Interface]", raw.decode("utf-8"))
+
+    def test_ticket_is_single_use_with_a_double_fetch_grace(self):
+        _status, data = self._mint()
+        tickets = self.server.srv.tickets
+        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 200)
+        # Phones often fetch a download twice: one more use shortly after.
+        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 200)
+        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 401)
+        self.assertEqual(tickets.live_count(), 0)
+
+        _status, data = self._mint()
+        ticket = data["url"].rsplit("ticket=", 1)[1]
+        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 200)
+        with tickets._lock:
+            bound, exp, used = tickets._live[ticket]
+            self.assertGreater(used, 0.0)
+            tickets._live[ticket] = (bound, exp, used - web_app.TICKET_GRACE - 1)
+        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 401)  # grace over
+        self.assertEqual(web_app.TICKET_TTL, 120.0)
+        self.assertEqual(web_app.TICKET_GRACE, 10.0)
+
+    def test_only_a_200_spends_the_ticket(self):
+        _status, data = self._mint("/api/ovpn/profile?country=US&download=1")
+        tickets = self.server.srv.tickets
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})):
+            self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 404)
+        self.assertEqual(tickets.live_count(), 1)
+        path, _q, query = data["url"].partition("?")
+        self.assertTrue(tickets.check(path, query))
+        self.assertEqual([used for (_b, _e, used) in tickets._live.values()], [0.0])  # never started the grace clock
+
+    def test_ticket_only_for_the_download_variant(self):
+        for path in ("/api/ovpn/profile?country=US", "/api/wireguard/config", "/api/devices/config?id=default",
+                     "/api/devices/config?download=0&id=default"):
+            with self.subTest(path=path):
+                status, data = self._mint(path)
+                self.assertEqual(status, 400)
+                self.assertIn("download=1", data["error"])
+        for path in ("/api/ovpn/profile?country=US&download=1", "/api/wireguard/config?download=true",
+                     "/api/relay/apple.mobileconfig", "/api/tunnel/sub", "/api/tunnel/singbox.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self._mint(path)[0], 200)
 
     def test_ticket_is_get_only(self):
         _status, data = self._mint("/api/relay/apple.mobileconfig")
@@ -334,8 +442,8 @@ class TestDownloadTickets(SecurityTestCase):
         tickets = self.server.srv.tickets
         ticket = data["url"].rsplit("ticket=", 1)[1]
         with tickets._lock:
-            bound, _exp = tickets._live[ticket]
-            tickets._live[ticket] = (bound, time.monotonic() - 1)
+            bound, _exp, used = tickets._live[ticket]
+            tickets._live[ticket] = (bound, time.monotonic() - 1, used)
         self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 401)
         self.assertEqual(tickets.live_count(), 0)
 
@@ -361,6 +469,23 @@ class TestDownloadTickets(SecurityTestCase):
             self.assertEqual(headers["Content-Type"], "application/x-openvpn-profile")
             self.assertIn("remote 203.0.113.1", raw.decode("utf-8"))
 
+    def test_ticket_authorized_requests_never_mint_another_ticket(self):
+        # A leaked ticket must not chain: only the admin (Bearer) gets a download URL with a ticket.
+        handler = web_app.GatewayRequestHandler.__new__(web_app.GatewayRequestHandler)
+        handler.headers = Message()
+        handler.headers["Host"] = "vpn.example.com"
+        handler.server = self.server.srv
+        handler.client_address = ("127.0.0.1", 4321)
+        payload = {"ok": True, "country": "US", "config": "x", "filename": "f.ovpn"}
+        handler.auth_via = "ticket"
+        out = handler._with_ovpn_download(payload, {"country": ["US"]})
+        self.assertEqual(out["download_url"], "http://vpn.example.com/api/ovpn/profile?country=US&download=1")
+        self.assertEqual(self.server.srv.tickets.live_count(), 0)
+        handler.auth_via = "bearer"
+        out = handler._with_ovpn_download(payload, {"country": ["US"]})
+        self.assertIn("&ticket=", out["download_url"])
+        self.assertEqual(self.server.srv.tickets.live_count(), 1)
+
     def test_pwa_downloads_go_through_tickets(self):
         app = (WEB_UI / "app.js").read_text(encoding="utf-8")
         sheets = (WEB_UI / "static" / "sheets.js").read_text(encoding="utf-8")
@@ -374,59 +499,129 @@ class TestDownloadTickets(SecurityTestCase):
 # -- #3 / #4 /ws accounting and limits -------------------------------------------
 
 
+def _recv_all(sock: socket.socket, timeout: float = 5.0) -> bytes:
+    """Everything until the peer closes (or ``timeout`` of silence)."""
+    sock.settimeout(timeout)
+    buf = b""
+    try:
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+    except (socket.timeout, ConnectionResetError):
+        pass
+    return buf
+
+
 class TestTunnelSplice(unittest.TestCase):
+    """sing-box upgrades first and authenticates afterwards, so the 101 is no
+    proof of a phone: only the VLESS response that follows the client's first
+    frame is."""
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.up = _Upstream()
         self.addCleanup(self.up.close)
-        self.server = _Server(self._tmp.name, tunnel_ws_port=self.up.port, enable_phone_auto_connect=False)
+        # Auto-connect on, as in production: a miscounted session would dial the VPN.
+        self.server = _Server(self._tmp.name, tunnel_ws_port=self.up.port, enable_phone_auto_connect=True)
         self.addCleanup(self.server.close)
         self.gw = self.server.gw
+        patcher = mock.patch.object(self.gw, "_on_phone_arrival", return_value=False)
+        self.arrival = patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def _upgrade(self) -> socket.socket:
+    def _upgrade(self, extra: bytes = b"", early: bytes = b"") -> socket.socket:
         c = socket.create_connection(("127.0.0.1", self.server.port), timeout=5)
         c.sendall(b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                  b"Sec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                  b"Sec-WebSocket-Key: x\r\nSec-WebSocket-Version: 13\r\n" + extra + b"\r\n" + early)
         return c
 
-    def test_session_counts_only_after_upstream_answers(self):
+    def _counts(self) -> Tuple[int, int, bool]:
+        stats = self.gw.tunnel_stats()
+        return stats["tunnel_active_conns"], stats["tunnel_total_conns"], stats["tunnel_connected"]
+
+    def _wait_active(self, want: int) -> None:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.gw.tunnel_stats()["tunnel_active_conns"] != want:
+            time.sleep(0.02)
+
+    def test_bare_upgrade_with_bad_uuid_is_not_a_phone(self):
         client = self._upgrade()
         self.addCleanup(client.close)
         self.assertTrue(self.up.accepted.wait(5))
-        client.sendall(b"garbage before auth")
-        time.sleep(0.3)
-        stats = self.gw.tunnel_stats()
-        self.assertEqual((stats["tunnel_active_conns"], stats["tunnel_total_conns"]), (0, 0))
-        self.assertFalse(stats["tunnel_connected"])
-        self.assertEqual(stats["tunnel_rx_bytes"], 0)
-
-        self.up.reply()  # sing-box accepted the VLESS UUID
         client.settimeout(5)
-        self.assertTrue(client.recv(64).startswith(b"HTTP/1.1 101"))
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not self.gw.tunnel_stats()["tunnel_active_conns"]:
-            time.sleep(0.02)
-        stats = self.gw.tunnel_stats()
-        self.assertEqual((stats["tunnel_active_conns"], stats["tunnel_total_conns"]), (1, 1))
-        self.assertTrue(stats["tunnel_connected"])
+        self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
+        client.sendall(b"not a VLESS header")
+        self.assertTrue(self.up.wait_frame())
+        time.sleep(0.2)
+        self.assertEqual(self._counts(), (0, 0, False))
+        with mock.patch.object(self.gw, "record_tunnel_disconnect") as disc:
+            self.up.close_last()  # sing-box: bad UUID, no further bytes
+            self.assertEqual(_recv_all(client), b"")  # the splice ended at once
+            time.sleep(0.1)
+        disc.assert_not_called()
+        self.arrival.assert_not_called()
+        self.assertEqual(self._counts(), (0, 0, False))
+        self.assertEqual(self.gw.tunnel_stats()["tunnel_rx_bytes"], 0)
+
+    def test_session_counts_from_the_vless_response(self):
+        client = self._upgrade()
+        self.addCleanup(client.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        client.settimeout(5)
+        self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
+        time.sleep(0.1)
+        self.assertEqual(self._counts(), (0, 0, False))  # the 101 alone proves nothing
+        client.sendall(b"\x81\x90" + b"V" * 16)  # first frame: VLESS header
+        self.assertTrue(self.up.wait_frame())
+        time.sleep(0.1)
+        self.assertEqual(self._counts(), (0, 0, False))  # nor does the client's frame
+        self.up.send(b"\x82\x02\x00\x00")  # VLESS response: UUID accepted, destination dialled
+        self.assertEqual(client.recv(4), b"\x82\x02\x00\x00")
+        self._wait_active(1)
+        self.assertEqual(self._counts(), (1, 1, True))
+        self.arrival.assert_called_once()
 
         client.close()
-        self.up.conns[-1].close()  # sing-box drops its side once the phone is gone
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and self.gw.tunnel_stats()["tunnel_active_conns"]:
-            time.sleep(0.02)
-        self.assertEqual(self.gw.tunnel_stats()["tunnel_active_conns"], 0)
+        self.up.close_last()  # sing-box drops its side once the phone is gone
+        self._wait_active(0)
+        stats = self.gw.tunnel_stats()
+        self.assertEqual((stats["tunnel_active_conns"], stats["tunnel_total_conns"]), (0, 1))
+        self.assertEqual(stats["tunnel_rx_bytes"], 18)
+        self.assertGreaterEqual(stats["tunnel_tx_bytes"], len(UPGRADE_101) + 4)
 
-    def test_unanswered_upgrade_never_records_a_disconnect_either(self):
+    def test_upstream_bytes_before_any_client_frame_do_not_count(self):
         client = self._upgrade()
+        self.addCleanup(client.close)
         self.assertTrue(self.up.accepted.wait(5))
-        with mock.patch.object(self.gw, "record_tunnel_disconnect") as disc:
-            client.close()
-            self.up.conns[-1].close()
-            time.sleep(0.3)
-        disc.assert_not_called()
-        self.assertEqual(self.gw.tunnel_stats()["tunnel_total_conns"], 0)
+        client.settimeout(5)
+        self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
+        self.up.send(b"unsolicited")  # nothing legitimate precedes the client's header
+        self.assertEqual(client.recv(11), b"unsolicited")  # still relayed
+        time.sleep(0.1)
+        self.assertEqual(self._counts(), (0, 0, False))
+        client.sendall(b"frame")
+        self.assertTrue(self.up.wait_frame())
+        self.up.send(b"reply")
+        self.assertEqual(client.recv(5), b"reply")
+        self._wait_active(1)
+        self.assertEqual(self._counts(), (1, 1, True))
+
+    def test_unauthenticated_splice_hits_the_auth_deadline(self):
+        with mock.patch.object(web_app, "WS_AUTH_DEADLINE", 0.3):
+            client = self._upgrade()
+            self.addCleanup(client.close)
+            self.assertTrue(self.up.accepted.wait(5))
+            client.settimeout(5)
+            self.assertTrue(client.recv(len(UPGRADE_101)).startswith(b"HTTP/1.1 101"))
+            client.sendall(b"frame")  # traffic keeps the idle timer happy, not the deadline
+            started = time.monotonic()
+            self.assertEqual(_recv_all(client), b"")
+            self.assertLess(time.monotonic() - started, 3.0)
+        self.assertEqual(self._counts(), (0, 0, False))
+        self.assertEqual(web_app.WS_AUTH_DEADLINE, 20.0)
 
     def test_session_cap_returns_503(self):
         self.server.srv.ws_slots = threading.BoundedSemaphore(1)
@@ -435,25 +630,72 @@ class TestTunnelSplice(unittest.TestCase):
         self.assertTrue(self.up.accepted.wait(5))
         second = self._upgrade()
         self.addCleanup(second.close)
-        second.settimeout(5)
-        head = second.recv(4096)
-        self.assertIn(b" 503 ", head.split(b"\r\n", 1)[0])
-        self.assertIn(b"Too many tunnel sessions", head)
+        resp = _recv_all(second)
+        self.assertIn(b" 503 ", resp.split(b"\r\n", 1)[0])
+        self.assertIn(b"Too many tunnel sessions", resp)
+
+    def test_per_client_cap_and_release(self):
+        self.server.srv.ws_per_client = 1
+        first = self._upgrade()
+        self.addCleanup(first.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        second = self._upgrade()
+        resp = _recv_all(second)
+        second.close()
+        self.assertIn(b" 503 ", resp.split(b"\r\n", 1)[0])
+        self.assertIn(b"from this address", resp)
+        self.assertEqual(self.server.srv.ws_clients(), {"127.0.0.1": 1})
+        # Behind a trusted (loopback) proxy the forwarded client is the key.
+        self.up.accepted.clear()
+        third = self._upgrade(b"CF-Connecting-IP: 203.0.113.9\r\n")
+        self.addCleanup(third.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        self.assertEqual(self.server.srv.ws_clients(), {"127.0.0.1": 1, "203.0.113.9": 1})
+        # Closing releases both the global and the per-client slot.
+        first.close()
+        self.up.conns[0].close()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and "127.0.0.1" in self.server.srv.ws_clients():
+            time.sleep(0.02)
+        self.assertEqual(self.server.srv.ws_clients(), {"203.0.113.9": 1})
+        self.assertEqual(self.server.srv.ws_slots._value, web_app.WS_MAX_SESSIONS - 1)
 
     def test_idle_splice_is_dropped(self):
         with mock.patch.object(web_app, "_WS_SELECT_TIMEOUT", 0.05), mock.patch.object(web_app, "WS_IDLE_LIMIT", 0.2):
             client = self._upgrade()
             self.addCleanup(client.close)
             self.assertTrue(self.up.accepted.wait(5))
-            client.settimeout(5)
-            self.assertEqual(client.recv(16), b"")  # server closed the idle splice
+            self.assertTrue(_recv_all(client).startswith(b"HTTP/1.1 101"))  # then the server closed
         self.assertEqual(self.gw.tunnel_stats()["tunnel_total_conns"], 0)
 
     def test_server_limits(self):
         self.assertEqual(web_app.GatewayRequestHandler.timeout, 30)
         self.assertEqual(web_app.GatewayHTTPServer.request_queue_size, 64)
         self.assertEqual(web_app.WS_MAX_SESSIONS, 128)
+        self.assertEqual(web_app.WS_MAX_PER_CLIENT, 8)
         self.assertEqual(web_app.WS_IDLE_LIMIT, 300.0)
+        self.assertEqual(web_app.WS_AUTH_DEADLINE, 20.0)
+
+
+    def test_rejected_upgrade_is_forwarded_and_frees_the_slot(self):
+        # sing-box answers 400/404 for a bad path or handshake and may keep
+        # its socket open; the splice must not wait for the client.
+        self.up.status = b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
+        self.server.srv.ws_slots = threading.BoundedSemaphore(1)
+        client = self._upgrade()
+        self.addCleanup(client.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        resp = _recv_all(client)
+        self.assertTrue(resp.startswith(b"HTTP/1.1 404 Not Found"))
+        self.assertTrue(resp.endswith(b"not found"))
+        self.assertEqual(self._counts(), (0, 0, False))
+        self.arrival.assert_not_called()
+        self.up.accepted.clear()
+        again = self._upgrade()  # the slot is free again for a real phone
+        self.addCleanup(again.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        self.assertTrue(_recv_all(again).startswith(b"HTTP/1.1 404"))
+        self.assertEqual(self.server.srv.ws_clients(), {})
 
     def test_slow_request_header_times_out(self):
         with mock.patch.object(web_app.GatewayRequestHandler, "timeout", 0.3):
@@ -513,6 +755,25 @@ class TestErrorMapping(SecurityTestCase):
         self.assertIn("RuntimeError: /data/secret path and more", log)
         self.assertIn("GET /api/providers", log)
         self.assertIn("KeyError: 'boom'", log)
+
+    def test_error_log_omits_the_query_string(self):
+        # ?key= (profile key) and ?ticket= would otherwise land in docker logs.
+        _status, data = self.server.json("POST", "/api/download/ticket", body={"path": "/api/ovpn/profile?country=US&download=1"})
+        ticket = data["url"].rsplit("ticket=", 1)[1]
+        err = io.StringIO()
+        with mock.patch.object(self.gw, "render_direct_ovpn", side_effect=RuntimeError("boom")), \
+                mock.patch.object(self.gw, "list_providers", side_effect=RuntimeError("boom")), \
+                contextlib.redirect_stderr(err):
+            status, _data = self.server.json("GET", data["url"], token=None)
+            status2, _data2 = self.server.json("GET", "/api/providers?key=PROFILEKEYSECRET42")
+            time.sleep(0.1)
+        self.assertEqual((status, status2), (500, 500))
+        log = err.getvalue()
+        self.assertIn("GET /api/ovpn/profile\n", log)
+        self.assertIn("GET /api/providers\n", log)
+        self.assertNotIn(ticket, log)
+        self.assertNotIn("PROFILEKEYSECRET42", log)
+        self.assertNotIn("?", log.split("Traceback", 1)[0])
 
     def test_healthz_has_no_version(self):
         status, data = self.server.json("GET", "/healthz", token=None)
@@ -583,31 +844,80 @@ class TestOriginTrust(SecurityTestCase):
 
 
 class TestClaimRateLimit(SecurityTestCase):
-    def test_eleventh_attempt_in_a_minute_is_429(self):
-        statuses = [self.server.request("POST", "/api/pair/claim", body={"code": f"guess{i}"}, token=None)[0]
-                    for i in range(web_app.CLAIM_RATE + 2)]
+    def setUp(self) -> None:
+        super().setUp()
+        # The 250 ms failure delay is covered by its own test; keep the rest quick.
+        self.default_delay = web_app.CLAIM_FAIL_DELAY
+        patcher = mock.patch.object(web_app, "CLAIM_FAIL_DELAY", 0.0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _claim(self, code: str, **headers: str) -> int:
+        return self.server.request("POST", "/api/pair/claim", body={"code": code}, token=None, headers=headers)[0]
+
+    def test_eleventh_failure_in_a_minute_is_429(self):
+        statuses = [self._claim(f"guess{i}") for i in range(web_app.CLAIM_RATE + 2)]
         self.assertEqual(statuses[:web_app.CLAIM_RATE], [401] * web_app.CLAIM_RATE)
         self.assertEqual(statuses[web_app.CLAIM_RATE:], [429, 429])
-        # A real code is also throttled: the limit is per peer, not per outcome.
+        # The same client is throttled even with a real code; the code survives.
         code = self.gw.create_pairing_code()["code"]
-        status, headers, _b = self.server.request("POST", "/api/pair/claim", body={"code": code}, token=None)
-        self.assertEqual(status, 429)
-        self.assertTrue(self.gw.claim_pairing_code(code))  # the code itself was not consumed
+        self.assertEqual(self._claim(code), 429)
+        self.assertTrue(self.gw.claim_pairing_code(code))
 
-    def test_bucket_refills_per_peer_and_ignores_forwarded_for(self):
-        limiter = web_app._RateLimiter(rate=2, period=60.0)
+    def test_only_failures_count(self):
+        with mock.patch.object(self.server.srv, "claim_limiter", web_app._RateLimiter(rate=2, period=60.0)):
+            for _ in range(5):  # five good claims in a row: never throttled
+                self.assertEqual(self._claim(self.gw.create_pairing_code()["code"]), 200)
+            self.assertEqual([self._claim("bad"), self._claim(""), self._claim("bad")], [401, 400, 429])
+
+    def test_failed_claims_are_slowed_down(self):
+        with mock.patch.object(web_app, "CLAIM_FAIL_DELAY", 0.25), mock.patch.object(web_app.time, "sleep") as slept:
+            self.assertEqual(self._claim("nope"), 401)
+            self.assertEqual(self._claim(self.gw.create_pairing_code()["code"]), 200)
+        slept.assert_called_once_with(0.25)
+        self.assertEqual(self.default_delay, 0.25)
+
+    def test_bucket_refills_and_is_bounded(self):
+        limiter = web_app._RateLimiter(rate=2, period=60.0, max_keys=3)
         now = [1000.0]
         with mock.patch.object(web_app.time, "monotonic", side_effect=lambda: now[0]):
             self.assertEqual([limiter.allow("a") for _ in range(3)], [True, True, False])
-            self.assertTrue(limiter.allow("b"))  # another peer has its own bucket
+            self.assertTrue(limiter.allow("b"))  # another client has its own bucket
+            self.assertTrue(limiter.blocked("a"))
+            self.assertFalse(limiter.blocked("b"))  # peeking spends nothing
+            self.assertFalse(limiter.blocked("b"))
+            limiter.hit("b")
+            self.assertTrue(limiter.blocked("b"))
             now[0] += 30.0
             self.assertEqual([limiter.allow("a") for _ in range(2)], [True, False])
+            for key in "cdefgh":
+                limiter.hit(key)
+            self.assertLessEqual(limiter.size(), 3)
+            self.assertFalse(limiter.blocked("a"))  # evicted buckets start fresh
+        self.assertEqual(web_app.CLAIM_MAX_KEYS, 1024)
+
+    def test_key_is_the_forwarded_client_behind_a_trusted_proxy_only(self):
+        # Every internet client reaches a cloudflared-fronted gateway from one
+        # loopback peer; their failures must not share a bucket ...
         with mock.patch.object(self.server.srv, "claim_limiter", web_app._RateLimiter(rate=1, period=60.0)):
-            self.server.request("POST", "/api/pair/claim", body={"code": "x"}, token=None)
-            status, _h, _b = self.server.request(
-                "POST", "/api/pair/claim", body={"code": "x"}, token=None, headers={"X-Forwarded-For": "203.0.113.7"}
-            )
-        self.assertEqual(status, 429)
+            self.assertEqual(self._claim("x", **{"CF-Connecting-IP": "203.0.113.7"}), 401)
+            self.assertEqual(self._claim("x", **{"CF-Connecting-IP": "203.0.113.7"}), 429)
+            self.assertEqual(self._claim("x", **{"CF-Connecting-IP": "198.51.100.9"}), 401)
+            self.assertEqual(self._claim("x", **{"X-Forwarded-For": "198.51.100.10, 10.0.0.1"}), 401)
+            code = self.gw.create_pairing_code()["code"]
+            self.assertEqual(self._claim(code, **{"CF-Connecting-IP": "203.0.113.200"}), 200)
+        # ... while forwarding headers from an untrusted peer are ignored.
+        handler = web_app.GatewayRequestHandler.__new__(web_app.GatewayRequestHandler)
+        handler.headers = Message()
+        handler.headers["X-Forwarded-For"] = "198.51.100.10"
+        handler.headers["CF-Connecting-IP"] = "203.0.113.7"
+        handler.server = self.server.srv
+        handler.client_address = ("203.0.113.9", 4321)
+        self.assertEqual(handler._client_key(), "203.0.113.9")
+        handler.client_address = ("127.0.0.1", 4321)
+        self.assertEqual(handler._client_key(), "203.0.113.7")
+        del handler.headers["CF-Connecting-IP"]
+        self.assertEqual(handler._client_key(), "198.51.100.10")
 
 
 # -- #1 generated token default -----------------------------------------------------
@@ -663,6 +973,96 @@ class TestResolveAuthToken(unittest.TestCase):
         token, _log, _path = self._resolve("0.0.0.0", env={"FREEVPN_INSECURE_NO_TOKEN": "yes"})
         self.assertNotEqual(token, "")  # only the literal 1 opts out
 
+    def test_token_file_only_when_the_token_lives_there(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FREEVPN_TOKEN", None)
+            os.environ.pop("FREEVPN_INSECURE_NO_TOKEN", None)
+            self.assertEqual(web_app._token_file_for("0.0.0.0", "", "/data"), Path("/data/web_token"))
+            self.assertIsNone(web_app._token_file_for("127.0.0.1", "", "/data"))
+            self.assertIsNone(web_app._token_file_for("0.0.0.0", "given", "/data"))
+            with mock.patch.dict(os.environ, {"FREEVPN_TOKEN": "env"}):
+                self.assertIsNone(web_app._token_file_for("0.0.0.0", "", "/data"))
+            with mock.patch.dict(os.environ, {"FREEVPN_INSECURE_NO_TOKEN": "1"}):
+                self.assertIsNone(web_app._token_file_for("0.0.0.0", "", "/data"))
+
+    def test_public_url_warning(self):
+        self.assertEqual(web_app._public_url_warning("127.0.0.1", ""), "")
+        self.assertEqual(web_app._public_url_warning("0.0.0.0", "https://vpn.example.com"), "")
+        text = web_app._public_url_warning("0.0.0.0", "")
+        self.assertTrue(text.startswith("freevpn-gateway: FREEVPN_PUBLIC_URL is not set"))
+        self.assertIn("FREEVPN_TRUSTED_PROXIES", text)
+        self.assertNotIn("\n", text)
+
+
+# -- token lifecycle: rotate from the PWA, forget a gateway -------------------------
+
+
+class TestTokenRotation(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.gw, _runner = make_gateway(self._tmp.name)
+        self.gw.bootstrap()
+        self.token_file = Path(self._tmp.name) / web_app.WEB_TOKEN_FILE
+        self.token_file.write_text(TOKEN + "\n")
+        self.srv = web_app.create_server(
+            self.gw, host="127.0.0.1", port=0, auth_token=TOKEN, token_file=self.token_file
+        )
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.port = self.srv.server_address[1]
+
+    def _post(self, token: Optional[str]) -> Tuple[int, Dict[str, Any]]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            headers = {"Content-Type": "application/json"}
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            conn.request("POST", "/api/token/rotate", body=b"{}", headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read())
+        finally:
+            conn.close()
+
+    def test_rotate_persists_and_swaps_the_token_once(self):
+        self.assertEqual(self._post(None)[0], 401)
+        self.assertEqual(self._post("wrong")[0], 401)
+        status, data = self._post(TOKEN)
+        self.assertEqual(status, 200)
+        new = data["token"]
+        self.assertGreaterEqual(len(new), 32)
+        self.assertNotEqual(new, TOKEN)
+        self.assertEqual(self.srv.auth_token, new)
+        self.assertEqual(self.token_file.read_text().strip(), new)
+        self.assertEqual(stat.S_IMODE(self.token_file.stat().st_mode), 0o600)
+        self.assertFalse(self.token_file.with_name("web_token.tmp").exists())
+        self.assertEqual(self._post(TOKEN)[0], 401)  # every other device is logged out
+        status, data = self._post(new)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(data["token"], new)
+
+    def test_rotate_refused_when_the_token_comes_from_the_environment(self):
+        self.srv.token_file = None
+        status, data = self._post(TOKEN)
+        self.assertEqual(status, 400)
+        self.assertIn("FREEVPN_TOKEN", data["error"])
+        self.assertEqual(self.srv.auth_token, TOKEN)
+        self.assertEqual(self.token_file.read_text().strip(), TOKEN)
+
+    def test_pwa_offers_rotate_and_forget(self):
+        sheets = (WEB_UI / "static" / "sheets.js").read_text(encoding="utf-8")
+        index = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        i18n = (WEB_UI / "static" / "i18n.js").read_text(encoding="utf-8")
+        self.assertIn('"/api/token/rotate"', sheets)
+        for needle in ('"forgetGatewayBtn"', '"rotateTokenBtn"', 'writeStore("freevpn_token"', '"freevpn_phone_linked"'):
+            self.assertIn(needle, sheets, needle)
+        for el_id in ("forgetGatewayBtn", "rotateTokenBtn", "accessStatus"):
+            self.assertIn(f'id="{el_id}"', index, el_id)
+        for key in ("access.title", "access.rotate", "access.rotateConfirm", "access.rotated", "access.forget",
+                    "access.forgetConfirm"):
+            self.assertIn(f'"{key}"', i18n, key)
+
 
 # -- #6 launch-URL confirmation (static check of the PWA) ---------------------------
 
@@ -683,6 +1083,25 @@ class TestLaunchGuard(unittest.TestCase):
         i18n = (WEB_UI / "static" / "i18n.js").read_text(encoding="utf-8")
         self.assertIn('"launch.confirm"', i18n)
         self.assertIn('"launch.cancelled"', i18n)
+
+    def test_auto_run_needs_the_per_install_nonce(self):
+        # An in-scope link captured by the installed app (Android WebAPK, no
+        # referrer) looks first-party; only our own shortcut URLs carry the nonce.
+        app = (WEB_UI / "app.js").read_text(encoding="utf-8")
+        sheets = (WEB_UI / "static" / "sheets.js").read_text(encoding="utf-8")
+        self.assertIn('"freevpn_shortcut_nonce"', app)
+        self.assertIn("crypto.getRandomValues", app)
+        read = app[app.index("function readLaunch"): app.index("function cleanLaunchUrl")]
+        self.assertIn('params.get("n")', read)
+        run = app[app.index("function runLaunch"): app.index('$("tokenForm").onsubmit')]
+        self.assertIn("launchHasNonce(launch)", run)
+        self.assertIn("launchHasNonce(launch) && launchIsFirstParty()", run)
+        nonce_fn = app[app.index("function launchHasNonce"): app.index("function confirmLaunch")]
+        self.assertIn("shortcutNonce()", nonce_fn)
+        # Settings shows the nonce-bearing URLs; the static manifest shortcuts have none.
+        self.assertIn('"&n=" + encodeURIComponent(A.shortcutNonce())', sheets)
+        manifest = json.loads((WEB_UI / "manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse(any("&n=" in s["url"] or "?n=" in s["url"] for s in manifest["shortcuts"]))
 
 
 if __name__ == "__main__":

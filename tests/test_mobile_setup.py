@@ -64,7 +64,8 @@ class TestPhoneAutoConnect(PhoneArrivalTestCase):
     def test_arrival_starts_vpn_in_last_country(self):
         self.gw._state["country"] = "JP"
         self.arrive()
-        self.connect.assert_called_once_with(country="JP", provider=None)
+        # Automated connects keep the kill switch closed while dialing.
+        self.connect.assert_called_once_with(country="JP", provider=None, _automatic=True)
         self.assertIsNotNone(self.gw.status()["phone_auto_connected_at"])
 
     def test_only_the_first_stream_of_a_session_counts(self):
@@ -171,7 +172,7 @@ class TestPreparePhone(PhoneArrivalTestCase):
         self.assertIn("hiddify://import/https://vpn.example.com/api/tunnel/sub?key=", res["deep_links"]["hiddify"])
         self.assertIn("status", res)
         self.connect.assert_called_once_with(
-            country="DE", provider=None, server_id=None, killswitch=None, index=0
+            country="DE", provider=None, server_id=None, killswitch=None, index=0, _automatic=True
         )
 
     def test_prepare_skips_when_running_busy_or_off(self):
@@ -432,6 +433,9 @@ class TestMobileWebUi(unittest.TestCase):
         self.assertIn('"/api/schedule"', self.sheets)
         self.assertIn("auto_connect_on_client", self.sheets)
         self.assertIn("/?action=toggle", self.sheets)
+        # Settings signs the action URLs with the per-install nonce app.js checks.
+        self.assertIn('"freevpn_shortcut_nonce"', self.app)
+        self.assertIn("A.shortcutNonce()", self.sheets)
 
     def test_app_js_t_keys_defined(self):
         keys = _english_keys()

@@ -261,6 +261,10 @@ class Watchdog:
         self.count = max(1, int(count))
         self.failures = 0
         self.last_state: Optional[str] = None
+        #: Whether the last pass found the kill switch recorded as loaded.  A
+        #: failed reconnect keeps it loaded (the host stays blocked rather
+        #: than open), which the event and the give-up message say.
+        self.killswitch_armed = False
 
     def _backend(self, archived: Optional[Dict[str, Any]] = None) -> Any:
         kwargs: Dict[str, Any] = {"state_dir": self.state_dir}
@@ -291,6 +295,7 @@ class Watchdog:
         except Exception as exc:  # a status failure is reported, never fatal
             status = {"running": False, "error": str(exc)}
         running = bool(status.get("running"))
+        self.killswitch_armed = bool(archived.get("firewall"))
         expected_up = bool(archived.get("running")) and not running
         stop_reason = str(archived.get("stop_reason") or "")
         if running:
@@ -323,6 +328,9 @@ class Watchdog:
         if state == "dropped" and self.reconnect:
             event.update(self._reconnect(archived))
             state = event["state"]
+            if state == "dropped":
+                self.killswitch_armed = bool(probe.read_state().get("firewall"))
+                event["killswitch_armed"] = self.killswitch_armed
         event["failures"] = self.failures
         self.last_state = state
         return event
@@ -433,6 +441,11 @@ def _cmd_watch(args: argparse.Namespace) -> int:
                 message = (
                     f"giving up after {dog.failures} failed reconnect attempt(s)"
                 )
+                if dog.killswitch_armed:
+                    message += (
+                        "; the kill switch is still armed, so the host stays"
+                        " blocked until 'us-proxy vpn stop' removes it"
+                    )
                 if args.json:
                     _print_json({"ok": False, "error": message, "failures": dog.failures})
                 else:

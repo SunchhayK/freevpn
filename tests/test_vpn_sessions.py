@@ -894,5 +894,137 @@ class TestVpnWatchCommand(unittest.TestCase):
         self.assertEqual(self.world["status_calls"], 0)
 
 
+class TestReconnectKeepsTheKillSwitch(unittest.TestCase):
+    """A real ``VpnBackend`` through a reconnect with the kill switch armed.
+
+    The canned ``FakeWatchBackend`` above never showed what ``rotate`` does to
+    the ``pf`` anchor: it used to tear it down (and restore the ISP resolvers)
+    BEFORE the replacement was dialed, so a failed reconnect left the host
+    open while ``vpn.state`` had forgotten the kill switch.  Here the state is
+    seeded as a protected tunnel whose OpenVPN died, every privileged batch is
+    recorded, and the relay list is unavailable, as after a sleep/wake.
+    """
+
+    ARMED = {
+        "running": True,
+        "started": True,
+        "pid": 999999,
+        "target_country": "SG",
+        "provider": "vpngate",
+        "requested_provider": "vpngate",
+        "index": 0,
+        "count": 4,
+        "server": "203.0.113.5",
+        "servers": [{"ip": "203.0.113.5", "port": 443, "proto": "tcp"}],
+        "firewall": True,
+        "tunnel_if": "utun9",
+        "dns": "1.1.1.1",
+        "dns_previous": ["192.168.1.1"],
+        "service": "Wi-Fi",
+    }
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        (self.tmp / "openvpn.pid").write_text("999999\n")
+        (self.tmp / "vpn.state").write_text(json.dumps(self.ARMED))
+        self.runner = FakeRunner()
+
+    def _state(self):
+        return json.loads((self.tmp / "vpn.state").read_text())
+
+    def _offline(self, **kwargs):
+        backend = vpn_backend.VpnBackend(runner=self.runner, **kwargs)
+
+        def no_relays(*_args, **_kwargs):
+            raise vpn_backend.VpnBackendError("offline: no relays")
+
+        backend.list_servers = no_relays
+        return backend
+
+    def test_watchdog_reconnect_that_fails_leaves_the_anchor_loaded(self):
+        with mock.patch.object(vpn_backend, "_pid_alive", return_value=False):
+            event = vpn_ext.Watchdog(self._offline, self.tmp, reconnect=True).check()
+        state = self._state()
+
+        self.assertEqual(event["state"], "dropped")
+        self.assertEqual(event["action"], "reconnect")
+        self.assertFalse(event["ok"])
+        self.assertIn("no relays", event["error"])
+        self.assertIs(event["killswitch_armed"], True)
+        # No privileged batch removed the anchor or touched pf at all.
+        flat = json.dumps(self.runner.calls)
+        self.assertNotIn("pfctl -a com.usproxy -F rules", flat)
+        self.assertNotIn("pfctl", flat)
+        # The state still says armed, with the resolvers the ORIGINAL start
+        # saved, and names the situation.
+        self.assertFalse(state["running"])
+        self.assertEqual(state["stop_reason"], "lost")
+        self.assertIs(state["firewall"], True)
+        self.assertEqual(state["tunnel_if"], "utun9")
+        self.assertEqual(state["dns"], "1.1.1.1")
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
+        self.assertEqual(state["service"], "Wi-Fi")
+        self.assertEqual(state["warning"], vpn_backend.KILLSWITCH_ARMED_DOWN)
+        # ``vpn status`` reports it the same way.
+        status = vpn_backend.VpnBackend(state_dir=self.tmp, runner=self.runner).status(
+            check_egress=False
+        )
+        self.assertFalse(status["running"])
+        self.assertIs(status["firewall"], True)
+        self.assertEqual(status["warning"], vpn_backend.KILLSWITCH_ARMED_DOWN)
+
+    def test_switch_keeps_the_anchor_while_the_new_tunnel_is_dialed(self):
+        backend = vpn_backend.VpnBackend(
+            state_dir=self.tmp, runner=self.runner, openvpn=FAKE_OPENVPN, country="SG"
+        )
+        with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+            with mock.patch.object(vpn_backend, "_process_comm", return_value=FAKE_OPENVPN):
+                with mock.patch.object(backend, "_wait_for_exit", return_value=True):
+                    with mock.patch.object(
+                        backend,
+                        "_launch_and_verify",
+                        side_effect=vpn_backend.VpnBackendError("relay refused"),
+                    ):
+                        with self.assertRaises(vpn_backend.VpnBackendError):
+                            backend.start(
+                                servers=[vpn_server("2.2.2.2")], switch=True, timeout=0.05
+                            )
+        state = self._state()
+
+        # The old tunnel was stopped (one batch: launchd job + kill) but the
+        # anchor was not removed and the state keeps every protection key.
+        self.assertEqual(len(self.runner.calls), 1)
+        flat = json.dumps(self.runner.calls)
+        self.assertIn("-TERM 999999", flat)
+        self.assertNotIn("-F rules", flat)
+        self.assertFalse(state["running"])
+        self.assertEqual(state["stop_reason"], "switched")
+        self.assertIs(state["firewall"], True)
+        self.assertEqual(state["dns_previous"], ["192.168.1.1"])
+
+    def test_a_user_stop_still_removes_the_kept_anchor(self):
+        with mock.patch.object(vpn_backend, "_pid_alive", return_value=False):
+            vpn_ext.Watchdog(self._offline, self.tmp, reconnect=True).check()
+            self.assertIs(self._state()["firewall"], True)
+            backend = vpn_backend.VpnBackend(state_dir=self.tmp, runner=self.runner)
+            self.assertFalse(backend.stop(timeout=0.0))
+        state = self._state()
+        self.assertIn("pfctl -a com.usproxy -F rules", json.dumps(self.runner.calls[-1]))
+        for key in ("firewall", "dns", "dns_previous", "tunnel_if", "service", "warning"):
+            self.assertNotIn(key, state)
+
+    def test_no_killswitch_reconnect_still_tears_down(self):
+        # ``--no-killswitch`` on the reconnect means the user wants it off.
+        (self.tmp / "vpn.state").write_text(json.dumps(dict(self.ARMED, firewall=False)))
+        with mock.patch.object(vpn_backend, "_pid_alive", return_value=False):
+            event = vpn_ext.Watchdog(self._offline, self.tmp, reconnect=True).check()
+        self.assertEqual(event["state"], "dropped")
+        state = self._state()
+        self.assertNotIn("firewall", state)
+        self.assertNotIn("dns", state)
+
+
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

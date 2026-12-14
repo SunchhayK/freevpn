@@ -218,14 +218,18 @@ class TestSecurityHeaders(unittest.TestCase):
     EXPECTED = {
         "x-content-type-options": "nosniff",
         "referrer-policy": "no-referrer",
-        "x-frame-options": "DENY",
+        # SAMEORIGIN / 'self', not DENY / 'none': install.html loads the Apple
+        # mobileconfig in a same-origin iframe, and WebKit enforces these on the
+        # framed response before it can become a profile download.
+        "x-frame-options": "SAMEORIGIN",
         "permissions-policy": "camera=(), microphone=(), geolocation=()",
     }
 
     def test_every_response_path_carries_the_headers(self):
         with _Server(token="secret") as s:
             for path, want in (("/", 200), ("/app.js", 200), ("/static/sheets.js", 200), ("/sw.js", 200),
-                               ("/healthz", 200), ("/api/status", 401), ("/nope", 404), ("/metrics", 401)):
+                               ("/healthz", 200), ("/api/status", 401), ("/nope", 404), ("/metrics", 401),
+                               ("/install", 200)):
                 status, headers, _ = s.get(path)
                 self.assertEqual(status, want, path)
                 for name, value in self.EXPECTED.items():
@@ -233,7 +237,8 @@ class TestSecurityHeaders(unittest.TestCase):
                 csp = headers.get("content-security-policy", "")
                 self.assertIn("default-src 'self'", csp, path)
                 self.assertIn("script-src 'self'", csp, path)
-                self.assertIn("frame-ancestors 'none'", csp, path)
+                self.assertIn("frame-ancestors 'self'", csp, path)
+                self.assertNotIn("frame-ancestors 'none'", csp, path)
                 self.assertIn("base-uri 'none'", csp, path)
                 self.assertNotIn("unsafe-inline", csp, path)
                 self.assertNotIn("unsafe-eval", csp, path)

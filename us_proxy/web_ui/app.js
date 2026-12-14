@@ -67,6 +67,19 @@
     }
   }
 
+  // Per-install secret that our own shortcut URLs carry (?n=...): a link from
+  // anywhere else lacks it and has to be confirmed before it changes VPN state.
+  function shortcutNonce() {
+    let nonce = readStore("freevpn_shortcut_nonce", "");
+    if (/^[a-z0-9]{16,}$/.test(nonce)) return nonce;
+    const bytes = new Uint8Array(12);
+    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+    else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    nonce = Array.from(bytes, (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 24);
+    writeStore("freevpn_shortcut_nonce", nonce);
+    return nonce;
+  }
+
   const state = {
     status: {},
     providers: [],
@@ -196,8 +209,8 @@
   class UnauthorizedError extends Error {}
 
   // Download links cannot send headers and must never carry the admin token
-  // (browser history, proxy logs). Each click mints a 5-minute ticket bound to
-  // that one path, then navigates to it so the browser downloads as usual.
+  // (browser history, proxy logs). Each click mints a 2-minute single-use ticket
+  // bound to that one path, then navigates to it so the browser downloads as usual.
   async function ticketUrl(path) {
     if (!state.token) return path;
     const res = await api("/api/download/ticket", { method: "POST", body: JSON.stringify({ path }) });
@@ -2283,6 +2296,7 @@
       pair: (params.get("pair") || "").trim(),
       action: (params.get("action") || "").trim().toLowerCase(),
       country: (params.get("country") || "").trim().toUpperCase(),
+      nonce: (params.get("n") || "").trim(),
       setup: path === "/setup",
     };
   }
@@ -2294,12 +2308,17 @@
   }
 
   // A state-changing launch URL runs unasked only when it came from our own
-  // Home Screen icon / Shortcut: no referrer and running as an installed app.
-  // Any other site can open /?action=disconnect in a tab, so ask first.
+  // Shortcut: it carries this install's nonce (see Settings) AND arrives like a
+  // Home Screen launch (no referrer, installed app). An in-scope link opened
+  // from another site or app, or the static manifest shortcuts, ask first.
   function launchIsFirstParty() {
     if (document.referrer !== "") return false;
     const standalone = window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
     return Boolean(standalone || navigator.standalone === true);
+  }
+
+  function launchHasNonce(launch) {
+    return Boolean(launch.nonce) && launch.nonce === shortcutNonce();
   }
 
   function confirmLaunch(launch) {
@@ -2321,7 +2340,7 @@
     }
     if (state.action) return;
     if (!["toggle", "connect", "disconnect", "rotate"].includes(launch.action)) return;
-    if (!launchIsFirstParty() && !confirmLaunch(launch)) {
+    if (!(launchHasNonce(launch) && launchIsFirstParty()) && !confirmLaunch(launch)) {
       announce(t("launch.cancelled"));
       return;
     }
@@ -2374,6 +2393,9 @@
     loadAll,
     rotate,
     verifyDeviceIp,
+    readStore,
+    writeStore,
+    shortcutNonce,
     toggleConnection: () => {
       if (state.action) return;
       if (state.status.running) disconnect();

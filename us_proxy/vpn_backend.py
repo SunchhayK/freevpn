@@ -76,6 +76,9 @@ __all__ = [
     "TUNNEL_DNS_SERVERS",
     "ANCHOR_FILE_NAME",
     "SPEEDTEST_URL",
+    "KILLSWITCH_ARMED_DOWN",
+    "KILLSWITCH_UNKNOWN",
+    "ROLLBACK_INCOMPLETE",
     "VpnBackendError",
     "VpnBackend",
     "extract_inline_block",
@@ -116,6 +119,7 @@ OPENVPN_CANDIDATES = (
 
 OSASCRIPT = "/usr/bin/osascript"
 CHOWN = "/usr/sbin/chown"
+CHMOD = "/bin/chmod"
 KILL = "/bin/kill"
 
 #: Proxy variables that must not influence an egress verdict.
@@ -171,6 +175,37 @@ SPEEDTEST_URL = "https://speed.cloudflare.com/__down?bytes=1000000"
 
 PrivilegedRunner = Callable[[Sequence[Sequence[str]]], Any]
 GeoLookup = Callable[..., geo.GeoInfo]
+
+#: A relay's ``ip``/``hostname`` metadata is written into the profile, so it
+#: must be an IP literal or a plain DNS name: anything else (a newline, a
+#: space, a quote) could smuggle a directive past the sanitizer.
+_HOSTNAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
+#: The leak-protection keys ``start`` records and a teardown removes.
+_PROTECTION_KEYS = (
+    "firewall",
+    "firewall_cleanup_pending",
+    "dns",
+    "tunnel_if",
+    "service",
+    "dns_previous",
+)
+#: ``status``/``vpn.state`` warning while the kill switch outlives its tunnel.
+KILLSWITCH_ARMED_DOWN = (
+    "kill switch armed, tunnel down: the host stays blocked until the tunnel"
+    " is back or 'us-proxy vpn stop' removes the rules"
+)
+#: ``vpn.state`` warning when a rollback's stop prompt was cancelled: OpenVPN
+#: is still running, and nothing about its protection is verified.
+ROLLBACK_INCOMPLETE = (
+    "the tunnel could not be stopped (its administrator prompt was cancelled"
+    " or failed) and is still running without a verified kill switch;"
+    " run 'us-proxy vpn stop'"
+)
+#: ``status`` warning when a cancelled cleanup left the anchor's state unknown.
+KILLSWITCH_UNKNOWN = (
+    "kill switch state unknown (its removal was cancelled or failed);"
+    " run 'us-proxy vpn stop' to remove the rules"
+)
 
 
 class VpnBackendError(RuntimeError):
@@ -317,6 +352,8 @@ ALL_INLINE_BLOCKS = ovpn_sanitize.ALL_INLINE_BLOCKS
 DANGEROUS_OVPN_DIRECTIVES = ovpn_sanitize.DANGEROUS_OVPN_DIRECTIVES
 extract_inline_block = ovpn_sanitize.extract_inline_block
 sanitize_ovpn_config = ovpn_sanitize.sanitize_ovpn_config
+harden_ovpn_lines = ovpn_sanitize.harden_ovpn_lines
+HARDENING_DIRECTIVES = ovpn_sanitize.HARDENING_DIRECTIVES
 
 #: Valid provider-level directives preserved when building non-VPNGate profiles.
 PRESERVED_PROVIDER_DIRECTIVES = frozenset(
@@ -419,8 +456,24 @@ def location_fields(data: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _server_label(server: Any) -> str:
-    """Short label for one candidate: its IP, else its hostname, else ``?``."""
-    return (getattr(server, "ip", "") or getattr(server, "hostname", "") or "?").strip() or "?"
+    """Short label for one candidate: its IP, else its hostname, else ``?``.
+
+    Provider metadata is untrusted, so the label is reduced to the characters
+    an address or DNS name can carry before it reaches stderr or ``vpn.state``.
+    """
+    raw = (getattr(server, "ip", "") or getattr(server, "hostname", "") or "?").strip()
+    return re.sub(r"[^A-Za-z0-9.:_-]", "?", raw)[:64] or "?"
+
+
+def _valid_endpoint_host(value: str) -> bool:
+    """True when ``value`` is an IP literal or a plain DNS name."""
+    text = str(value or "")
+    try:
+        ipaddress.ip_address(text)
+        return True
+    except ValueError:
+        pass
+    return _HOSTNAME_RE.fullmatch(text) is not None
 
 
 def _select_usable_servers(
@@ -1018,7 +1071,19 @@ class VpnBackend:
         ip = (getattr(server, "ip", "") or "").strip() or host
         if not ip:
             raise VpnBackendError(
-                f"Server {getattr(server, 'hostname', '') or '?'} has neither an IP nor a remote line."
+                f"Server {_server_label(server)} has neither an IP nor a remote line."
+            )
+        # Both fields land in the profile (``remote`` and a comment), so they
+        # must be an address or a DNS name and nothing more: a newline inside
+        # provider JSON would otherwise add directives after sanitisation.
+        if not _valid_endpoint_host(ip):
+            raise VpnBackendError(
+                f"Server {_server_label(server)} has an invalid IP/host in its metadata."
+            )
+        hostname = str(getattr(server, "hostname", "") or "")
+        if hostname and not _valid_endpoint_host(hostname):
+            raise VpnBackendError(
+                f"Server {_server_label(server)} has an invalid hostname in its metadata."
             )
         if proto and not proto.startswith(SUPPORTED_PROTOS):
             proto = ""
@@ -1032,7 +1097,7 @@ class VpnBackend:
             "ip": ip,
             "port": port or DEFAULT_REMOTE_PORT,
             "proto": proto or DEFAULT_REMOTE_PROTO,
-            "hostname": getattr(server, "hostname", "") or "",
+            "hostname": hostname,
         }
 
     @staticmethod
@@ -1127,6 +1192,13 @@ class VpnBackend:
                 continue
 
             sanitized = sanitize_ovpn_config(raw_cfg)
+            # The endpoint is what gets written: a relay whose metadata is
+            # not an address or DNS name is skipped, never written.
+            try:
+                endpoint = self.server_endpoint(server)
+            except VpnBackendError as exc:
+                skipped.append(f"{_server_label(server)}: {exc}")
+                continue
             if usable_primary is None:
                 usable_primary = server
                 primary_provider = _server_provider_id(server)
@@ -1135,7 +1207,7 @@ class VpnBackend:
                 for tag in ALL_INLINE_BLOCKS:
                     blocks[tag] = extract_inline_block(sanitized, tag)
                 merged_usable.append(server)
-                endpoints.append(self.server_endpoint(server))
+                endpoints.append(endpoint)
                 continue
 
             mismatch: Optional[str] = None
@@ -1153,7 +1225,7 @@ class VpnBackend:
                     "mismatched certificates cannot share one config."
                 )
             merged_usable.append(server)
-            endpoints.append(self.server_endpoint(server))
+            endpoints.append(endpoint)
 
         if usable_primary is None:
             self.usable_candidates = []
@@ -1227,12 +1299,15 @@ class VpnBackend:
             )
             lines.extend(preserved)
 
+        # What the relay may push: no routes (a pushed LAN route would steer
+        # printer/NAS traffic into the tunnel, which the kill switch passes),
+        # no resolvers (the kill switch would blackhole them), no IPv6 set-up,
+        # no ``setenv``.  The default route is ours (``redirect-gateway def1``
+        # gives the ``0/1`` half the kill switch keys on).  The root helper
+        # re-asserts the same lines, so editing the file cannot drop them.
+        lines = harden_ovpn_lines(lines)
         lines.extend(
             [
-                # Defence in depth: if a relay pushes dhcp-option DNS and any
-                # OpenVPN 2.7 darwin path tried to apply it, the kill switch
-                # would blackhole that resolver.  Keep both directives.
-                'pull-filter ignore "dhcp-option DNS"',
                 "dns-updown disable",
                 # Keep trying the next remote on AUTH_FAILED/stall instead of
                 # exiting the daemon after the first refusing relay.
@@ -1331,7 +1406,12 @@ class VpnBackend:
         return getattr(completed, "stdout", "") or ""
 
     def _ownership_command(self) -> List[str]:
-        """Shell step that hands the root-owned pid/log/socket back to this user."""
+        """Shell step that hands the root-owned pid/log/socket back to this user.
+
+        OpenVPN binds the management socket with ``umask(0)``, so it comes up
+        world-connectable; after the chown it is made owner-only so no other
+        local account can signal or query the root OpenVPN process.
+        """
         user = shlex.quote(_current_user() or "root")
         pid_file = shlex.quote(str(self.pid_file))
         log_file = shlex.quote(str(self.log_file))
@@ -1340,7 +1420,8 @@ class VpnBackend:
             "for i in 1 2 3 4 5 6 7 8 9 10; do "
             f"[ -e {pid_file} ] && [ -e {log_file} ] && [ -e {socket_file} ] "
             "&& break; sleep 0.5; done; "
-            f"{CHOWN} {user} {pid_file} {log_file} {socket_file} 2>/dev/null; exit 0"
+            f"{CHOWN} {user} {pid_file} {log_file} {socket_file} 2>/dev/null; "
+            f"{CHMOD} 600 {socket_file} 2>/dev/null; exit 0"
         )
         return ["/bin/sh", "-c", script]
 
@@ -1424,15 +1505,67 @@ class VpnBackend:
     def _leak_teardown_commands(self, state: Dict[str, Any]) -> List[List[str]]:
         """Privileged steps that remove the kill switch (``[]`` when it was never armed).
 
-        A recorded ``firewall: True`` means an anchor may be loaded, so a plain
-        ``vpn stop`` of a tunnel started before the kill switch existed stays
-        prompt-free.  A state file that cannot be parsed is treated as armed:
-        a torn write may have lost the ``firewall`` key while the anchor is
-        still loaded, and one extra prompt is far cheaper than a blocked host.
+        A recorded ``firewall: True`` (verified loaded) or
+        ``firewall_cleanup_pending: True`` (a removal was cancelled, so the
+        anchor may still be loaded) means there is something to take off; a
+        plain ``vpn stop`` of a tunnel started before the kill switch existed
+        stays prompt-free.  A state file that cannot be parsed is treated as
+        armed: a torn write may have lost the ``firewall`` key while the anchor
+        is still loaded, and one extra prompt is far cheaper than a blocked
+        host.
         """
-        if not state.get("firewall") and not self._state_unreadable():
+        if (
+            not state.get("firewall")
+            and not state.get("firewall_cleanup_pending")
+            and not self._state_unreadable()
+        ):
             return []
         return firewall.remove_commands(str(self.state_dir))
+
+    def _keep_firewall(self, state: Dict[str, Any]) -> bool:
+        """Whether a reconnect's stop must leave the kill switch loaded.
+
+        An automated reconnect (``rotate``, a switch, ``vpn watch``) that tore
+        the anchor down before the replacement tunnel was dialed left the host
+        open for the whole gap, and for good when the dial failed.  While the
+        kill switch is wanted and recorded, the stop keeps it; the next start
+        refreshes it for the new relays.  Only a user ``vpn stop`` (or a start
+        with ``--no-killswitch``) removes it.
+        """
+        return self.killswitch and bool(
+            state.get("firewall") or state.get("firewall_cleanup_pending")
+        )
+
+    def _kept_protection(self, archived: Dict[str, Any]) -> Dict[str, Any]:
+        """Leak-protection keys left armed across a stop (``{}`` when none).
+
+        A tunnel that is down while ``firewall``/``firewall_cleanup_pending``
+        is recorded (a reconnect's stop, or a crash) has an anchor loaded and
+        the resolvers still pointing in-tunnel.  The next start carries these
+        keys into its own result so the anchor is refreshed rather than
+        re-captured, and the resolvers the original start saved stay the ones
+        a later teardown restores.
+        """
+        if archived.get("running"):
+            return {}
+        if not (archived.get("firewall") or archived.get("firewall_cleanup_pending")):
+            return {}
+        kept = {
+            key: archived[key] for key in _PROTECTION_KEYS if archived.get(key) is not None
+        }
+        servers = [
+            entry for entry in archived.get("servers") or [] if isinstance(entry, dict)
+        ]
+        if servers:
+            kept["servers"] = servers
+        return kept
+
+    def _drop_protection_keys(self) -> None:
+        """Forget every leak-protection key after a teardown that ran."""
+        state = self.read_state()
+        for key in _PROTECTION_KEYS:
+            state.pop(key, None)
+        self.write_state(state)
 
     def _restore_resolvers(self, state: Dict[str, Any]) -> bool:
         """Put the service back on its previous resolvers (live seam only).
@@ -1464,7 +1597,9 @@ class VpnBackend:
             )
         return bool(restored)
 
-    def _teardown_leak_protection(self, state: Dict[str, Any]) -> None:
+    def _teardown_leak_protection(
+        self, state: Dict[str, Any], *, keep_firewall: bool = False
+    ) -> None:
         """Remove the kill switch in one privileged batch, then put the resolvers back.
 
         The rules always come off before the resolvers are repointed: a restore
@@ -1472,8 +1607,11 @@ class VpnBackend:
         A ``VpnBackendError`` from the batch is deliberately not swallowed -- a
         cancelled administrator prompt has to leave ``vpn.state`` marked as
         armed so a second ``vpn stop`` retries instead of pretending the rules
-        are gone.
+        are gone.  With ``keep_firewall`` nothing runs: the anchor and the
+        in-tunnel resolvers stay for the replacement tunnel.
         """
+        if keep_firewall:
+            return
         commands = self._leak_teardown_commands(state)
         if commands:
             if self._helper_active():
@@ -1552,7 +1690,14 @@ class VpnBackend:
         resolvers are put back and an already-installed anchor is removed before
         the error reaches the caller, which then rolls the tunnel back.  When
         that cleanup prompt is cancelled the anchor may stay loaded, so the
-        state is written as armed instead: the next ``vpn stop`` retries it.
+        state records ``firewall_cleanup_pending`` (never a verified
+        ``firewall: True``): the next ``vpn stop`` retries the removal and
+        ``status`` reports the kill switch as unknown rather than on.
+
+        When ``result`` arrives with the kill switch already armed (a reconnect
+        kept it across the stop, or an already-running protected tunnel), a
+        failure here leaves it armed and the resolvers in-tunnel: the host
+        stays closed instead of being opened by the failure.
         """
         if self._runner is not osascript_runner:
             return
@@ -1562,6 +1707,9 @@ class VpnBackend:
         service = ""
         tunnel_if = ""
         firewall_attempted = False
+        kept_armed = self.killswitch and bool(
+            result.get("firewall") or result.get("firewall_cleanup_pending")
+        )
         try:
             try:
                 service = system_proxy.get_active_service()
@@ -1643,7 +1791,6 @@ class VpnBackend:
                     f"Could not write {self.anchor_file}: {exc}"
                 ) from exc
 
-            firewall_attempted = True
             if helper_active:
                 try:
                     out = privileged_helper.run_killswitch_install(
@@ -1656,6 +1803,10 @@ class VpnBackend:
                     firewall.install_commands(str(self.anchor_file), str(self.state_dir)),
                     "installing the kill switch",
                 )
+            # Only now may something be loaded: a cancelled install prompt (or
+            # a helper that refused its arguments) ran nothing, so it must not
+            # trigger a removal prompt or be recorded as an anchor to clean up.
+            firewall_attempted = True
             # ``install_commands`` ends with a rule count.  A parseable ``0``
             # means the anchor did not load -- a bad tunnel device, a relay that
             # is not an IPv4 literal, or a rule ``pfctl`` rejects lands exactly
@@ -1669,8 +1820,14 @@ class VpnBackend:
                 message = "the kill switch loaded no rules; the tunnel is unprotected"
                 raise VpnBackendError(f"{message} ({detail})" if detail else message)
             result["firewall"] = True
+            result.pop("firewall_cleanup_pending", None)
             result["tunnel_if"] = tunnel_if
         except Exception:
+            if kept_armed:
+                # The kill switch the user had armed stays loaded and the
+                # resolvers stay in-tunnel: a reconnect that fails leaves the
+                # host closed, and ``status`` says so.
+                raise
             for key in ("dns", "firewall", "tunnel_if"):
                 result.pop(key, None)
             if firewall_attempted:
@@ -1687,10 +1844,11 @@ class VpnBackend:
                 except (VpnBackendError, privileged_helper.PrivilegedHelperError):
                     # The cleanup prompt was cancelled or the removal failed, so
                     # the anchor may still be loaded.  Record that instead of
-                    # forgetting it: the persisted state now says armed and the
-                    # next `vpn stop` retries the removal.  The original error
+                    # forgetting it -- as a pending cleanup, not as a verified
+                    # kill switch: the next `vpn stop` retries the removal and
+                    # `status` reports it as unknown.  The original error
                     # re-raises below; this one rides along as its context.
-                    result["firewall"] = True
+                    result["firewall_cleanup_pending"] = True
                     result["tunnel_if"] = tunnel_if
                     self.write_state(result)
             # The rules always come off before the resolvers are repointed: a
@@ -1704,6 +1862,60 @@ class VpnBackend:
                     system_dns.flush()
             raise
         self.write_state(result)
+
+    def _kept_anchor_rules(
+        self, kept: Dict[str, Any], endpoints: Sequence[Dict[str, Any]]
+    ) -> Tuple[str, List[str], str]:
+        """``(tunnel_if, relays, rules)`` to widen a kept anchor for the new relays.
+
+        The anchor a reconnect kept passes only the OLD relays, so the new
+        OpenVPN could not reach its remote.  Before the dial it is re-rendered
+        for the union of old and new relay addresses on the kept interface;
+        :meth:`_apply_leak_protection` narrows it to the live relay once the
+        tunnel is verified.  ``rules`` is ``''`` when nothing can be rendered
+        (no kept interface, no usable relay), and the dial then goes ahead
+        unchanged: a blocked dial fails closed, never open.
+        """
+        tunnel_if = str(kept.get("tunnel_if") or "")
+        relays = self._relay_ips(
+            {"servers": [*(kept.get("servers") or []), *endpoints]}
+        )
+        if not tunnel_if or not relays:
+            return tunnel_if, relays, ""
+        try:
+            return tunnel_if, relays, firewall.anchor_rules(tunnel_if, relays)
+        except ValueError:
+            return tunnel_if, relays, ""
+
+    def _refresh_kept_anchor(self, tunnel_if: str, relays: Sequence[str]) -> None:
+        """Reload the kept anchor for ``tunnel_if``/``relays`` (one privileged step)."""
+        rules = firewall.anchor_rules(tunnel_if, relays)
+        self.ensure_state_dir()
+        self.anchor_file.write_text(rules, encoding="utf-8")
+        if self._helper_active():
+            try:
+                privileged_helper.run_killswitch_install(
+                    self.state_dir, _current_user(), tunnel_if, relays
+                )
+            except privileged_helper.PrivilegedHelperError as exc:
+                raise VpnBackendError(str(exc)) from exc
+            return
+        self._run_privileged(
+            firewall.install_commands(str(self.anchor_file), str(self.state_dir)),
+            "refreshing the kill switch",
+        )
+
+    def _wait_for_tunnel_interface(self, timeout: float, poll_interval: float) -> str:
+        """The ``utunN`` holding the default route, polled for up to ``timeout``."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            device = self._tunnel_interface()
+            if device:
+                return device
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ""
+            time.sleep(min(poll_interval, remaining))
 
     def _launch_commands(
         self, binary: str, requires_auth: bool = True
@@ -1732,12 +1944,15 @@ class VpnBackend:
             "/dev/null",
             "--",
             binary,
-            # Defence in depth: even if a dangerous directive slipped past the
-            # sanitizer, root OpenVPN must never run scripts or plugins.
-            "--script-security",
-            "1",
             "--config",
             str(self.profile_file),
+            # Defence in depth: even if a dangerous directive slipped past the
+            # sanitizer, root OpenVPN must never run scripts or plugins.
+            # OpenVPN applies options in order and the last one wins, so this
+            # has to come AFTER --config or a smuggled ``script-security 2``
+            # inside the profile would override it.
+            "--script-security",
+            "1",
         ]
         if requires_auth:
             submit.extend(["--auth-user-pass", str(self.credentials_file)])
@@ -1903,7 +2118,11 @@ class VpnBackend:
         running = self.running_pid()
         if running:
             if switch:
-                self.stop(reason="switched")
+                # The kill switch stays loaded across the switch; the new
+                # start widens it for the new relays before dialing.
+                self.stop(
+                    reason="switched", keep_firewall=self._keep_firewall(self.read_state())
+                )
             else:
                 archived = self.read_state()
                 # A non-US start records its target; without one the tunnel was
@@ -1944,8 +2163,14 @@ class VpnBackend:
                     self._apply_leak_protection(state)
                 except VpnBackendError as exc:
                     # The relay's tunnel came up and its exit was already verified,
-                    # so a local step failing says nothing about the relay.
-                    return self._rollback(state, str(exc), demote=False)
+                    # so a local step failing says nothing about the relay.  An
+                    # armed kill switch stays armed: see ``_keep_firewall``.
+                    return self._rollback(
+                        state,
+                        str(exc),
+                        demote=False,
+                        keep_firewall=self._keep_firewall(archived),
+                    )
                 # A tunnel started before session history existed (or whose
                 # history file was cleared) gets an entry now.
                 current = self.sessions.current()
@@ -1966,6 +2191,15 @@ class VpnBackend:
                     state["session_id"] = current.get("id")
                     state["session_started_at"] = current.get("started_at")
                 return state
+
+        if not self.killswitch:
+            # ``--no-killswitch`` after a reconnect or crash that left the
+            # anchor loaded: the user asked for it off, so it comes off now,
+            # before a tunnel it would block is dialed.
+            archived = self.read_state()
+            if self._kept_protection(archived):
+                self._teardown_leak_protection(archived)
+                self._drop_protection_keys()
 
         probes: Dict[Tuple[str, int, str], latency.ProbeResult] = {}
         latency_path = False
@@ -2106,7 +2340,9 @@ class VpnBackend:
             if last or not relay_failed:
                 return result
             if self.running_pid():
-                self.stop(reason="rollback")
+                self.stop(
+                    reason="rollback", keep_firewall=self._keep_firewall(self.read_state())
+                )
         return result
 
     def _launch_and_verify(
@@ -2119,8 +2355,16 @@ class VpnBackend:
         probes: Dict[Tuple[str, int, str], latency.ProbeResult],
         extra: Dict[str, Any],
     ) -> Dict[str, Any]:
-        """Build a profile from ``chosen``, start OpenVPN, and verify the exit."""
+        """Build a profile from ``chosen``, start OpenVPN, and verify the exit.
+
+        A kill switch a reconnect kept across its stop is widened for the new
+        relays in the launch batch (live seam only), and the leak-protection
+        keys it recorded ride into this attempt's result so the anchor is
+        refreshed rather than re-captured and a failure leaves it armed.
+        """
         self.ensure_state_dir()
+        live = self._runner is osascript_runner
+        kept = self._kept_protection(self.read_state()) if (live and self.killswitch) else {}
         self.build_profile(chosen, self.profile_file, allow_cert_filter=True)
         usable = self.usable_candidates
         skipped = self.skipped_candidates
@@ -2142,8 +2386,14 @@ class VpnBackend:
         # returns before OpenVPN writes its own, and a recycled pid is alive,
         # so ``_wait_for_pid`` would report the stale one as started.
         self._forget_pid()
+        endpoints = [self.server_endpoint(server) for server in usable]
+        kept_if, kept_relays, kept_rules = (
+            self._kept_anchor_rules(kept, endpoints) if kept else ("", [], "")
+        )
         launched_at = time.monotonic()
         if self._helper_active():
+            if kept_rules:
+                self._refresh_kept_anchor(kept_if, kept_relays)
             try:
                 privileged_helper.run_start(
                     self.state_dir,
@@ -2153,16 +2403,23 @@ class VpnBackend:
             except privileged_helper.PrivilegedHelperError as exc:
                 raise VpnBackendError(str(exc)) from exc
         else:
+            prelude: List[List[str]] = []
+            if kept_rules:
+                # Same administrator prompt as the launch: the widened anchor
+                # loads first, then OpenVPN is handed to launchd.
+                self.anchor_file.write_text(kept_rules, encoding="utf-8")
+                prelude = firewall.install_commands(
+                    str(self.anchor_file), str(self.state_dir)
+                )
             self._run_privileged(
                 [
+                    *prelude,
                     *self._launch_commands(binary, requires_auth=requires_auth),
                     self._ownership_command(),
                     self._flush_dns_command(),
                 ],
                 "starting OpenVPN",
             )
-
-        endpoints = [self.server_endpoint(server) for server in usable]
         # Cached, else one short lookup: the tunnel is not up yet, so this is
         # the moment to name the relay's city for the connecting screen.
         server_city, server_region = _server_location(
@@ -2198,6 +2455,7 @@ class VpnBackend:
             "log_file": str(self.log_file),
             "egress": EGRESS_UNKNOWN,
             **extra,
+            **{key: kept[key] for key in _PROTECTION_KEYS if key in kept},
         }
         if skipped:
             result["skipped"] = list(skipped)
@@ -2205,12 +2463,15 @@ class VpnBackend:
         if self.country != "US":
             result["target_country"] = self.country
 
+        deadline = time.monotonic() + max(0.0, timeout)
         pid = self._wait_for_pid(timeout, poll_interval)
         if pid is None:
             result["error"] = (
                 f"OpenVPN did not report a pid within {timeout:g}s; "
                 f"see {self.log_file}"
             )
+            if kept:
+                result["warning"] = KILLSWITCH_ARMED_DOWN
             self.write_state(result)
             return result
 
@@ -2222,7 +2483,25 @@ class VpnBackend:
                 "connected_at": time.time(),
             }
         )
-        result.update(self._verify_egress(timeout, poll_interval))
+        if kept_rules:
+            # The kept anchor passes the OLD utun.  macOS usually hands the
+            # new tunnel the same number, but not always; a different one
+            # would be blocked, so the anchor follows it before the egress
+            # check (one more prompt without the helper, only in that case).
+            device = self._wait_for_tunnel_interface(
+                max(0.0, deadline - time.monotonic()), poll_interval
+            )
+            if device and device != kept_if:
+                try:
+                    self._refresh_kept_anchor(device, kept_relays)
+                except VpnBackendError as exc:
+                    return self._rollback(
+                        result, str(exc), demote=False, keep_firewall=True
+                    )
+                result["tunnel_if"] = device
+        result.update(
+            self._verify_egress(max(0.0, deadline - time.monotonic()), poll_interval)
+        )
         if result.get("egress") == EGRESS_US:
             self._record_outcome(
                 str(result.get("provider") or ""),
@@ -2237,7 +2516,9 @@ class VpnBackend:
         # VPNGate row is otherwise retried first every single time).
         bad_list = list(self.read_state().get("bad_servers") or [])
         if result.get("egress") != EGRESS_US and endpoints:
-            return self._rollback(result, self._egress_reason(result))
+            return self._rollback(
+                result, self._egress_reason(result), keep_firewall=bool(kept)
+            )
         if result.get("egress") == EGRESS_US and bad_list:
             result["bad_servers"] = bad_list
 
@@ -2250,7 +2531,9 @@ class VpnBackend:
             except VpnBackendError as exc:
                 # The relay's tunnel came up and its exit was already verified,
                 # so a local step failing says nothing about the relay.
-                return self._rollback(result, str(exc), demote=False)
+                return self._rollback(
+                    result, str(exc), demote=False, keep_firewall=bool(kept)
+                )
             self._open_session(result)
 
         result.update(location_fields(result))
@@ -2277,7 +2560,12 @@ class VpnBackend:
         return f"egress was {seen}, not {self.country}"
 
     def _rollback(
-        self, result: Dict[str, Any], reason: str, *, demote: bool = True
+        self,
+        result: Dict[str, Any],
+        reason: str,
+        *,
+        demote: bool = True,
+        keep_firewall: bool = False,
     ) -> Dict[str, Any]:
         """Tear down a tunnel whose egress is not the target country.
 
@@ -2290,6 +2578,12 @@ class VpnBackend:
         ``demote`` is false when the failure was ours, not the relay's: a
         verified tunnel whose kill-switch or resolver step failed is a working
         relay, and blacklisting it there removes it from the pool for good.
+
+        ``keep_firewall`` is the reconnect case (see :meth:`_keep_firewall`):
+        the user had the kill switch armed before this attempt, so the anchor
+        and the in-tunnel resolvers stay in force and in ``vpn.state``, and the
+        result carries :data:`KILLSWITCH_ARMED_DOWN`.  The host stays closed
+        until a tunnel is back or ``vpn stop`` removes the rules.
         """
         endpoints = [
             entry for entry in result.get("servers") or [] if isinstance(entry, dict)
@@ -2333,11 +2627,34 @@ class VpnBackend:
         # and an older open entry is closed as "lost" by the next start.
         had_session = bool(result.get("already_running"))
         counters = self._session_bytes(teardown_state) if (pid and had_session) else (0, 0)
-        if self._runner is osascript_runner and pid:
-            self._stop_with_launchd(pid, SOCKET_STOP_TIMEOUT, teardown_state)
-            self._restore_resolvers(teardown_state)
-        else:
-            self._teardown_leak_protection(teardown_state)
+        try:
+            if self._runner is osascript_runner and pid:
+                self._stop_with_launchd(
+                    pid, SOCKET_STOP_TIMEOUT, teardown_state, keep_firewall=keep_firewall
+                )
+                if not keep_firewall:
+                    self._restore_resolvers(teardown_state)
+            else:
+                self._teardown_leak_protection(teardown_state, keep_firewall=keep_firewall)
+        except VpnBackendError:
+            # The stop prompt was cancelled (or the batch failed): OpenVPN is
+            # still running and nothing about its protection is verified.
+            # Write exactly that, instead of leaving the pre-rollback state
+            # (which may still claim a verified kill switch) on disk.
+            alive = bool(pid and _pid_alive(pid))
+            result.update(
+                {
+                    "started": False,
+                    "running": alive,
+                    "pid": pid if alive else None,
+                    "error": reason,
+                    "warning": ROLLBACK_INCOMPLETE,
+                }
+            )
+            if not keep_firewall and not result.get("firewall_cleanup_pending"):
+                result["firewall"] = False
+            self.write_state(result)
+            raise
         if had_session:
             self._close_session("rollback", counters, detail=reason)
         for key in ("session_id", "session_started_at"):
@@ -2345,14 +2662,28 @@ class VpnBackend:
         result.update(
             {"running": False, "started": False, "pid": None, "error": reason}
         )
-        # A rolled-back tunnel reports no protection: the keys above describe
-        # what the failed attempt had, not what is in force now.
-        for key in ("firewall", "dns", "tunnel_if", "service", "dns_previous"):
-            result.pop(key, None)
+        if keep_firewall:
+            # The anchor and the in-tunnel resolvers are still in force, so
+            # the state keeps saying so; ``status`` repeats the warning.
+            for key in _PROTECTION_KEYS:
+                if teardown_state.get(key) is not None:
+                    result[key] = teardown_state[key]
+            result["warning"] = KILLSWITCH_ARMED_DOWN
+        else:
+            # A rolled-back tunnel reports no protection: the keys above
+            # describe what the failed attempt had, not what is in force now.
+            for key in _PROTECTION_KEYS:
+                result.pop(key, None)
         self.write_state(result)
         return result
 
-    def stop(self, timeout: float = STOP_TIMEOUT, *, reason: str = "stopped") -> bool:
+    def stop(
+        self,
+        timeout: float = STOP_TIMEOUT,
+        *,
+        reason: str = "stopped",
+        keep_firewall: bool = False,
+    ) -> bool:
         """Stop the tunnel: the management socket first, then the pid kill.
 
         Every return path takes the kill switch off first and repoints the
@@ -2360,14 +2691,26 @@ class VpnBackend:
         the host off: nothing is recorded as down until the teardown succeeded,
         which leaves a failed one armed for the next ``vpn stop`` to retry.
 
+        ``keep_firewall`` is the reconnect case (``rotate``, a switch, ``vpn
+        watch``): the anchor and the in-tunnel resolvers stay in force and in
+        ``vpn.state`` so the host is never open between the old tunnel and the
+        new one; the following start refreshes them.  Only a user ``vpn stop``
+        leaves it unset.
+
         ``reason`` ends the open history session ("stopped", "rotated",
         "switched", "watch-reconnect", ...); a tunnel that was already gone
         ends it as "lost" instead.
         """
         with self._lifecycle_lock():
-            return self._stop_locked(timeout, reason=reason)
+            return self._stop_locked(timeout, reason=reason, keep_firewall=keep_firewall)
 
-    def _stop_locked(self, timeout: float = STOP_TIMEOUT, *, reason: str = "stopped") -> bool:
+    def _stop_locked(
+        self,
+        timeout: float = STOP_TIMEOUT,
+        *,
+        reason: str = "stopped",
+        keep_firewall: bool = False,
+    ) -> bool:
         state = self.read_state()
         pid = self.read_pid()
         # Interface counters vanish with the utun device, so they are sampled
@@ -2395,24 +2738,27 @@ class VpnBackend:
                         f"Refusing to kill pid {pid}: it does not look like OpenVPN. "
                         f"Delete {self.pid_file} if the tunnel is already gone."
                     )
-                    self._teardown_leak_protection(state)
+                    self._teardown_leak_protection(state, keep_firewall=keep_firewall)
                     raise error
                 try:
                     privileged_helper.run_stop(
                         self.state_dir,
                         _current_user(),
                         pid=pid,
-                        remove_firewall=bool(self._leak_teardown_commands(state)),
+                        remove_firewall=(
+                            not keep_firewall and bool(self._leak_teardown_commands(state))
+                        ),
                     )
                 except privileged_helper.PrivilegedHelperError as exc:
                     raise VpnBackendError(str(exc)) from exc
                 self._wait_for_exit(pid, timeout)
-                self._restore_resolvers(state)
+                if not keep_firewall:
+                    self._restore_resolvers(state)
                 self._forget_pid()
-                self._record_stop(reason, counters)
+                self._record_stop(reason, counters, keep_protection=keep_firewall)
                 return True
-            self._teardown_leak_protection(state)
-            self._record_stop("lost")
+            self._teardown_leak_protection(state, keep_firewall=keep_firewall)
+            self._record_stop("lost", keep_protection=keep_firewall)
             return False
 
         status_out = []
@@ -2431,17 +2777,18 @@ class VpnBackend:
             # needed; a tunnel that is really gone stays untouched.
             respawned = self._respawned_pid(timeout)
             if respawned is not None:
-                self._stop_with_launchd(respawned, timeout, state)
-                self._restore_resolvers(state)
+                self._stop_with_launchd(respawned, timeout, state, keep_firewall=keep_firewall)
+                if not keep_firewall:
+                    self._restore_resolvers(state)
             else:
-                self._teardown_leak_protection(state)
+                self._teardown_leak_protection(state, keep_firewall=keep_firewall)
             self._forget_pid()
-            self._record_stop(reason, counters)
+            self._record_stop(reason, counters, keep_protection=keep_firewall)
             return True
 
         if not pid or not _pid_alive(pid):
-            self._teardown_leak_protection(state)
-            self._record_stop("lost")
+            self._teardown_leak_protection(state, keep_firewall=keep_firewall)
+            self._record_stop("lost", keep_protection=keep_firewall)
             return False
 
         if self.running_pid() is None:
@@ -2453,32 +2800,40 @@ class VpnBackend:
             # off before refusing, or a stale pid file costs the host its whole
             # internet.  If this teardown fails its error propagates instead,
             # leaving the state armed for the next attempt.
-            self._teardown_leak_protection(state)
+            self._teardown_leak_protection(state, keep_firewall=keep_firewall)
             raise error
 
-        self._stop_with_launchd(pid, timeout, state)
+        self._stop_with_launchd(pid, timeout, state, keep_firewall=keep_firewall)
         self._forget_pid()
-        self._restore_resolvers(state)
-        self._record_stop(reason, counters)
+        if not keep_firewall:
+            self._restore_resolvers(state)
+        self._record_stop(reason, counters, keep_protection=keep_firewall)
         return True
 
     def _stop_with_launchd(
-        self, pid: int, timeout: float, state: Optional[Dict[str, Any]] = None
+        self,
+        pid: int,
+        timeout: float,
+        state: Optional[Dict[str, Any]] = None,
+        *,
+        keep_firewall: bool = False,
     ) -> None:
         """Remove the launchd job, kill ``pid``, drop the kill switch, flush DNS.
 
         The leak teardown joins this batch so a stop stays one administrator
         prompt, and it is ordered after the kill so the tunnel is already gone
         when the anchor comes off.  ``_wait_for_exit`` then runs outside it:
-        the wait happens only once the privileged batch has returned.
+        the wait happens only once the privileged batch has returned.  With
+        ``keep_firewall`` the teardown step is left out of the batch.
         """
+        teardown = [] if keep_firewall else self._leak_teardown_commands(state or {})
         if self._helper_active():
             try:
                 privileged_helper.run_stop(
                     self.state_dir,
                     _current_user(),
                     pid=pid,
-                    remove_firewall=bool(self._leak_teardown_commands(state or {})),
+                    remove_firewall=bool(teardown),
                 )
             except privileged_helper.PrivilegedHelperError as exc:
                 raise VpnBackendError(str(exc)) from exc
@@ -2492,7 +2847,7 @@ class VpnBackend:
                     f"/bin/launchctl remove {LAUNCHD_LABEL} 2>/dev/null; exit 0",
                 ],
                 self._kill_command(pid),
-                *self._leak_teardown_commands(state or {}),
+                *teardown,
                 self._flush_dns_command(),
             ],
             "stopping OpenVPN",
@@ -2670,7 +3025,11 @@ class VpnBackend:
         return self._log_peer()
 
     def _record_stop(
-        self, reason: str = "stopped", counters: Optional[Tuple[int, int]] = None
+        self,
+        reason: str = "stopped",
+        counters: Optional[Tuple[int, int]] = None,
+        *,
+        keep_protection: bool = False,
     ) -> None:
         """Record the tunnel as down and drop every leak-protection key.
 
@@ -2678,6 +3037,10 @@ class VpnBackend:
         those keys behind would let ``vpn status`` report a kill switch that is
         not loaded and a resolver that is no longer configured.  ``stop_reason``
         and ``stopped_at`` let ``vpn watch`` tell a user's stop from its own.
+
+        With ``keep_protection`` (a reconnect's stop) the anchor and resolvers
+        are still in force, so their keys stay and the state carries
+        :data:`KILLSWITCH_ARMED_DOWN` until the next start clears it.
         """
         self._close_session(reason, counters)
         state = self.read_state()
@@ -2694,15 +3057,14 @@ class VpnBackend:
         )
         if bad_servers:
             state["bad_servers"] = bad_servers
-        for key in (
-            "firewall",
-            "dns",
-            "tunnel_if",
-            "service",
-            "dns_previous",
-            "session_id",
-            "session_started_at",
-        ):
+        dropped = ["session_id", "session_started_at"]
+        if keep_protection:
+            state["warning"] = KILLSWITCH_ARMED_DOWN
+        else:
+            dropped.extend(_PROTECTION_KEYS)
+            if state.get("warning") == KILLSWITCH_ARMED_DOWN:
+                state.pop("warning", None)
+        for key in dropped:
             state.pop(key, None)
         self.write_state(state)
 
@@ -2780,7 +3142,7 @@ class VpnBackend:
                 if auto and current_provider:
                     providers = [p for p in providers if p != current_provider] + [current_provider]
                 rotation = {"providers": providers, "relays": relays[-64:]}
-            self.stop(reason="rotated")
+            self.stop(reason="rotated", keep_firewall=self._keep_firewall(archived))
             return self.start(
                 index=0,
                 count=count,
@@ -2788,7 +3150,7 @@ class VpnBackend:
                 poll_interval=poll_interval,
                 _rotation=rotation,
             )
-        self.stop(reason="rotated")
+        self.stop(reason="rotated", keep_firewall=self._keep_firewall(archived))
         try:
             return self.start(
                 index=index_next,
@@ -2892,8 +3254,17 @@ class VpnBackend:
         # so a running tunnel reports them and a never-protected one prints
         # nothing.  ``firewall`` is copied whenever it was recorded, so a
         # ``--no-killswitch`` tunnel still says OFF rather than staying silent.
+        # Only the verified flag says ON: a removal that was cancelled leaves
+        # ``firewall_cleanup_pending`` instead, reported as unknown.
         if archived.get("firewall") is not None:
             result["firewall"] = bool(archived["firewall"])
+        if archived.get("firewall_cleanup_pending"):
+            result["firewall_cleanup_pending"] = True
+            result["warning"] = KILLSWITCH_UNKNOWN
+        elif pid is None and archived.get("firewall"):
+            # A reconnect kept the anchor across a tunnel that is still down:
+            # the host is blocked, deliberately, and the user must know why.
+            result["warning"] = KILLSWITCH_ARMED_DOWN
         if archived.get("dns"):
             result["dns"] = archived["dns"]
         if tunnel_if:

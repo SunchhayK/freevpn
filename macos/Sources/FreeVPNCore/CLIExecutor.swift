@@ -45,23 +45,52 @@ public enum CLIError: Error, LocalizedError, Equatable {
 }
 
 public enum CLIPathLocator {
-    /// The CLI shipped inside the app bundle; used when nothing else matches.
-    /// (No developer-machine absolute path: that would make the app run a
-    /// stranger's file on any Mac that happened to have it.)
-    public static func fallbackPath(bundleURL: URL) -> String {
+    /// True for `swift build`/`swift test` (debug) binaries, false for the
+    /// release bundle `build-app.sh` produces.
+    public static let isDeveloperBuild: Bool = {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }()
+
+    /// The CLI shipped inside the app bundle (`build-app.sh` copies `us-proxy`
+    /// and the `us_proxy` package into `Contents/Resources`).
+    public static func bundledPath(bundleURL: URL) -> String {
         bundleURL.appendingPathComponent("Contents/Resources/us-proxy").path
     }
 
-    /// Resolve the CLI. `US_PROXY_CLI` (set by `us-proxy-menu`) wins, then the
-    /// repo checkout is found by walking up from the bundle or executable.
-    /// The current directory is deliberately not searched: a shell launched
-    /// from a shared folder must not pick up a planted `us-proxy`.
+    /// Kept for callers that still spell it this way.
+    public static func fallbackPath(bundleURL: URL) -> String {
+        bundledPath(bundleURL: bundleURL)
+    }
+
+    /// Resolve the CLI the app will execute.
+    ///
+    /// The bundled copy always wins when it exists: a release app must never
+    /// run a `us-proxy` it finds elsewhere on disk, and must not let the
+    /// environment redirect it.  Developer builds (`swift run`, the test
+    /// target, `us-proxy-menu`) additionally honour `US_PROXY_CLI` and look
+    /// for the repo checkout by walking up from the bundle or executable.
+    /// The current directory is never searched.
     public static func resolveCLIPath(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         bundleURL: URL = Bundle.main.bundleURL,
         executablePath: String? = CommandLine.arguments.first,
+        developerBuild: Bool = isDeveloperBuild,
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> String {
+        let bundled = bundledPath(bundleURL: bundleURL)
+        if isExecutable(bundled) {
+            return bundled
+        }
+        guard developerBuild else {
+            // Release build without its bundled CLI: executing this path fails
+            // with a clear "not executable" error instead of picking a stray file.
+            return bundled
+        }
+
         if let envPath = environment["US_PROXY_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !envPath.isEmpty {
             return envPath
@@ -88,7 +117,7 @@ public enum CLIPathLocator {
             }
         }
 
-        return fallbackPath(bundleURL: bundleURL)
+        return bundled
     }
 }
 

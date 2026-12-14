@@ -789,8 +789,10 @@
 
   // ---------------------------------------------------------------- 1-tap phone shortcuts
 
-  // Same URLs as the manifest shortcuts; they reuse the token saved on this
+  // Same actions as the manifest shortcuts; they reuse the token saved on this
   // device, so they work from the Home Screen app, iOS Shortcuts or a bookmark.
+  // Action URLs carry this install's nonce (?n=), which is what lets them run
+  // without the confirmation any other link gets.
   const PHONE_SHORTCUTS = [
     ["sc.toggle", "/?action=toggle"],
     ["sc.connectUs", "/?action=connect&country=US"],
@@ -803,7 +805,8 @@
     const list = $("shortcutUrlList");
     list.innerHTML = "";
     PHONE_SHORTCUTS.forEach(([key, path]) => {
-      const url = window.location.origin + path;
+      const signed = path.includes("?action=") ? path + "&n=" + encodeURIComponent(A.shortcutNonce()) : path;
+      const url = window.location.origin + signed;
       const li = el("li", "shortcut-url");
       const main = el("div", "item-main");
       main.append(el("div", "item-title", t(key)), el("div", "item-sub mono", url));
@@ -814,10 +817,66 @@
     });
   }
 
+  // ---------------------------------------------------------------- gateway access
+
+  // The paired token is the gateway's admin credential. "Forget" drops it (and
+  // what this device cached about the gateway); "Rotate" replaces it on the
+  // gateway, so every other paired device must pair again.
+  const GATEWAY_KEYS = ["freevpn_token", "freevpn_phone_linked", "freevpn_tunnel_origin", "freevpn_favs_synced",
+                        "freevpn_shortcut_nonce"];
+
+  function setAccessStatus(msg, isError = false) {
+    const out = $("accessStatus");
+    out.textContent = msg || "";
+    out.classList.toggle("error", Boolean(isError));
+  }
+
+  function forgetGateway() {
+    if (!window.confirm(t("access.forgetConfirm"))) return;
+    GATEWAY_KEYS.forEach((key) => A.writeStore(key, ""));
+    A.state.token = "";
+    A.state.phoneEverLinked = false;
+    window.location.replace("/");
+  }
+
+  async function rotateToken() {
+    if (!A.state.token) {
+      setAccessStatus(t("access.noToken"), true);
+      return;
+    }
+    if (!window.confirm(t("access.rotateConfirm"))) return;
+    const btn = $("rotateTokenBtn");
+    btn.disabled = true;
+    setAccessStatus("");
+    try {
+      const res = await post("/api/token/rotate", {});
+      if (res === null) throw new Error(t("err.unavailable"));
+      if (!res.ok || !res.token) throw new Error(res.error || t("err.unavailable"));
+      A.state.token = res.token;
+      A.writeStore("freevpn_token", res.token);
+      setAccessStatus(t("access.rotated"));
+      A.announce(t("access.rotated"));
+    } catch (err) {
+      if (!isUnauthorized(err)) setAccessStatus(err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $("forgetGatewayBtn").onclick = forgetGateway;
+  $("rotateTokenBtn").onclick = rotateToken;
+
+  function renderAccess() {
+    const paired = Boolean(A.state.token);
+    $("rotateTokenBtn").hidden = !paired;
+    $("forgetGatewayBtn").hidden = !paired;
+    setAccessStatus(paired ? "" : t("access.open"));
+  }
+
   function openSettings() {
     syncThemeRadios();
     fillLanguages();
     renderShortcuts();
+    renderAccess();
     A.openSheet("settingsSheet");
     loadSchedule();
     loadVersion();

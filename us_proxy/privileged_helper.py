@@ -49,7 +49,7 @@ __all__ = [
 ]
 
 HELPER_PATH = "/usr/local/libexec/us-proxy-helper"
-HELPER_VERSION = "4"
+HELPER_VERSION = "5"
 SUDOERS_PATH = "/etc/sudoers.d/us-proxy"
 RUNTIME_DIR = "/var/run/us-proxy"
 LAUNCHD_LABEL = "com.usproxy.vpn"
@@ -473,7 +473,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
     runtime_creds = RUNTIME_DIR / "creds"
     err_file = RUNTIME_DIR / "start.err"
 
-    lines = sanitized.splitlines()
+    # The pushed-option guards are re-asserted here, first in the file (a
+    # pull-filter's first match wins), so a profile edited on disk cannot
+    # drop them or override them with a later ``pull-filter accept``.
+    lines = harden_ovpn_lines(sanitized.splitlines())
     lines.append(f"management {{_quote_ovpn_arg(socket_file)}} unix")
     if args.auth:
         creds_src = state_dir / "creds"
@@ -502,18 +505,21 @@ def _cmd_start(args: argparse.Namespace) -> int:
         except FileNotFoundError:
             pass
 
+    # OpenVPN applies options in order and the last one wins, so the
+    # script-security clamp has to FOLLOW --config: a ``script-security 2``
+    # smuggled into the profile must not be able to override it.
     openvpn_cmd = [
         openvpn_bin,
         "--daemon",
         "us-proxy-vpn",
-        "--script-security",
-        "1",
         "--writepid",
         str(pid_file),
         "--log-append",
         str(log_file),
         "--config",
         str(runtime_profile),
+        "--script-security",
+        "1",
     ]
     if args.auth:
         openvpn_cmd.extend(["--auth-user-pass", str(runtime_creds)])
@@ -579,6 +585,13 @@ def _cmd_start(args: argparse.Namespace) -> int:
             existing.append(str(target))
     if existing:
         _run([CHOWN, f"{{pw.pw_uid}}:{{pw.pw_gid}}", *existing])
+    # OpenVPN binds the management socket with umask(0): owner-only, or any
+    # local account could signal or query the root OpenVPN process.
+    if str(socket_file) in existing:
+        try:
+            os.chmod(str(socket_file), 0o600)
+        except OSError:
+            pass
 
     _flush_dns()
     return 0

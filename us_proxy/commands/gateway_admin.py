@@ -4,7 +4,8 @@ Talks to the gateway web app (``us-proxy gateway`` / Docker) with the same
 bearer token as the phone PWA, so devices, session history, data usage,
 schedules and favorites can be managed from a terminal::
 
-    us-proxy gateway-admin --url http://nas:8787 --token SECRET devices list
+    export FREEVPN_URL=http://nas:8787 FREEVPN_TOKEN=...   # or --token-file ~/.freevpn-token
+    us-proxy gateway-admin devices list
     us-proxy gateway-admin status
     us-proxy gateway-admin connect -c KH             # Home Server exit (Cambodia)
     us-proxy gateway-admin connect --provider home
@@ -14,8 +15,10 @@ schedules and favorites can be managed from a terminal::
     us-proxy gateway-admin schedule set --auto-rotate 60 --quiet 23:00-07:00
     us-proxy gateway-admin pair --origin https://vpn.example.com
 
-``--url`` defaults to ``$FREEVPN_URL`` (else ``http://127.0.0.1:8787``) and
-``--token`` to ``$FREEVPN_TOKEN``.
+``--url`` defaults to ``$FREEVPN_URL`` (else ``http://127.0.0.1:8787``). The
+token comes from ``--token-file PATH`` (a 0600 file holding just the token),
+else ``$FREEVPN_TOKEN``; ``--token SECRET`` works too but shows the secret to
+every local user via ``ps`` and your shell history, so it warns.
 """
 
 from __future__ import annotations
@@ -24,10 +27,12 @@ import argparse
 import http.client
 import json
 import os
+import stat
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 __all__ = ["register", "GatewayAdminError", "api_request"]
@@ -426,9 +431,46 @@ def _pair(args: argparse.Namespace) -> Any:
 # -- argparse ----------------------------------------------------------------
 
 
+def _read_token_file(path: str) -> str:
+    """The token in ``path`` (first non-comment line); refused when others can read it."""
+    target = Path(path).expanduser()
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+        text = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise GatewayAdminError(f"cannot read token file {target}: {exc}") from None
+    if mode & 0o077:
+        raise GatewayAdminError(
+            f"token file {target} is readable by other users (mode {mode:04o}); run: chmod 600 {target}"
+        )
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            return line
+    raise GatewayAdminError(f"token file {target} is empty")
+
+
+def _resolve_token(args: argparse.Namespace) -> str:
+    """--token-file, else --token (warned: visible in ps / history), else $FREEVPN_TOKEN."""
+    token_file = getattr(args, "token_file", None)
+    if token_file:
+        return _read_token_file(token_file)
+    token = getattr(args, "token", None)
+    if token is not None:
+        if token:
+            print(
+                "gateway-admin: warning: --token puts the admin token in the process list (ps) "
+                "and shell history; prefer --token-file or the FREEVPN_TOKEN environment variable",
+                file=sys.stderr,
+            )
+        return token
+    return os.environ.get("FREEVPN_TOKEN", "")
+
+
 def _run(handler: Any) -> Any:
     def _wrapped(args: argparse.Namespace) -> int:
         try:
+            args.token = _resolve_token(args)
             handler(args)
         except GatewayAdminError as exc:
             print(f"gateway-admin: {exc}", file=sys.stderr)
@@ -459,8 +501,14 @@ def register(subparsers: "argparse._SubParsersAction") -> None:
     )
     admin.add_argument(
         "--token",
-        default=os.environ.get("FREEVPN_TOKEN", ""),
-        help="API bearer token (default: $FREEVPN_TOKEN)",
+        default=None,
+        help="API bearer token (default: $FREEVPN_TOKEN); visible in ps, prefer --token-file",
+    )
+    admin.add_argument(
+        "--token-file",
+        default="",
+        metavar="PATH",
+        help="read the bearer token from this file (must be mode 0600)",
     )
     admin.add_argument("--json", action="store_true", help="print raw JSON responses")
     admin.set_defaults(func=_need_sub(admin))

@@ -1,9 +1,12 @@
 """Gateway hardening regressions: INPUT filtering, private-destination rejects,
-fail-closed restarts, pushed-option filters and the compose defaults."""
+atomic fail-closed firewall refreshes, stale pid files, pushed-route refusal,
+closed automatic dials, the relay notifier secret and the compose defaults."""
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,21 +14,18 @@ from unittest import mock
 
 from us_proxy import linux_gateway, vpn_providers
 
-from tests.test_linux_gateway import FakeRunner, chain_rules, make_gateway, make_server
-
-try:
-    import yaml  # type: ignore
-except ImportError:  # pragma: no cover - PyYAML is optional for the suite
-    yaml = None
+from tests.test_linux_gateway import FakeRunner, chain_rules, make_gateway, make_server, restore_commits
 
 REPO = Path(__file__).resolve().parent.parent
 MARK = ["-m", "mark", "--mark", "0x100/0x100"]
 WG_ETH_ACCEPT = ["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"]
 OUT_ETH_ACCEPT = ["iptables", "-A", "FREEVPN_OUT", *MARK, "-o", "eth0", "-j", "ACCEPT"]
+OUT_REJECT = ["iptables", "-A", "FREEVPN_OUT", *MARK, "-j", "REJECT", "--reject-with", "icmp-net-prohibited"]
+OUT_TUN_ACCEPT = ["iptables", "-A", "FREEVPN_OUT", *MARK, "-o", "tun0", "-j", "ACCEPT"]
 
 
-def input_rules(commands, tool, chain):
-    return [c for c in commands if c[0] == tool and c[1] == "-A" and c[2] == chain]
+def input_rules(runner, tool, chain, *, last=False):
+    return [r for r in chain_rules(runner, chain, last=last) if r[0] == tool]
 
 
 def expected_input_rules(tool, chain, port="8787"):
@@ -39,11 +39,52 @@ def expected_input_rules(tool, chain, port="8787"):
     return rules
 
 
+def restore_texts(runner, tool):
+    return [text for binary, text in runner.restores if binary == f"{tool}-restore"]
+
+
 def connect_us(gw):
     with mock.patch.object(
         vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "198.51.100.10")], {})
     ), mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
         return gw.connect(country="US", timeout=5.0)
+
+
+#: What subprocess.run raises when fork() hits pids_limit.
+FORK_EAGAIN = BlockingIOError(11, "Resource temporarily unavailable")
+
+
+class FailingRunner(FakeRunner):
+    """FakeRunner whose matching commands fail: raise ``fail_with`` or exit with it."""
+
+    def __init__(self, pid_file, *, fail_match, fail_with=None, once=True):
+        super().__init__(pid_file)
+        self.fail_match = fail_match
+        self.fail_with = FORK_EAGAIN if fail_with is None else fail_with
+        self.once = once
+        self.failed: list[list[str]] = []
+
+    def __call__(self, argv, *, input_text=None, timeout=15.0):
+        cmd = [str(x) for x in argv]
+        if self.fail_match is not None and self.fail_match(cmd):
+            self.failed.append(cmd)
+            self.commands.append(cmd)
+            if cmd[0].endswith("-restore"):
+                self.restores.append((cmd[0], input_text or ""))
+            if self.once:
+                self.fail_match = None
+            if isinstance(self.fail_with, BaseException):
+                raise self.fail_with
+            return subprocess.CompletedProcess(cmd, int(self.fail_with), "", "iptables: fork failed")
+        return super().__call__(argv, input_text=input_text, timeout=timeout)
+
+
+def make_failing_gateway(tmp, **kwargs):
+    runner = FailingRunner(Path(tmp) / "openvpn" / "openvpn.pid", **kwargs)
+    gw = linux_gateway.LinuxVpnGateway(data_dir=tmp, runner=runner, geo_lookup=lambda **kw: linux_gateway.geo.GeoInfo(
+        ip="198.51.100.10", country="United States", country_code="US", city="NYC"
+    ))
+    return gw, runner
 
 
 class InputChainTests(unittest.TestCase):
@@ -52,33 +93,55 @@ class InputChainTests(unittest.TestCase):
             gw, runner = make_gateway(tmp)
             gw.bootstrap()
             for tool, chain in (("iptables", "FREEVPN_IN"), ("ip6tables", "FREEVPN_IN6")):
-                self.assertIn([tool, "-N", chain], runner.commands)
-                self.assertIn([tool, "-D", "INPUT", "-j", chain], runner.commands)
-                self.assertIn([tool, "-I", "INPUT", "1", "-j", chain], runner.commands)
-                self.assertIn([tool, "-F", chain], runner.commands)
-                self.assertEqual(input_rules(runner.commands, tool, chain), expected_input_rules(tool, chain))
+                # Existence is probed, then one restore commit creates/flushes the
+                # chain, refills it and puts the jump first; no piecemeal commands.
+                self.assertIn([tool, "-C", "INPUT", "-j", chain], runner.commands)
+                self.assertNotIn([tool, "-N", chain], runner.commands)
+                self.assertNotIn([tool, "-F", chain], runner.commands)
+                text = restore_texts(runner, tool)[-1]
+                self.assertTrue(text.startswith("*filter\n"))
+                self.assertTrue(text.endswith("COMMIT\n"))
+                self.assertIn(f":{chain} - [0:0]\n", text)
+                self.assertIn(f"-F {chain}\n", text)
+                self.assertIn(f"-D INPUT -j {chain}\n-I INPUT 1 -j {chain}\n", text)
+                self.assertEqual(input_rules(runner, tool, chain), expected_input_rules(tool, chain))
             # eth0 and lo are never mentioned in the INPUT chains, and INPUT's policy is untouched.
-            for rule in input_rules(runner.commands, "iptables", "FREEVPN_IN"):
+            for rule in input_rules(runner, "iptables", "FREEVPN_IN"):
                 self.assertNotIn("eth0", rule)
                 self.assertNotIn("lo", rule)
             self.assertNotIn(["iptables", "-P", "INPUT", "DROP"], runner.commands)
+            self.assertFalse([c for c in runner.commands if c[1:3] == ["-P", "INPUT"]])
+
+    def test_first_boot_only_inserts_the_jump(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(
+                tmp, fail_match=lambda c: c[1] == "-C" and c[0] == "iptables", fail_with=1, once=False
+            )
+            gw.bootstrap()
+            text = restore_texts(runner, "iptables")[-1]
+            self.assertNotIn("-D INPUT", text)
+            self.assertNotIn("-D OUTPUT", text)
+            self.assertIn("-I INPUT 1 -j FREEVPN_IN\n", text)
+            self.assertIn("-I OUTPUT 1 -j FREEVPN_OUT\n", text)
+            self.assertEqual(gw.status()["firewall_error"], "")
 
     def test_web_port_is_the_configured_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             gw, runner = make_gateway(tmp, web_port=9000)
             gw.bootstrap()
             self.assertEqual(
-                input_rules(runner.commands, "iptables", "FREEVPN_IN"),
+                input_rules(runner, "iptables", "FREEVPN_IN"),
                 expected_input_rules("iptables", "FREEVPN_IN", port="9000"),
             )
 
-    def test_rebuilt_on_every_firewall_refresh(self):
+    def test_rebuilt_atomically_on_every_firewall_refresh(self):
         with tempfile.TemporaryDirectory() as tmp:
             gw, runner = make_gateway(tmp)
             gw.bootstrap()
             self.assertTrue(connect_us(gw)["running"])
             for transition in ("connect", "disconnect", "killswitch"):
                 runner.commands.clear()
+                runner.restores.clear()
                 if transition == "disconnect":
                     with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                         gw.disconnect()
@@ -86,16 +149,20 @@ class InputChainTests(unittest.TestCase):
                     with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                         gw.set_killswitch(False)
                 else:
-                    runner.commands.clear()
                     gw._apply_firewall(vpn_running=True)
-                self.assertIn(["iptables", "-F", "FREEVPN_IN"], runner.commands, transition)
+                self.assertEqual(len(restore_texts(runner, "iptables")), 1, transition)
+                self.assertEqual(len(restore_texts(runner, "ip6tables")), 1, transition)
+                # Both chains ride in the same commit, so neither is ever empty.
+                text = restore_texts(runner, "iptables")[0]
+                self.assertLess(text.index("-F FREEVPN_IN\n"), text.index("COMMIT"))
+                self.assertLess(text.index("-F FREEVPN_OUT\n"), text.index("COMMIT"))
                 self.assertEqual(
-                    input_rules(runner.commands, "iptables", "FREEVPN_IN"),
+                    input_rules(runner, "iptables", "FREEVPN_IN"),
                     expected_input_rules("iptables", "FREEVPN_IN"),
                     transition,
                 )
                 self.assertEqual(
-                    input_rules(runner.commands, "ip6tables", "FREEVPN_IN6"),
+                    input_rules(runner, "ip6tables", "FREEVPN_IN6"),
                     expected_input_rules("ip6tables", "FREEVPN_IN6"),
                     transition,
                 )
@@ -103,6 +170,9 @@ class InputChainTests(unittest.TestCase):
 
 class MarkedTrafficPrivateDestinationTests(unittest.TestCase):
     REJECTS = [
+        ["iptables", "-A", "FREEVPN_OUT", *MARK, "-o", "lo", "-j", "REJECT", "--reject-with", "icmp-net-prohibited"],
+        ["iptables", "-A", "FREEVPN_OUT", *MARK, "-d", "172.20.0.2/32", "-j", "REJECT", "--reject-with", "icmp-net-prohibited"],
+    ] + [
         ["iptables", "-A", "FREEVPN_OUT", *MARK, "-d", cidr, "-j", "REJECT", "--reject-with", "icmp-net-prohibited"]
         for cidr in (
             "127.0.0.0/8",
@@ -115,38 +185,112 @@ class MarkedTrafficPrivateDestinationTests(unittest.TestCase):
         )
     ]
 
-    def test_rejects_precede_every_accept_in_passthrough_and_armed_states(self):
+    def test_rejects_precede_every_accept_and_the_chain_ends_closed_in_both_states(self):
         with tempfile.TemporaryDirectory() as tmp:
             gw, runner = make_gateway(tmp)
             gw.bootstrap()  # idle: passthrough
-            out4 = chain_rules(runner.commands, "FREEVPN_OUT")
+            out4 = chain_rules(runner, "FREEVPN_OUT", last=True)
             self.assertEqual(out4[: len(self.REJECTS)], self.REJECTS)
-            self.assertEqual(
-                out4[len(self.REJECTS):],
-                [["iptables", "-A", "FREEVPN_OUT", *MARK, "-o", "tun0", "-j", "ACCEPT"], OUT_ETH_ACCEPT],
-            )
-            self.assertFalse([c for c in out4 if "lo" in c])
+            self.assertEqual(out4[len(self.REJECTS):], [OUT_TUN_ACCEPT, OUT_ETH_ACCEPT, OUT_REJECT])
+            self.assertFalse([c for c in out4 if "lo" in c and c[-1] == "ACCEPT"])
 
-            runner.commands.clear()
+            runner.restores.clear()
             self.assertTrue(connect_us(gw)["running"])  # armed: no eth0
-            out4 = chain_rules(runner.commands, "FREEVPN_OUT")[-(len(self.REJECTS) + 2):]
+            out4 = chain_rules(runner, "FREEVPN_OUT", last=True)
             self.assertEqual(out4[: len(self.REJECTS)], self.REJECTS)
-            self.assertEqual(
-                out4[len(self.REJECTS):],
-                [
-                    ["iptables", "-A", "FREEVPN_OUT", *MARK, "-o", "tun0", "-j", "ACCEPT"],
-                    ["iptables", "-A", "FREEVPN_OUT", *MARK, "-j", "REJECT", "--reject-with", "icmp-net-prohibited"],
-                ],
-            )
+            self.assertEqual(out4[len(self.REJECTS):], [OUT_TUN_ACCEPT, OUT_REJECT])
             # connect() refreshes the firewall before dialing and once verified.
             self.assertEqual(
-                chain_rules(runner.commands, "FREEVPN_OUT6"),
+                chain_rules(runner, "FREEVPN_OUT6"),
                 [["ip6tables", "-A", "FREEVPN_OUT6", *MARK, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"]] * 2,
             )
 
     def test_wireguard_subnet_constant_is_in_the_reject_list(self):
         self.assertIn(linux_gateway.WG_SUBNET, linux_gateway.TUNNEL_PRIVATE_V4)
         self.assertEqual(linux_gateway.TUNNEL_PRIVATE_V4[0], "127.0.0.0/8")
+
+
+class FirewallFailClosedTests(unittest.TestCase):
+    """A refresh that dies half way never leaves an open chain behind."""
+
+    def _after_failure(self, runner):
+        idx = runner.commands.index(runner.failed[0])
+        return runner.commands[idx + 1:]
+
+    def test_fork_failure_mid_refresh_installs_the_closed_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(
+                tmp, fail_match=lambda c: c[:4] == ["iptables", "-A", "FORWARD", "-i"]
+            )
+            gw.bootstrap()  # idle with kill switch on: would be passthrough
+            after = self._after_failure(runner)
+            # The fallback drops all forwarding and reinstalls both chains closed.
+            self.assertEqual(after[:2], [["iptables", "-P", "FORWARD", "DROP"], ["iptables", "-F", "FORWARD"]])
+            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+            closed = chain_rules(runner, "FREEVPN_OUT", last=True)
+            self.assertNotIn(OUT_ETH_ACCEPT, closed)
+            self.assertEqual(closed[-2:], [OUT_TUN_ACCEPT, OUT_REJECT])
+            self.assertEqual(
+                input_rules(runner, "iptables", "FREEVPN_IN", last=True),
+                expected_input_rules("iptables", "FREEVPN_IN"),
+            )
+            st = gw.status()
+            self.assertIn("firewall refresh failed", st["firewall_error"])
+            self.assertIn("Resource temporarily unavailable", st["firewall_error"])
+            self.assertIn("closed rules installed", st["firewall_error"])
+
+            # The watchdog retries the refresh once the runner works again and
+            # the intended (passthrough) rules come back.
+            runner.commands.clear()
+            self.assertNotEqual(gw._watchdog_tick(), "firewall_retry")
+            self.assertEqual(gw.status()["firewall_error"], "")
+            self.assertIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertIn(OUT_ETH_ACCEPT, chain_rules(runner, "FREEVPN_OUT", last=True))
+
+    def test_restore_exit_code_counts_as_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(
+                tmp, fail_match=lambda c: c[0] == "iptables-restore", fail_with=2
+            )
+            gw.bootstrap()
+            self.assertIn("iptables-restore --noflush exited 2", gw.status()["firewall_error"])
+            # Two commits: the failed passthrough one and the closed fallback.
+            commits = restore_commits(runner, "iptables")
+            self.assertEqual(len(commits), 2)
+            self.assertNotIn(OUT_ETH_ACCEPT, commits[-1])
+            self.assertIn(OUT_REJECT, commits[-1])
+
+    def test_total_failure_is_reported_and_retried_not_raised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(tmp, fail_match=lambda c: c[0].startswith("iptables"), once=False)
+            gw.bootstrap()  # must not raise
+            err = gw.status()["firewall_error"]
+            self.assertIn("firewall refresh failed", err)
+            self.assertIn("installing the closed rules failed too", err)
+            self.assertEqual(gw._watchdog_tick(), "firewall_retry")
+            runner.fail_match = None
+            self.assertNotEqual(gw._watchdog_tick(), "firewall_retry")
+            self.assertEqual(gw.status()["firewall_error"], "")
+
+    def test_ip6tables_failure_is_logged_not_fatal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(tmp, fail_match=lambda c: c[0].startswith("ip6tables"), once=False)
+            with mock.patch("builtins.print") as printed:
+                gw.bootstrap()
+            self.assertEqual(gw.status()["firewall_error"], "")
+            self.assertIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertTrue(any("IPv6 rules not refreshed" in str(c) for c in printed.call_args_list))
+
+    def test_connect_does_not_get_stuck_connecting_when_a_refresh_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_failing_gateway(tmp, fail_match=lambda c: False)
+            gw.bootstrap()
+            runner.fail_match = lambda c: c[0] == "iptables-restore"
+            with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})):
+                st = gw.connect(country="US")
+            self.assertFalse(st["connecting"])
+            self.assertIn("firewall refresh failed", st["firewall_error"])
+            self.assertEqual(gw._watchdog_tick(), "idle")  # retry succeeded first
 
 
 class SingboxServerRouteTests(unittest.TestCase):
@@ -220,7 +364,7 @@ class FailClosedRestartTests(unittest.TestCase):
             gw2, runner2 = self._restart(tmp)
             self.assertEqual(gw2._resume_country, "US")
             # OpenVPN is gone with the old container: alive only once re-launched.
-            alive = lambda pid: any(c[0].endswith("openvpn") for c in runner2.commands)  # noqa: E731
+            alive = lambda pid, **kw: any(c[0].endswith("openvpn") for c in runner2.commands)  # noqa: E731
             with mock.patch.object(
                 vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "198.51.100.10")], {})
             ), mock.patch.object(linux_gateway, "_pid_alive", side_effect=alive):
@@ -235,11 +379,8 @@ class FailClosedRestartTests(unittest.TestCase):
             # At no point between boot and the verified reconnect was wg0 -> eth0
             # (or marked traffic on eth0) allowed.
             self.assertNotIn(WG_ETH_ACCEPT, runner2.commands)
-            self.assertNotIn(OUT_ETH_ACCEPT, runner2.commands)
-            self.assertIn(
-                ["iptables", "-A", "FREEVPN_OUT", *MARK, "-j", "REJECT", "--reject-with", "icmp-net-prohibited"],
-                runner2.commands,
-            )
+            self.assertNotIn(OUT_ETH_ACCEPT, chain_rules(runner2, "FREEVPN_OUT"))
+            self.assertIn(OUT_REJECT, chain_rules(runner2, "FREEVPN_OUT"))
             self.assertFalse(gw2._user_disconnected)
             self.assertIsNone(gw2._resume_country)
 
@@ -297,12 +438,82 @@ class FailClosedRestartTests(unittest.TestCase):
             self.assertNotIn(WG_ETH_ACCEPT, runner2.commands)
 
 
+class StalePidTests(unittest.TestCase):
+    """A pid file from the previous container never passes for OpenVPN."""
+
+    def _proc(self, tmp, pid, comm, argv0="/usr/sbin/openvpn"):
+        proc = Path(tmp) / "proc" / str(pid)
+        proc.mkdir(parents=True, exist_ok=True)
+        (proc / "comm").write_text(comm + "\n", encoding="utf-8")
+        (proc / "cmdline").write_bytes(argv0.encode() + b"\0--daemon\0")
+        return Path(tmp) / "proc"
+
+    def test_pid_alive_checks_comm_then_cmdline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._proc(tmp, 57, "tailscaled", argv0="/usr/local/bin/tailscaled")
+            self._proc(tmp, 58, "openvpn")
+            self._proc(tmp, 59, "sh", argv0="/usr/sbin/openvpn")  # comm truncated/renamed: cmdline decides
+            with mock.patch.object(linux_gateway, "PROC_ROOT", proc), mock.patch.object(os, "kill", return_value=None):
+                self.assertFalse(linux_gateway._pid_alive(57, comm="openvpn"))
+                self.assertTrue(linux_gateway._pid_alive(58, comm="openvpn"))
+                self.assertTrue(linux_gateway._pid_alive(59, comm="openvpn"))
+                self.assertFalse(linux_gateway._pid_alive(60, comm="openvpn"))  # gone between kill and read
+                self.assertTrue(linux_gateway._pid_alive(57))  # no comm: plain liveness as before
+            # Without /proc (macOS) the identity check is skipped, not failed.
+            with mock.patch.object(linux_gateway, "PROC_ROOT", Path(tmp) / "nope"), \
+                    mock.patch.object(os, "kill", return_value=None):
+                self.assertTrue(linux_gateway._pid_alive(57, comm="openvpn"))
+            with mock.patch.object(os, "kill", side_effect=ProcessLookupError):
+                self.assertFalse(linux_gateway._pid_alive(57, comm="openvpn"))
+
+    def test_bootstrap_unlinks_a_reused_pid_and_never_signals_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._proc(tmp, 57, "tailscaled", argv0="/usr/local/bin/tailscaled")
+            gw, runner = make_gateway(tmp)
+            gw.pid_file.parent.mkdir(parents=True, exist_ok=True)
+            gw.pid_file.write_text("57\n", encoding="utf-8")
+            with mock.patch.object(linux_gateway, "PROC_ROOT", proc), \
+                    mock.patch.object(os, "kill", return_value=None) as kill:
+                self.assertFalse(gw._is_openvpn_running())
+                st = gw.bootstrap()
+                self.assertFalse(gw.pid_file.exists())
+                self.assertFalse(st["running"])
+                # Idle at boot: the closed firewall for a "running" tunnel was not installed.
+                self.assertIn(WG_ETH_ACCEPT, runner.commands)
+                # A connect's cleanup must not SIGTERM/SIGKILL whatever owns pid 57 now.
+                gw.pid_file.write_text("57\n", encoding="utf-8")
+                gw._stop_openvpn_process()
+                self.assertFalse(gw.pid_file.exists())
+            for call in kill.call_args_list:
+                self.assertEqual(call.args[1], 0, call)
+
+    def test_bootstrap_keeps_a_pid_that_is_really_openvpn(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = self._proc(tmp, 58, "openvpn")
+            gw, runner = make_gateway(tmp)
+            gw.pid_file.parent.mkdir(parents=True, exist_ok=True)
+            gw.pid_file.write_text("58\n", encoding="utf-8")
+            with mock.patch.object(linux_gateway, "PROC_ROOT", proc), mock.patch.object(os, "kill", return_value=None):
+                gw.bootstrap()
+                self.assertTrue(gw.pid_file.exists())
+                self.assertTrue(gw._is_openvpn_running())
+            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+
+
 class PullFilterTests(unittest.TestCase):
-    def test_profile_ignores_dangerous_pushed_options(self):
+    def test_profile_refuses_every_pushed_route_and_dangerous_options(self):
         with tempfile.TemporaryDirectory() as tmp:
             gw, _ = make_gateway(tmp)
             gw._build_profile([make_server("riseup", "198.51.100.10")])
             lines = gw.profile_file.read_text("utf-8").splitlines()
+            # route-nopull drops every pushed route/redirect-gateway (a prefix
+            # filter is a raw strncmp that "route  10." or "route 012." slips
+            # past); the gateway installs its own default via tun0.
+            self.assertIn("route-nopull", lines)
+            self.assertIn("redirect-gateway def1", lines)
+            self.assertLess(lines.index("route-nopull"), lines.index("redirect-gateway def1"))
+            self.assertFalse([ln for ln in lines if ln.startswith('pull-filter ignore "route ')])
+            self.assertFalse([o for o in linux_gateway.PULL_FILTER_IGNORES if o.startswith("route ")])
             for option in (
                 "dhcp-option",
                 "route-ipv6",
@@ -310,20 +521,18 @@ class PullFilterTests(unittest.TestCase):
                 "tun-ipv6",
                 "setenv",
                 "block-outside-dns",
-                "route 10.66.66.",
-                "route 10.",
-                "route 172.",
-                "route 192.168.",
-                "route 127.",
-                "route 169.254.",
             ):
                 self.assertIn(f'pull-filter ignore "{option}"', lines, option)
             self.assertNotIn('pull-filter ignore "dhcp-option DNS"', lines)
             self.assertNotIn('pull-filter ignore "redirect-gateway"', lines)
             self.assertNotIn('pull-filter ignore "route-gateway"', lines)
-            # The volunteer (auth) profile carries the same filters.
+            self.assertNotIn("allow-pull-fqdn", lines)
+            self.assertNotIn("route-noexec", lines)
+            # The volunteer (auth) profile carries the same routing policy.
             gw._build_profile([make_server("vpngate", "203.0.113.5")])
             volunteer = gw.profile_file.read_text("utf-8").splitlines()
+            self.assertIn("route-nopull", volunteer)
+            self.assertIn("redirect-gateway def1", volunteer)
             self.assertTrue(all(f'pull-filter ignore "{o}"' in volunteer for o in linux_gateway.PULL_FILTER_IGNORES))
 
     def test_openvpn_still_runs_as_root_with_script_security_1(self):
@@ -338,6 +547,231 @@ class PullFilterTests(unittest.TestCase):
             self.assertNotIn("--user", argv)
             self.assertIn("--script-security", argv)
             self.assertEqual(argv[argv.index("--script-security") + 1], "1")
+
+
+class ProfileHostValidationTests(unittest.TestCase):
+    """Provider ip/hostname fields never reach a ``remote`` line unchecked."""
+
+    EVIL_HOST = "relay.example.net\nscript-security 2\nup /tmp/pwn.sh\n#"
+    EVIL_IP = "1.2.3.4 1194 udp\nscript-security 2\nup /tmp/pwn.sh\n#"
+
+    def test_relay_with_injected_hostname_or_ip_is_skipped(self):
+        bad_host = make_server("riseup", "", sid="riseup:bad-host")
+        bad_host.hostname = self.EVIL_HOST
+        bad_ip = make_server("riseup", self.EVIL_IP, sid="riseup:bad-ip")
+        bad_ip.hostname = "fine.example.net"
+        spaced = make_server("riseup", " 198.51.100.7", sid="riseup:spaced")
+        good = make_server("riseup", "198.51.100.10")
+        named = make_server("riseup", "", sid="riseup:named")
+        named.hostname = "us1.riseup.net"
+        with mock.patch("builtins.print") as printed:
+            primary, _blocks, _cfg, remotes = linux_gateway.LinuxVpnGateway._collect_profile_parts(
+                [bad_host, bad_ip, spaced, good, named], max_remotes=6
+            )
+        self.assertIs(primary, good)
+        self.assertEqual(remotes, [("198.51.100.10", 1194, "udp"), ("us1.riseup.net", 1194, "udp")])
+        reasons = " ".join(str(c) for c in printed.call_args_list)
+        self.assertIn("riseup:bad-host", reasons)
+        self.assertIn("riseup:bad-ip", reasons)
+        self.assertIn("riseup:spaced", reasons)
+
+    def test_profile_never_contains_injected_directives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            evil = make_server("riseup", self.EVIL_IP)
+            evil.hostname = self.EVIL_HOST
+            with mock.patch("builtins.print"):
+                with self.assertRaises(linux_gateway.LinuxGatewayError):
+                    gw._build_profile([evil])
+                gw._build_profile([evil, make_server("riseup", "198.51.100.10")])
+            text = gw.profile_file.read_text("utf-8")
+            self.assertNotIn("script-security", text)
+            self.assertNotIn("/tmp/pwn.sh", text)
+            self.assertEqual([ln for ln in text.splitlines() if ln.startswith("remote ")], ["remote 198.51.100.10 1194 udp"])
+
+    def test_hostname_regex_is_strict(self):
+        ok = ("a", "us1.riseup.net", "vpn-1.example.org", "203.0.113.5")
+        bad = ("", "-bad.example", "host name", "host\n", "host\nscript-security 2", "a" * 254, "ex_ample.net", "h.st\tx")
+        for host in ok:
+            self.assertTrue(linux_gateway._HOSTNAME_RE.fullmatch(host), host)
+        for host in bad:
+            self.assertIsNone(linux_gateway._HOSTNAME_RE.fullmatch(host), repr(host))
+
+
+class AutomaticConnectStaysClosedTests(unittest.TestCase):
+    """Connects the gateway starts on its own dial with the kill switch closed."""
+
+    def _idle_after_user_disconnect(self, tmp):
+        gw, runner = make_gateway(tmp, enable_phone_auto_connect=True)
+        gw.bootstrap()
+        self.assertTrue(connect_us(gw)["running"])
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            gw.disconnect()
+        self.assertTrue(gw._user_disconnected)
+        gw._last_user_disconnect_at = 0.0  # past the auto-connect cooldown
+        runner.commands.clear()
+        runner.restores.clear()
+        return gw, runner
+
+    def _failing_fetch(self, runner, seen):
+        def fetch(**_kw):
+            seen["wg_eth_open"] = WG_ETH_ACCEPT in runner.commands
+            seen["marked_eth_open"] = OUT_ETH_ACCEPT in chain_rules(runner, "FREEVPN_OUT", last=True)
+            return ([], {})
+        return fetch
+
+    def test_phone_arrival_dials_closed_and_a_failed_dial_stays_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._idle_after_user_disconnect(tmp)
+            seen = {}
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=self._failing_fetch(runner, seen)), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                gw._phone_auto_connect()
+                gw._async_thread.join(5)
+            self.assertEqual(seen, {"wg_eth_open": False, "marked_eth_open": False})
+            st = gw.status()
+            self.assertFalse(st["running"] or st["connecting"])
+            self.assertTrue(st["killswitch"])
+            self.assertFalse(gw._user_disconnected)
+            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertNotIn(OUT_ETH_ACCEPT, chain_rules(runner, "FREEVPN_OUT"))
+            self.assertEqual(chain_rules(runner, "FREEVPN_OUT", last=True)[-1], OUT_REJECT)
+
+    def test_boot_schedule_and_prepare_phone_pass_the_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            with mock.patch.object(gw._schedule, "get", return_value={"auto_connect": {"enabled": True, "country": "DE", "provider": None}}), \
+                    mock.patch.object(gw, "connect_async", return_value={}) as ca:
+                self.assertTrue(gw._maybe_auto_connect())
+            ca.assert_called_once_with(country="DE", provider=None, _automatic=True)
+            with mock.patch.object(gw, "connect_async", return_value={}) as ca:
+                gw.prepare_phone(connect=True, country="DE")
+            ca.assert_called_once_with(country="DE", provider=None, _automatic=True)
+            # connect_async forwards it to connect(); plain calls keep the public signature.
+            with mock.patch.object(gw, "connect", return_value={}) as conn:
+                gw.connect_async(country="DE", _automatic=True)
+                gw._async_thread.join(5)
+                conn.assert_called_once_with(
+                    country="DE", provider=None, server_id=None, killswitch=None, index=0, _automatic=True
+                )
+                conn.reset_mock()
+                gw.connect_async(country="DE")
+                gw._async_thread.join(5)
+                conn.assert_called_once_with(country="DE", provider=None, server_id=None, killswitch=None, index=0)
+
+    def test_prepare_phone_dials_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._idle_after_user_disconnect(tmp)
+            seen = {}
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=self._failing_fetch(runner, seen)), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                res = gw.prepare_phone(connect=True)
+                gw._async_thread.join(5)
+            self.assertEqual(res["vpn"], "starting")
+            self.assertEqual(seen, {"wg_eth_open": False, "marked_eth_open": False})
+            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+
+    def test_explicit_user_connect_from_idle_keeps_passthrough_while_dialing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._idle_after_user_disconnect(tmp)
+            seen = {}
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=self._failing_fetch(runner, seen)), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                gw.connect(country="US")
+            self.assertEqual(seen, {"wg_eth_open": True, "marked_eth_open": True})
+            self.assertTrue(gw._user_disconnected)
+
+    def test_killswitch_off_is_passthrough_either_way(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_gateway(tmp, killswitch=False, enable_phone_auto_connect=True)
+            gw.bootstrap()
+            runner.commands.clear()
+            with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                gw.connect(country="US", _automatic=True)
+            self.assertIn(WG_ETH_ACCEPT, runner.commands)
+
+
+def _write_certs(tmp):
+    cert, key = Path(tmp) / "certs" / "relay.crt", Path(tmp) / "certs" / "relay.key"
+    cert.parent.mkdir(parents=True, exist_ok=True)
+    cert.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    key.write_text("-----BEGIN PRIVATE KEY-----\n", encoding="utf-8")
+    return cert, key
+
+
+class RelayNotifySecretTests(unittest.TestCase):
+    def test_notifier_has_its_own_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert, key = _write_certs(tmp)
+            gw, _ = make_gateway(tmp, relay_host="relay.example.net", relay_cert=cert, relay_key_file=key)
+            gw.bootstrap()
+            self.assertTrue(gw.status()["relay_ready"])
+            path = Path(tmp) / "tunnel" / "relay_notify_key"
+            self.assertTrue(path.is_file())
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+            notify = path.read_text("utf-8").strip()
+            self.assertGreaterEqual(len(notify), 32)
+            # Distinct from what phones hold (profile key) and from the relay client key.
+            self.assertNotEqual(notify, gw._ensure_tunnel_secrets()[1])
+            self.assertNotEqual(notify, gw.ensure_relay_key())
+            argv = gw._relay_command("/usr/local/bin/freevpn-relay")
+            opts = dict(zip(argv[1::2], argv[2::2]))
+            self.assertEqual(opts["--notify-secret-file"], str(path))
+            self.assertNotIn(notify, " ".join(argv))
+            # Persisted: a second gateway over the same data dir reads the same secret.
+            gw2, _ = make_gateway(tmp, relay_host="relay.example.net", relay_cert=cert, relay_key_file=key)
+            self.assertEqual(gw2.ensure_relay_notify_key(), notify)
+
+    def test_verify_relay_notify_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            key = gw.ensure_relay_notify_key()
+            self.assertTrue(gw.verify_relay_notify_key(key))
+            for bad in ("", None, key[:-1], key + "x", "k" * 129, "é" * 10, gw._ensure_tunnel_secrets()[1], gw.ensure_relay_key()):
+                self.assertFalse(gw.verify_relay_notify_key(bad), repr(bad))
+            # The notifier secret is not a profile key either.
+            self.assertFalse(gw.verify_profile_key(key))
+
+    def test_short_notify_key_is_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tunnel" / "relay_notify_key"
+            path.parent.mkdir(parents=True)
+            path.write_text("short\n")
+            gw, _ = make_gateway(tmp)
+            self.assertGreaterEqual(len(gw.ensure_relay_notify_key()), 32)
+
+
+class RelayCertificateReadableTests(unittest.TestCase):
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_unreadable_key_is_reported_in_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cert, key = _write_certs(tmp)
+            os.chmod(key, 0o000)
+            try:
+                gw, _ = make_gateway(tmp, relay_host="relay.example.net", relay_cert=cert, relay_key_file=key)
+                with mock.patch("builtins.print") as printed:
+                    st = gw.bootstrap()
+                self.assertTrue(st["relay_enabled"])
+                self.assertFalse(st["relay_ready"])
+                self.assertIn("relay certificate not readable", st["relay_error"])
+                self.assertIn(str(key), st["relay_error"])
+                self.assertTrue(any("relay certificate not readable" in str(c) for c in printed.call_args_list))
+                # Fixed on the host: the next check clears the error.
+                os.chmod(key, 0o600)
+                gw._ensure_relay()
+                self.assertEqual(gw.relay_status(), {"relay_enabled": True, "relay_ready": True, "relay_error": ""})
+            finally:
+                os.chmod(key, 0o600)
+
+    def test_missing_files_are_not_an_error_and_disabled_relay_reports_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp, relay_host="relay.example.net")
+            gw.bootstrap()
+            self.assertEqual(gw.relay_status(), {"relay_enabled": True, "relay_ready": False, "relay_error": ""})
+            gw_off, _ = make_gateway(tmp)
+            gw_off.bootstrap()
+            self.assertEqual(gw_off.relay_status(), {"relay_enabled": False, "relay_ready": False, "relay_error": ""})
 
 
 class EmptyHostDefaultsTests(unittest.TestCase):
@@ -357,8 +791,12 @@ class EmptyHostDefaultsTests(unittest.TestCase):
 
 
 class ComposeDefaultsTests(unittest.TestCase):
+    """Text assertions on purpose: CI installs only pytest, so a PyYAML-gated
+    test would be skipped there and a reverted hardening option would pass."""
+
     def setUp(self):
         self.text = (REPO / "docker-compose.yml").read_text("utf-8")
+        self.override = (REPO / "docker-compose.override.example.yml").read_text("utf-8")
 
     def test_no_personal_hosts_and_empty_defaults(self):
         for leaked in ("192.168.18.57", "103.206.79.2", "labyrinth"):
@@ -366,19 +804,37 @@ class ComposeDefaultsTests(unittest.TestCase):
         for var in ("FREEVPN_WG_LAN", "FREEVPN_WG_PUBLIC", "FREEVPN_PUBLIC_URL", "FREEVPN_TOKEN"):
             self.assertIn(f'{var}: "${{{var}:-}}"', self.text, var)
 
-    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_hardening_options(self):
-        svc = yaml.safe_load(self.text)["services"]["freevpn-gateway"]
-        self.assertEqual(svc["cap_drop"], ["ALL"])
-        self.assertEqual(svc["cap_add"], ["NET_ADMIN"])
-        self.assertEqual(svc["security_opt"], ["no-new-privileges:true"])
-        self.assertEqual(svc["pids_limit"], 512)
-        self.assertNotIn("read_only", svc)
-        self.assertNotIn("privileged", svc)
-        self.assertEqual(svc["devices"], ["/dev/net/tun:/dev/net/tun"])
-        override = yaml.safe_load((REPO / "docker-compose.override.example.yml").read_text("utf-8"))
-        self.assertIn("freevpn-gateway", override["services"])
-        self.assertIn("# read_only: true", (REPO / "docker-compose.override.example.yml").read_text("utf-8"))
+        service = self.text[self.text.index("  freevpn-gateway:\n"):self.text.index("\nvolumes:\n")]
+        service = "\n".join(ln for ln in service.splitlines() if not ln.lstrip().startswith("#")) + "\n"
+        self.assertIn("    cap_drop:\n      - ALL\n", service)
+        self.assertIn("    cap_add:\n      - NET_ADMIN\n", service)
+        self.assertEqual(service.count("    cap_add:\n"), 1)
+        self.assertNotIn("NET_RAW", service)
+        self.assertNotIn("SYS_ADMIN", service)
+        self.assertIn("    security_opt:\n      - no-new-privileges:true\n", service)
+        self.assertIn("    pids_limit: 512\n", service)
+        self.assertIn("    devices:\n      - /dev/net/tun:/dev/net/tun\n", service)
+        self.assertNotIn("read_only", service)
+        self.assertNotIn("privileged", service)
+        self.assertNotIn("network_mode", service)
+        self.assertIn("  freevpn-gateway:\n", self.override)
+        self.assertIn("# read_only: true", self.override)
+
+    def test_override_example_documents_token_hosts_proxies_and_mount_ownership(self):
+        env = self.override
+        self.assertNotIn("empty disables the check", env)
+        self.assertIn("/data/web_token", env)
+        self.assertIn("# FREEVPN_INSECURE_NO_TOKEN:", env)
+        self.assertIn("# FREEVPN_ALLOWED_HOSTS:", env)
+        self.assertIn("# FREEVPN_TRUSTED_PROXIES:", env)
+        self.assertIn("CAP_DAC_OVERRIDE", env)
+        self.assertIn("readable by root", env)
+        readme = (REPO / "README.md").read_text("utf-8")
+        self.assertIn("CAP_DAC_OVERRIDE", readme)
+        self.assertIn("relay_error", readme)
+        self.assertIn("route-nopull", readme)
+        self.assertIn("iptables-restore", readme)
 
 
 if __name__ == "__main__":

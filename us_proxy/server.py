@@ -98,15 +98,22 @@ _HEADER_TOKEN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 # (``127.1``, ``0x7f000001``, ``0177.0.0.1``); used as a pre-filter so host
 # names are never handed to ``inet_aton``, which tolerates trailing garbage.
 _IPV4_NUMERIC = re.compile(r"^[0-9A-Fa-fx.]+$")
-# One DNS label: letters, digits and inner hyphens, at most 63 characters.
-_HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+# One DNS label: letters, digits, underscores and inner hyphens, at most 63
+# characters.  Underscores are not valid in host names (RFC 1123) but are
+# legal DNS labels (RFC 2181); browsers and curl accept them, so we do too.
+_HOST_LABEL = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
 # What the upstream request builders accept as a host: a bare literal.
-_CLEAN_HOST = re.compile(r"^[A-Za-z0-9.\-:]+$")
+_CLEAN_HOST = re.compile(r"^[A-Za-z0-9._\-:]+$")
+# RFC 7230 Content-Length: one or more digits, no sign, no whitespace.  Capped
+# at 18 digits so the value always fits a 64-bit integer.
+_CONTENT_LENGTH = re.compile(r"^[0-9]{1,18}$")
 # RFC 1918, CGNAT and IPv6 ULA: reachable from the proxy host's LAN only.
 _LAN_NETWORKS = tuple(
     ipaddress.ip_network(cidr)
     for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
 )
+# "This network" (RFC 1122): never a destination, treated like 0.0.0.0.
+_THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
 
 HOP_BY_HOP = {
     "connection",
@@ -166,6 +173,10 @@ class _Headers:
             if key.lower() == wanted:
                 return value
         return default
+
+    def get_all(self, name: str) -> List[str]:
+        wanted = name.lower()
+        return [value for key, value in self._items if key.lower() == wanted]
 
     def items(self) -> List[Tuple[str, str]]:
         return list(self._items)
@@ -282,8 +293,9 @@ def normalize_destination(host: str) -> str:
     ``inet_aton`` shorthands (``127.1``, ``0x7f000001``, ``2130706433``,
     ``0177.0.0.1``) are rewritten to dotted quads so routing rules and the loop
     guard see the same address the resolver would use.  Raises ``ValueError``
-    for an empty host or a name that is not a valid DNS name (letters, digits
-    and hyphens per label, 253 characters at most, optional trailing dot).
+    for an empty host or a name that is not a valid DNS name (letters, digits,
+    underscores and hyphens per label, 253 characters at most, optional trailing
+    dot).
     """
     text = (host or "").strip()
     if text.startswith("[") and text.endswith("]"):
@@ -332,10 +344,16 @@ def _forbidden_reason(
     allow_lan: bool = False,
     own_addresses: Collection[IPAddress] = (),
 ) -> Optional[str]:
-    """Why a remote client may not reach ``address`` from this host, or None."""
+    """Why a remote client may not reach ``address`` from this host, or None.
+
+    Anything that is not globally routable is refused; ``allow_lan`` carves out
+    only the private networks and the proxy host's own addresses.  6to4 and
+    Teredo addresses embed an IPv4 address the kernel would tunnel to when such
+    an interface is configured, so the embedded address must pass as well.
+    """
     if address.is_loopback:
         return "loopback"
-    if address.is_unspecified:
+    if address.is_unspecified or (address.version == 4 and address in _THIS_NETWORK):
         return "unspecified"
     if address.is_link_local:
         return "link-local"
@@ -343,15 +361,27 @@ def _forbidden_reason(
         return "multicast"
     if address.is_reserved:
         return "reserved"
-    if allow_lan:
-        return None
+    if address.version == 6:
+        embedded: List[IPAddress] = []
+        sixtofour = getattr(address, "sixtofour", None)
+        if sixtofour is not None:
+            embedded.append(sixtofour)
+        teredo = getattr(address, "teredo", None)
+        if teredo is not None:
+            embedded.extend(teredo)  # (server, client)
+        for inner in embedded:
+            reason = _forbidden_reason(inner, allow_lan, own_addresses)
+            if reason is not None:
+                return f"{reason} (embedded IPv4 {inner})"
     if getattr(address, "is_site_local", False) or any(
         address.version == network.version and address in network
         for network in _LAN_NETWORKS
     ):
-        return "private network"
+        return None if allow_lan else "private network"
     if address in own_addresses:
-        return "the proxy host"
+        return None if allow_lan else "the proxy host"
+    if not address.is_global:
+        return "reserved"
     return None
 
 
@@ -851,11 +881,16 @@ class USProxyServer:
         peer = get_extra_info("peername") if callable(get_extra_info) else None
         return str(peer[0]) if peer else ""
 
-    def _over_capacity(self, peer: str) -> bool:
-        return (
-            self._connections >= self.max_connections
-            or self._peer_connections.get(peer, 0) >= self.max_connections_per_peer
-        )
+    def _over_capacity(self, peer: str, local: bool = False) -> bool:
+        """Global cap for everyone; the per-peer cap only for other hosts.
+
+        Every local application arrives as 127.0.0.1 when the proxy is the
+        system proxy, so the per-peer cap would throttle the owner's own
+        browsers rather than a noisy remote client.
+        """
+        if self._connections >= self.max_connections:
+            return True
+        return not local and self._peer_connections.get(peer, 0) >= self.max_connections_per_peer
 
     async def _refuse_overloaded(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -881,7 +916,7 @@ class USProxyServer:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         peer = self._peer_host(writer)
-        if self._over_capacity(peer):
+        if self._over_capacity(peer, self._peer_is_local(writer)):
             try:
                 await self._refuse_overloaded(reader, writer)
             finally:
@@ -1441,7 +1476,15 @@ class USProxyServer:
 
         body = b""
         chunked = False
-        length_header = request.headers.get("content-length")
+        length_header: Optional[str] = None
+        length_values = {value.strip() for value in request.headers.get_all("content-length")}
+        if len(length_values) > 1:
+            # RFC 7230 3.3.2: differing Content-Length values are a framing
+            # error; identical duplicates may be collapsed into one.
+            await self._send_error(writer, 400, "Bad Request", "Conflicting Content-Length")
+            return
+        if length_values:
+            length_header = length_values.pop()
         encoding = request.headers.get("transfer-encoding")
         if encoding is not None:
             # RFC 7230 3.3.3: both headers at once is a smuggling vector.
@@ -1471,13 +1514,14 @@ class USProxyServer:
                 return
             except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
                 return
-        elif length_header:
-            try:
-                length = int(length_header)
-            except ValueError:
+        elif length_header is not None:
+            # ``int()`` would accept "+5", " 5", "5_0" and Unicode digits that
+            # the next hop may read differently; only plain ASCII digits pass.
+            if not _CONTENT_LENGTH.match(length_header):
                 await self._send_error(writer, 400, "Bad Request", "Invalid Content-Length")
                 return
-            if length < 0 or length > MAX_BODY_BYTES:
+            length = int(length_header)
+            if length > MAX_BODY_BYTES:
                 await self._send_error(
                     writer,
                     413,
@@ -1531,7 +1575,12 @@ class USProxyServer:
             delivered = False
             try:
                 request_head = self._build_http_head(
-                    request, upstream, host, port, path, body_length=len(body) if chunked else None
+                    request,
+                    upstream,
+                    host,
+                    port,
+                    path,
+                    body_length=len(body) if chunked or length_header is not None else None,
                 )
                 up_writer.write(request_head)
                 if body:
@@ -1630,8 +1679,9 @@ class USProxyServer:
             if name.lower() not in HOP_BY_HOP
         ]
         if body_length is not None:
-            # A chunked request body was decoded in full: forward it framed
-            # by Content-Length instead.
+            # The body was read in full (chunked and decoded, or framed by a
+            # validated Content-Length): forward it framed by one canonical
+            # Content-Length rather than the client's own header bytes.
             header_items = [
                 (name, value)
                 for name, value in header_items
@@ -1976,6 +2026,7 @@ def run_server(
     allow_lan_destinations: bool = False,
     public_pac: bool = False,
     max_connections: int = MAX_CONNECTIONS,
+    max_connections_per_peer: int = MAX_CONNECTIONS_PER_PEER,
     idle_timeout: Optional[float] = IDLE_TIMEOUT,
 ) -> None:
     """Blocking entry point used by the CLI."""
@@ -1991,6 +2042,7 @@ def run_server(
         allow_lan_destinations=allow_lan_destinations,
         public_pac=public_pac,
         max_connections=max_connections,
+        max_connections_per_peer=max_connections_per_peer,
         idle_timeout=idle_timeout,
     )
     # A crash or an unhandled signal must not leave a state file behind that

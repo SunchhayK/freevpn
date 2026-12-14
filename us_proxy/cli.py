@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import stat
 import subprocess
@@ -43,6 +44,7 @@ from .server import (
     DEFAULT_PORT,
     IDLE_TIMEOUT,
     MAX_CONNECTIONS,
+    MAX_CONNECTIONS_PER_PEER,
     MODES,
     PortInUseError,
     ProxyServerError,
@@ -144,14 +146,24 @@ def _stats_pid(state: Dict[str, Any]) -> Optional[int]:
     return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
 
+# An argv token that is the proxy itself: ``python -m us_proxy[.cli]``, the
+# ``us-proxy`` launcher (bare or by path) or ``us_proxy/cli.py``.  A plain
+# substring test would match an editor open on ``us_proxy/server.py``.
+_PROXY_COMMAND = re.compile(
+    r"(?:^|\s)(?:-m\s+us_proxy(?:\.cli)?|(?:\S*/)?us-proxy|(?:\S*/)?us_proxy/cli\.py)(?=\s|$)"
+)
+
+
 def _state_is_proxy(state: Dict[str, Any]) -> bool:
     """True when the state file's PID is the proxy that wrote it.
 
     The state file can outlive the daemon (SIGKILL, power loss) and PIDs are
     recycled, so a PID alone is never enough to signal.  A proxy answering on
     the recorded port with the same PID settles it; otherwise the process's
-    command line must name us_proxy and, when recorded, its start time must
-    match what the daemon saw for itself.
+    command line must name the proxy as a whole argv token and its start time
+    must match what the daemon recorded for itself.  Without a recorded start
+    time, or when the OS cannot report one, the answer is no: a wrong "yes"
+    sends SIGTERM to an unrelated process.
     """
     pid = _state_pid(state)
     if not pid:
@@ -160,14 +172,13 @@ def _state_is_proxy(state: Dict[str, Any]) -> bool:
     if reported is not None:
         return reported == pid
     command = _process_command(pid)
-    if command is None or not any(tag in command for tag in ("us_proxy", "us-proxy")):
+    if command is None or not _PROXY_COMMAND.search(command):
         return False
     recorded = state.get("proc_start")
-    if recorded:
-        actual = process_start_time(pid)
-        if actual is not None and actual != str(recorded):
-            return False
-    return True
+    if not recorded:
+        return False
+    actual = process_start_time(pid)
+    return actual is not None and actual == str(recorded)
 
 
 def _resolve_country(raw: Optional[str], fallback: str = "US") -> Optional[str]:
@@ -362,6 +373,9 @@ def _start_daemon(args: argparse.Namespace, country: str = "US") -> int:
     max_connections = getattr(args, "max_connections", None)
     if max_connections is not None and int(max_connections) != MAX_CONNECTIONS:
         command += ["--max-connections", str(int(max_connections))]
+    per_peer = getattr(args, "max_connections_per_peer", None)
+    if per_peer is not None and int(per_peer) != MAX_CONNECTIONS_PER_PEER:
+        command += ["--max-connections-per-peer", str(int(per_peer))]
     idle_timeout = getattr(args, "idle_timeout", None)
     if idle_timeout is not None and float(idle_timeout) != IDLE_TIMEOUT:
         command += ["--idle-timeout", str(idle_timeout)]
@@ -511,6 +525,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
         max_connections = getattr(args, "max_connections", None)
         if max_connections is not None and int(max_connections) != MAX_CONNECTIONS:
             extra_kwargs["max_connections"] = int(max_connections)
+        per_peer = getattr(args, "max_connections_per_peer", None)
+        if per_peer is not None and int(per_peer) != MAX_CONNECTIONS_PER_PEER:
+            extra_kwargs["max_connections_per_peer"] = int(per_peer)
         idle_timeout = getattr(args, "idle_timeout", None)
         if idle_timeout is not None and float(idle_timeout) != IDLE_TIMEOUT:
             extra_kwargs["idle_timeout"] = float(idle_timeout) or None
@@ -2127,6 +2144,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=MAX_CONNECTIONS,
         help="concurrent client connections before new ones get a 503 (default: %(default)s)",
+    )
+    start.add_argument(
+        "--max-connections-per-peer",
+        type=int,
+        default=MAX_CONNECTIONS_PER_PEER,
+        help="concurrent connections from one remote client address before new ones get a "
+        "503; clients on this host are only bound by --max-connections (default: %(default)s)",
     )
     start.add_argument(
         "--idle-timeout",

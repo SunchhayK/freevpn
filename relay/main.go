@@ -45,6 +45,10 @@ const (
 	notifyTimeout   = 3 * time.Second
 	notifyQueueSize = 4096
 	minKeyLength    = 16
+	// A tunnel with no bytes in either direction for this long is closed, so an
+	// authenticated client that goes quiet cannot pin sockets forever.
+	tunnelIdle        = 10 * time.Minute
+	defaultMaxTunnels = 512
 )
 
 type config struct {
@@ -57,6 +61,7 @@ type config struct {
 	AllowPrivate     bool
 	NotifyURL        string
 	NotifySecretFile string
+	MaxTunnels       int
 }
 
 // blockedPrefixes are destinations the relay refuses unless --allow-private,
@@ -259,6 +264,8 @@ type relay struct {
 	dialer       *net.Dialer
 	resolver     *net.Resolver
 	notify       *notifier
+	// slots bounds concurrent tunnels; a full channel answers 503.
+	slots chan struct{}
 }
 
 func newRelay(cfg config, key string, n *notifier) *relay {
@@ -283,7 +290,14 @@ func newRelay(cfg config, key string, n *notifier) *relay {
 			},
 		}
 	}
-	return &relay{key: []byte(key), allowPrivate: cfg.AllowPrivate, dialer: dialer, resolver: resolver, notify: n}
+	maxTunnels := cfg.MaxTunnels
+	if maxTunnels <= 0 {
+		maxTunnels = defaultMaxTunnels
+	}
+	return &relay{
+		key: []byte(key), allowPrivate: cfg.AllowPrivate, dialer: dialer, resolver: resolver, notify: n,
+		slots: make(chan struct{}, maxTunnels),
+	}
 }
 
 func (rl *relay) authorized(r *http.Request) bool {
@@ -379,6 +393,13 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if target == "" && r.URL != nil {
 		target = r.URL.Host
 	}
+	select {
+	case rl.slots <- struct{}{}:
+		defer func() { <-rl.slots }()
+	default:
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), dialTimeout)
 	upstream, err := rl.dial(ctx, target)
 	cancel()
@@ -392,6 +413,9 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rl.notify.send(event{Event: "connect"})
 	defer rl.notify.send(event{Event: "disconnect"})
+	// Both directions pass through the upstream socket, so refreshing its
+	// deadline on every read and write is a full idle timeout for the tunnel.
+	upstream = &idleConn{Conn: upstream, idle: tunnelIdle}
 	if r.ProtoMajor >= 2 {
 		rl.serveH2(w, r, upstream)
 	} else {
@@ -432,6 +456,31 @@ func closeWrite(c net.Conn) {
 	}
 }
 
+// idleConn fails a Read or Write once the connection has carried nothing in
+// either direction for idle; every successful operation pushes the deadline.
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleConn) Read(p []byte) (int, error) {
+	_ = c.Conn.SetDeadline(time.Now().Add(c.idle))
+	return c.Conn.Read(p)
+}
+
+func (c *idleConn) Write(p []byte) (int, error) {
+	_ = c.Conn.SetDeadline(time.Now().Add(c.idle))
+	return c.Conn.Write(p)
+}
+
+// CloseWrite keeps the half-close that closeWrite relies on.
+func (c *idleConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 func (rl *relay) addRX(n int64) { rl.notify.addBytes(n, 0) }
 func (rl *relay) addTX(n int64) { rl.notify.addBytes(0, n) }
 
@@ -470,7 +519,10 @@ func (rl *relay) serveH1(w http.ResponseWriter, upstream net.Conn) {
 		return
 	}
 	defer client.Close()
+	// The hijacked socket inherits the header-read deadline; replace it with
+	// the same rolling idle deadline the upstream side has.
 	_ = client.SetDeadline(time.Time{})
+	client = &idleConn{Conn: client, idle: tunnelIdle}
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		return
 	}
@@ -513,7 +565,7 @@ func newServer(rl *relay, certs *certLoader) *http.Server {
 		// Idle keep-alive connections (not hijacked tunnels) are closed so an
 		// authenticated client cannot pin unbounded sockets by going quiet.
 		IdleTimeout: 2 * time.Minute,
-		ErrorLog:          log.New(io.Discard, "", 0), // TLS scanner noise
+		ErrorLog:    log.New(io.Discard, "", 0), // TLS scanner noise
 		TLSConfig: &tls.Config{
 			MinVersion:     tls.VersionTLS12,
 			NextProtos:     []string{"h2", "http/1.1"},
@@ -548,6 +600,7 @@ func parseConfig(args []string) (config, error) {
 	fs.BoolVar(&cfg.AllowPrivate, "allow-private", false, "allow loopback/private/link-local/CGNAT destinations")
 	fs.StringVar(&cfg.NotifyURL, "notify-url", "", "loopback URL for connect/activity/disconnect events")
 	fs.StringVar(&cfg.NotifySecretFile, "notify-secret-file", "", "file holding the X-FreeVPN-Internal-Key value")
+	fs.IntVar(&cfg.MaxTunnels, "max-tunnels", defaultMaxTunnels, "concurrent CONNECT tunnels before answering 503")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
 	}

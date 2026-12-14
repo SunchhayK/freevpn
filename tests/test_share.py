@@ -244,7 +244,15 @@ class ProfileServerTests(unittest.TestCase):
         payload = b"client\ndev tun\n"
         server = self._start(payload)
         base = f"http://127.0.0.1:{server.port}"
-        for path in ("/", "/us-vpn.ovpn", "/profile.ovpn", f"/{server.token[:-1]}x/us-vpn.ovpn"):
+        for path in (
+            "/",
+            "/us-vpn.ovpn",
+            "/profile.ovpn",
+            f"/{server.token[:-1]}x/us-vpn.ovpn",
+            # Non-ASCII must be a plain 404, not a TypeError in the handler.
+            f"/{server.token}/caf%C3%A9.ovpn",
+            "/%C3%A9",
+        ):
             with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as caught:
                 _open(base + path)
             self.assertEqual(caught.exception.code, 404)

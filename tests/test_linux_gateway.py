@@ -34,12 +34,16 @@ class FakeRunner:
     def __init__(self, pid_file: Path) -> None:
         self.pid_file = pid_file
         self.commands: list[list[str]] = []
+        #: (binary, stdin text) of every ``iptables-restore``/``ip6tables-restore`` commit.
+        self.restores: list[tuple[str, str]] = []
         self.key_counter = 0
         self.tun_up = False
 
     def __call__(self, argv, *, input_text=None, timeout=15.0):
         cmd = [str(x) for x in argv]
         self.commands.append(cmd)
+        if cmd[0].endswith("-restore"):
+            self.restores.append((cmd[0], input_text or ""))
         if cmd[:3] == ["ip", "-4", "route"]:
             return subprocess.CompletedProcess(cmd, 0, "default via 172.20.0.1 dev eth0\n", "")
         if cmd[:3] == ["ip", "-4", "-o"]:
@@ -111,8 +115,22 @@ def make_gateway(tmp: str, **kwargs):
     return gw, runner
 
 
-def chain_rules(commands, chain):
-    return [c for c in commands if len(c) > 2 and c[1] == "-A" and c[2] == chain]
+def restore_commits(runner, tool):
+    """Each ``<tool>-restore --noflush`` commit as argv lines prefixed with ``tool``."""
+    commits = []
+    for binary, text in runner.restores:
+        if binary == f"{tool}-restore":
+            commits.append([[tool, *line.split()] for line in text.splitlines() if line.startswith("-")])
+    return commits
+
+
+def chain_rules(runner, chain, *, last=False):
+    """``-A <chain>`` rules across every restore commit (or only the last one)."""
+    tool = "ip6tables" if chain.endswith("6") else "iptables"
+    commits = restore_commits(runner, tool)
+    if last:
+        commits = commits[-1:]
+    return [rule for commit in commits for rule in commit if rule[1] == "-A" and rule[2] == chain]
 
 
 class TestQrSvg(unittest.TestCase):
@@ -458,22 +476,29 @@ class TestQuickTunnelGateway(unittest.TestCase):
             gw.bootstrap()
             self.assertIn(["ip", "rule", "add", "fwmark", "0x100/0x100", "table", "main", "priority", "85"], runner.commands)
             self.assertIn(["ip", "rule", "del", "fwmark", "0x100/0x100", "table", "main"], runner.commands)
+            # The chain is created, flushed, refilled and jumped to in one
+            # iptables-restore commit; nothing touches it command by command.
             for tool, chain in (("iptables", "FREEVPN_OUT"), ("ip6tables", "FREEVPN_OUT6")):
-                self.assertIn([tool, "-N", chain], runner.commands)
-                self.assertIn([tool, "-D", "OUTPUT", "-j", chain], runner.commands)
-                self.assertIn([tool, "-I", "OUTPUT", "1", "-j", chain], runner.commands)
-                self.assertIn([tool, "-F", chain], runner.commands)
-            out4 = chain_rules(runner.commands, "FREEVPN_OUT")
+                self.assertIn([tool, "-C", "OUTPUT", "-j", chain], runner.commands)
+                self.assertNotIn([tool, "-N", chain], runner.commands)
+                self.assertNotIn([tool, "-F", chain], runner.commands)
+                text = [t for b, t in runner.restores if b == f"{tool}-restore"][-1]
+                self.assertIn(f":{chain} - [0:0]\n", text)
+                self.assertIn(f"-F {chain}\n", text)
+                self.assertIn(f"-I OUTPUT 1 -j {chain}\n", text)
+            out4 = chain_rules(runner, "FREEVPN_OUT")
             self.assertIn(eth_accept, out4)
-            self.assertNotIn(reject4, out4)
+            # Passthrough: eth0 is allowed, then everything else is still rejected.
+            self.assertEqual(out4[-1], reject4)
+            self.assertLess(out4.index(eth_accept), out4.index(reject4))
             self.assertIn(
                 ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "tun0", "-j", "ACCEPT"], out4
             )
-            # Marked traffic never gets a loopback pass; private destinations
-            # are rejected ahead of every ACCEPT (see test_gateway_hardening).
-            self.assertFalse([c for c in out4 if "lo" in c])
+            # Marked traffic never gets a loopback pass; lo and private
+            # destinations are rejected ahead of every ACCEPT (see test_gateway_hardening).
+            self.assertFalse([c for c in out4 if "lo" in c and c[-1] == "ACCEPT"])
             self.assertEqual(
-                chain_rules(runner.commands, "FREEVPN_OUT6"),
+                chain_rules(runner, "FREEVPN_OUT6"),
                 [
                     [
                         "ip6tables", "-A", "FREEVPN_OUT6", "-m", "mark", "--mark", "0x100/0x100",
@@ -487,16 +512,15 @@ class TestQuickTunnelGateway(unittest.TestCase):
             with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "198.51.100.10")], {})):
                 with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
                     self.assertTrue(gw.connect(country="US", timeout=5.0)["running"])
-            final4 = chain_rules(runner.commands, "FREEVPN_OUT")[-3:]
-            self.assertIn(reject4, final4)
+            final4 = chain_rules(runner, "FREEVPN_OUT", last=True)
+            self.assertEqual(final4[-1], reject4)
             self.assertNotIn(eth_accept, final4)
 
             # Explicit disconnect: passthrough again.
             runner.commands.clear()
             with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 gw.disconnect()
-            self.assertIn(eth_accept, chain_rules(runner.commands, "FREEVPN_OUT"))
-            self.assertNotIn(reject4, chain_rules(runner.commands, "FREEVPN_OUT"))
+            self.assertIn(eth_accept, chain_rules(runner, "FREEVPN_OUT", last=True))
 
             # Unexpected crash with kill switch ON: blocked.
             runner.commands.clear()
@@ -504,15 +528,14 @@ class TestQuickTunnelGateway(unittest.TestCase):
             gw._user_disconnected = False
             with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 gw.status(check_egress=False)
-            self.assertIn(reject4, chain_rules(runner.commands, "FREEVPN_OUT"))
-            self.assertNotIn(eth_accept, chain_rules(runner.commands, "FREEVPN_OUT"))
+            self.assertEqual(chain_rules(runner, "FREEVPN_OUT", last=True)[-1], reject4)
+            self.assertNotIn(eth_accept, chain_rules(runner, "FREEVPN_OUT", last=True))
 
             # Kill switch OFF after the crash: passthrough.
             runner.commands.clear()
             with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 gw.set_killswitch(False)
-            self.assertIn(eth_accept, chain_rules(runner.commands, "FREEVPN_OUT"))
-            self.assertNotIn(reject4, chain_rules(runner.commands, "FREEVPN_OUT"))
+            self.assertIn(eth_accept, chain_rules(runner, "FREEVPN_OUT", last=True))
 
     def test_render_tunnel_client_config_https_and_lan(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1410,7 +1433,8 @@ class TestHomeServerExit(unittest.TestCase):
 
     # -- connect -----------------------------------------------------------
 
-    def _assert_home_firewall(self, commands):
+    def _assert_home_firewall(self, runner):
+        commands = runner.commands
         chain = linux_gateway.HOME_ACCT_CHAIN
         self.assertIn(["iptables", "-N", chain], commands)
         self.assertIn(["iptables", "-I", "FORWARD", "1", "-j", chain], commands)
@@ -1419,15 +1443,11 @@ class TestHomeServerExit(unittest.TestCase):
         self.assertIn(["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"], commands)
         self.assertIn(["iptables", "-A", "FORWARD", "-i", "tailscale0", "-o", "eth0", "-j", "ACCEPT"], commands)
         self.assertIn(["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", "eth0", "-j", "MASQUERADE"], commands)
-        self.assertIn(
-            ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "eth0", "-j", "ACCEPT"],
-            commands,
-        )
-        self.assertNotIn(
-            ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100",
-             "-j", "REJECT", "--reject-with", "icmp-net-prohibited"],
-            commands,
-        )
+        out4 = chain_rules(runner, "FREEVPN_OUT", last=True)
+        eth_accept = ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "eth0", "-j", "ACCEPT"]
+        self.assertIn(eth_accept, out4)
+        # eth0 is the exit; the terminal REJECT only catches what is left.
+        self.assertLess(out4.index(eth_accept), len(out4) - 1)
         self.assertFalse([c for c in commands if c[0].endswith("openvpn")])
 
     def _assert_home_status(self, st, *, auto=False):
@@ -1452,7 +1472,7 @@ class TestHomeServerExit(unittest.TestCase):
         runner.commands.clear()
         st = self._connect_home(gw, country="US", provider="home")  # country is ignored
         self._assert_home_status(st)
-        self._assert_home_firewall(runner.commands)
+        self._assert_home_firewall(runner)
         # Still running with no OpenVPN pid or tun0.
         with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
             again = gw.status(check_egress=True)
@@ -1468,7 +1488,7 @@ class TestHomeServerExit(unittest.TestCase):
         for country in ("KH", "Cambodia", "phnom penh"):
             st = self._connect_home(gw, country=country, provider="auto")
             self._assert_home_status(st, auto=True)
-        self._assert_home_firewall(runner.commands)
+        self._assert_home_firewall(runner)
 
     def test_server_id_home_direct(self):
         gw, _runner, _box = self._home_gateway()
@@ -1547,7 +1567,7 @@ class TestHomeServerExit(unittest.TestCase):
         runner.commands.clear()
         st = self._connect_home(gw, country="KH")
         self._assert_home_status(st, auto=True)
-        self._assert_home_firewall(runner.commands)
+        self._assert_home_firewall(runner)
         self.assertFalse(gw.pid_file.exists())
 
         # Home -> VPN (US).

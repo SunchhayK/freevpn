@@ -154,11 +154,12 @@ SINGBOX_REJECT_CIDRS = (
     "fe80::/10",
     "ff00::/8",
 )
-#: Pushed options the gateway refuses from an (untrusted) OpenVPN relay:
-#: DNS/domain pushes, every IPv6 push (the firewall assumes no IPv6 path),
-#: environment and Windows-only options, and routes into loopback, private
-#: or link-local space (which would steer the WireGuard subnet, the Docker
-#: bridge or the home LAN into the tunnel). ``redirect-gateway`` still works.
+#: Pushed options the gateway refuses from an (untrusted) OpenVPN relay on
+#: top of ``route-nopull``: DNS/domain pushes, every IPv6 push (the firewall
+#: assumes no IPv6 path), environment and Windows-only options. Routes are
+#: not filtered by prefix: OpenVPN's pull-filter is a raw ``strncmp`` that a
+#: relay sidesteps with a double space or an octal octet (``route 012.66.``),
+#: so :data:`PROFILE_ROUTE_DIRECTIVES` refuses every pushed route instead.
 PULL_FILTER_IGNORES = (
     "dhcp-option",
     "route-ipv6",
@@ -166,13 +167,21 @@ PULL_FILTER_IGNORES = (
     "tun-ipv6",
     "setenv",
     "block-outside-dns",
-    f"route {WG_SUBNET.split('/')[0].rsplit('.', 1)[0]}.",
-    "route 10.",
-    "route 172.",
-    "route 192.168.",
-    "route 127.",
-    "route 169.254.",
 )
+#: The gateway does its own routing: ``route-nopull`` drops every pushed
+#: ``route``/``redirect-gateway`` (pushed ``ifconfig``/``route-gateway`` still
+#: apply), and the local ``redirect-gateway def1`` installs the two half
+#: default routes via tun0 that the main table needs (eth0 keeps policy
+#: table 100), exactly what a well-behaved relay used to push.
+PROFILE_ROUTE_DIRECTIVES = ("route-nopull", "redirect-gateway def1")
+#: ``/proc/<pid>/comm`` of the OpenVPN daemon; a pid file is only trusted
+#: while the process behind it is still OpenVPN (pids are reused after a
+#: container restart).
+OPENVPN_COMM = "openvpn"
+PROC_ROOT = Path("/proc")
+#: A relay host allowed into a ``remote`` line: an IP literal or a plain
+#: hostname. Anything else (whitespace, newlines) could inject directives.
+_HOSTNAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,252})")
 #: A tunnel client counts as connected for this long after its last byte.
 TUNNEL_ACTIVITY_WINDOW = 120.0
 #: No phone auto-connect this soon after an explicit user disconnect.
@@ -196,6 +205,8 @@ RELAY_DEFAULT_KEY = "/certs/relay.key"
 RELAY_BINARY = "freevpn-relay"
 #: Events ``freevpn-relay`` may report on ``POST /api/relay/event``.
 RELAY_EVENTS = ("connect", "activity", "disconnect")
+#: Largest rx/tx byte count one relay event may report (2**53, exact in every JSON parser).
+RELAY_COUNTER_MAX = 2**53
 
 WATCHDOG_INTERVAL = 15.0
 WATCHDOG_PROBE_INTERVAL = 45.0
@@ -275,18 +286,59 @@ def _write_private(path: Path, text: str, mode: int = 0o600) -> None:
     os.chmod(str(path), mode)
 
 
-def _pid_alive(pid: Optional[int]) -> bool:
+def _pid_alive(pid: Optional[int], *, comm: Optional[str] = None) -> bool:
+    """True when ``pid`` is alive and, with ``comm``, still runs that program.
+
+    ``comm`` is compared with ``/proc/<pid>/comm`` (falling back to the
+    basename of ``/proc/<pid>/cmdline[0]``) so a pid file left behind by a
+    previous container never makes an unrelated process (or thread) pass
+    for OpenVPN, or get its signals. Hosts without ``/proc`` skip the check.
+    """
     if not pid or pid <= 0:
         return False
     try:
         os.kill(int(pid), 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
     except OSError:
         return False
+    if not comm or not PROC_ROOT.is_dir():
+        return True
+    return _proc_comm_matches(int(pid), comm)
+
+
+def _proc_comm_matches(pid: int, comm: str) -> bool:
+    proc = PROC_ROOT / str(pid)
+    try:
+        if proc.joinpath("comm").read_text(encoding="utf-8", errors="replace").strip() == comm[:15]:
+            return True
+        argv0 = proc.joinpath("cmdline").read_bytes().split(b"\0", 1)[0]
+    except OSError:
+        return False
+    return os.path.basename(argv0.decode("utf-8", "replace")) == comm
+
+
+def _profile_host(server: Any) -> str:
+    """The ``remote`` host for ``server``, or "" when its ip/hostname is unsafe.
+
+    Provider metadata is untrusted: ``ip`` must parse as an address and
+    ``hostname`` must be a plain hostname, or a hostile listing could smuggle
+    ``script-security``/``up`` lines into the root OpenVPN config.
+    """
+    ip = str(getattr(server, "ip", "") or "")
+    hostname = str(getattr(server, "hostname", "") or "")
+    if ip:
+        try:
+            return str(ipaddress.ip_address(ip))
+        except ValueError:
+            print(f"skipping relay {server.id!r}: unsafe ip {ip!r}", flush=True)
+            return ""
+    if hostname and _HOSTNAME_RE.fullmatch(hostname):
+        return hostname
+    print(f"skipping relay {server.id!r}: unsafe hostname {hostname!r}", flush=True)
+    return ""
 
 
 #: Allowed WireGuard endpoint override: host, IPv4, [IPv6], optional :port.
@@ -479,6 +531,8 @@ class LinuxVpnGateway:
         self._relay_proc: Optional[subprocess.Popen[Any]] = None
         self._relay_ready = False
         self._relay_secret = ""
+        self._relay_notify_secret = ""
+        self._relay_error = ""
         # Phone auto-connect: start the VPN when a phone arrives on the Quick
         # Tunnel. Off by default under a fake runner so tests stay offline.
         self._enable_phone_auto_connect = (
@@ -530,6 +584,10 @@ class LinuxVpnGateway:
         # Country to reconnect to at boot when the last run left an armed kill
         # switch with no user disconnect (set by _load_persisted_state).
         self._resume_country: Optional[str] = None
+        # Last firewall refresh that failed (surfaced as ``firewall_error`` in
+        # status, retried by the watchdog) and the arguments to retry it with.
+        self._firewall_error = ""
+        self._firewall_last: Tuple[bool, bool] = (False, False)
         self._eth_if = "eth0"
         self._eth_ip = ""
         self._eth_gw = ""
@@ -706,6 +764,13 @@ class LinuxVpnGateway:
                 # The kill switch was armed when the container went down:
                 # install the closed firewall first, then reconnect below.
                 self._user_disconnected = False
+            # A fresh container cannot have OpenVPN running: a pid file from
+            # the last run names a pid that may now belong to anything.
+            if self.pid_file.exists() and not self._is_openvpn_running():
+                try:
+                    self.pid_file.unlink()
+                except OSError:
+                    pass
             self._apply_firewall(vpn_running=self._is_openvpn_running())
             self._ensure_singbox()
             self._ensure_relay()
@@ -1219,23 +1284,96 @@ class LinuxVpnGateway:
         self._runner(["ip", "link", "set", "mtu", str(WG_MTU), "up", "dev", WG_INTERFACE])
         self._wg_ready = True
 
+    def _fw(
+        self,
+        argv: Sequence[str],
+        *,
+        input_text: Optional[str] = None,
+        check: bool = True,
+        required: bool = True,
+    ) -> Optional[subprocess.CompletedProcess]:
+        """Run one firewall command and fail loudly instead of silently.
+
+        A non-zero exit (``check``) or an OSError (fork failure under
+        ``pids_limit``, missing binary) raises so the refresh falls back to
+        the closed set. ``required=False`` is for ip6tables: a host with IPv6
+        disabled has no IPv6 path to protect, so its failures are only logged.
+        """
+        try:
+            if input_text is None:
+                res = self._runner(argv)
+            else:
+                res = self._runner(argv, input_text=input_text)
+            if check and res.returncode != 0:
+                detail = (res.stderr or res.stdout or "").strip().splitlines()
+                raise LinuxGatewayError(
+                    f"{' '.join(argv)} exited {res.returncode}" + (f": {detail[-1]}" if detail else "")
+                )
+        except (OSError, subprocess.SubprocessError, LinuxGatewayError) as exc:
+            if required:
+                raise
+            print(f"{argv[0]}: {exc}; IPv6 rules not refreshed", flush=True)
+            return None
+        return res
+
     def _apply_firewall(self, *, vpn_running: bool, home: bool = False) -> None:
         """Apply NAT, TCP MSS clamping, and kill switch for wg0 and tailscale0.
 
         ``home=True`` is the Home Server exit: eth0 *is* the intended exit,
         so client -> eth0 forwarding and marked tunnel sockets on eth0 are
         allowed whatever the kill switch says.
+
+        The refresh never falls open: FORWARD is policy DROP before it is
+        flushed, the FREEVPN_IN/FREEVPN_OUT chains are swapped in one atomic
+        ``iptables-restore --noflush`` commit, and every command is checked.
+        If anything fails (a fork refused under ``pids_limit``, a broken
+        iptables) the minimal closed set replaces whatever was being built,
+        the error is logged and kept as ``firewall_error`` in status, and
+        the watchdog retries the refresh.
         """
+        self._firewall_last = (bool(vpn_running), bool(home))
+        try:
+            self._install_firewall(vpn_running=vpn_running, home=home)
+        except (OSError, subprocess.SubprocessError, LinuxGatewayError) as exc:
+            error = f"firewall refresh failed: {exc}"
+            try:
+                self._apply_closed_firewall()
+                error += " (closed rules installed until the next refresh succeeds)"
+            except (OSError, subprocess.SubprocessError, LinuxGatewayError) as closed_exc:
+                error += f"; installing the closed rules failed too: {closed_exc}"
+            print(error, flush=True)
+            self._firewall_error = error
+            return
+        self._firewall_error = ""
+
+    def _retry_firewall(self) -> bool:
+        """Re-run the last failed refresh (watchdog); True once it succeeded."""
+        if not self._firewall_error:
+            return True
+        with self._lock:
+            running = self._home_mode() and bool(self._state.get("running"))
+            vpn_running = self._is_openvpn_running() if not running else False
+            self._apply_firewall(vpn_running=vpn_running, home=running)
+            return not self._firewall_error
+
+    def _apply_closed_firewall(self) -> None:
+        """Minimal closed set: no forwarding at all, marked traffic only via tun0."""
+        self._fw(["iptables", "-P", "FORWARD", "DROP"])
+        self._fw(["iptables", "-F", "FORWARD"])
+        self._fw(["ip6tables", "-P", "FORWARD", "DROP"], required=False)
+        self._fw(["ip6tables", "-F", "FORWARD"], required=False)
+        self._apply_filter_chains(passthrough=False)
+
+    def _install_firewall(self, *, vpn_running: bool, home: bool) -> None:
         # Always drop unknown forwarded traffic by default.
-        self._runner(["iptables", "-P", "FORWARD", "DROP"])
-        self._runner(["iptables", "-F", "FORWARD"])
-        self._runner(["iptables", "-t", "nat", "-F", "POSTROUTING"])
-        self._runner(["iptables", "-t", "mangle", "-F", "FORWARD"])
+        self._fw(["iptables", "-P", "FORWARD", "DROP"])
+        self._fw(["iptables", "-F", "FORWARD"])
+        self._fw(["iptables", "-t", "nat", "-F", "POSTROUTING"])
+        self._fw(["iptables", "-t", "mangle", "-F", "FORWARD"])
         self._ensure_home_acct_chain()
-        self._apply_input_chains()
 
         # Clamp TCP MSS so double-encapsulated WireGuard/Tailscale -> OpenVPN never stalls.
-        self._runner(
+        self._fw(
             [
                 "iptables",
                 "-t",
@@ -1255,7 +1393,7 @@ class LinuxVpnGateway:
 
         # Forward wg0 & tailscale0 <-> tun0 and NAT out tun0.
         for client_if in CLIENT_INTERFACES:
-            self._runner(
+            self._fw(
                 [
                     "iptables",
                     "-A",
@@ -1268,7 +1406,7 @@ class LinuxVpnGateway:
                     "ACCEPT",
                 ]
             )
-            self._runner(
+            self._fw(
                 [
                     "iptables",
                     "-A",
@@ -1285,7 +1423,7 @@ class LinuxVpnGateway:
                     "ACCEPT",
                 ]
             )
-        self._runner(
+        self._fw(
             [
                 "iptables",
                 "-t",
@@ -1302,10 +1440,10 @@ class LinuxVpnGateway:
         # Block IPv6 forwarding from clients (OpenVPN relays are IPv4-only).
         # Returning icmp6-adm-prohibited makes iOS Happy Eyeballs fall back to
         # IPv4 over tun0 immediately instead of stalling on IPv6 timeouts.
-        self._runner(["ip6tables", "-P", "FORWARD", "DROP"])
-        self._runner(["ip6tables", "-F", "FORWARD"])
+        self._fw(["ip6tables", "-P", "FORWARD", "DROP"], required=False)
+        self._fw(["ip6tables", "-F", "FORWARD"], required=False)
         for client_if in CLIENT_INTERFACES:
-            self._runner(
+            self._fw(
                 [
                     "ip6tables",
                     "-A",
@@ -1316,7 +1454,8 @@ class LinuxVpnGateway:
                     "REJECT",
                     "--reject-with",
                     "icmp6-adm-prohibited",
-                ]
+                ],
+                required=False,
             )
 
         # Allow client -> eth0 passthrough when VPN is intentionally disconnected,
@@ -1326,10 +1465,10 @@ class LinuxVpnGateway:
         passthrough = home or (
             not vpn_running and (not self._killswitch or self._user_disconnected)
         )
-        self._apply_tunnel_output_chains(passthrough=passthrough)
+        self._apply_filter_chains(passthrough=passthrough)
         if passthrough:
             for client_if in CLIENT_INTERFACES:
-                self._runner(
+                self._fw(
                     [
                         "iptables",
                         "-A",
@@ -1342,7 +1481,7 @@ class LinuxVpnGateway:
                         "ACCEPT",
                     ]
                 )
-                self._runner(
+                self._fw(
                     [
                         "iptables",
                         "-A",
@@ -1359,7 +1498,7 @@ class LinuxVpnGateway:
                         "ACCEPT",
                     ]
                 )
-            self._runner(
+            self._fw(
                 [
                     "iptables",
                     "-t",
@@ -1373,7 +1512,38 @@ class LinuxVpnGateway:
                 ]
             )
 
-    def _apply_input_chains(self) -> None:
+    def _apply_filter_chains(self, *, passthrough: bool) -> None:
+        """Swap FREEVPN_IN and FREEVPN_OUT atomically, per address family.
+
+        One ``iptables-restore --noflush`` commit per tool (re)creates both
+        chains, flushes them, refills them and puts their jumps first in
+        INPUT/OUTPUT, so there is never a moment with an empty chain behind
+        an ACCEPT policy. The jump is only re-inserted (``-D`` then ``-I 1``)
+        inside the same commit when ``-C`` says it already exists.
+        """
+        for tool, in_chain, out_chain in (
+            ("iptables", INPUT_CHAIN, TUNNEL_OUT_CHAIN),
+            ("ip6tables", INPUT6_CHAIN, TUNNEL_OUT6_CHAIN),
+        ):
+            required = tool == "iptables"
+            lines = [
+                "*filter",
+                f":{in_chain} - [0:0]",
+                f":{out_chain} - [0:0]",
+                f"-F {in_chain}",
+                f"-F {out_chain}",
+            ]
+            for parent, chain in (("INPUT", in_chain), ("OUTPUT", out_chain)):
+                present = self._fw([tool, "-C", parent, "-j", chain], check=False, required=required)
+                if present is not None and present.returncode == 0:
+                    lines.append(f"-D {parent} -j {chain}")
+                lines.append(f"-I {parent} 1 -j {chain}")
+            lines.extend(" ".join(rule) for rule in self._input_chain_rules(in_chain))
+            lines.extend(" ".join(rule) for rule in self._output_chain_rules(out_chain, passthrough=passthrough))
+            lines.append("COMMIT")
+            self._fw([f"{tool}-restore", "--noflush"], input_text="\n".join(lines) + "\n", required=required)
+
+    def _input_chain_rules(self, chain: str) -> List[List[str]]:
         """Keep the gateway's own services off the relay and peer interfaces.
 
         tun0 carries an address handed out by an untrusted relay, so nothing
@@ -1382,20 +1552,14 @@ class LinuxVpnGateway:
         the relay and anything else listening on 0.0.0.0). Replies to the
         gateway's own connections pass; eth0 and lo are left alone.
         """
-        for tool, chain in (("iptables", INPUT_CHAIN), ("ip6tables", INPUT6_CHAIN)):
-            self._runner([tool, "-N", chain])
-            self._runner([tool, "-D", "INPUT", "-j", chain])
-            self._runner([tool, "-I", "INPUT", "1", "-j", chain])
-            self._runner([tool, "-F", chain])
-            self._runner(
-                [tool, "-A", chain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"]
-            )
-            self._runner([tool, "-A", chain, "-i", TUN_INTERFACE, "-j", "DROP"])
-            for client_if in CLIENT_INTERFACES:
-                self._runner(
-                    [tool, "-A", chain, "-i", client_if, "-p", "tcp", "--dport", str(self.web_port), "-j", "ACCEPT"]
-                )
-                self._runner([tool, "-A", chain, "-i", client_if, "-j", "DROP"])
+        rules = [
+            ["-A", chain, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+            ["-A", chain, "-i", TUN_INTERFACE, "-j", "DROP"],
+        ]
+        for client_if in CLIENT_INTERFACES:
+            rules.append(["-A", chain, "-i", client_if, "-p", "tcp", "--dport", str(self.web_port), "-j", "ACCEPT"])
+            rules.append(["-A", chain, "-i", client_if, "-j", "DROP"])
+        return rules
 
     def _home_acct_specs(self) -> List[List[str]]:
         specs: List[List[str]] = []
@@ -1458,36 +1622,34 @@ class LinuxVpnGateway:
             # Tunnel rx is what phones sent (upload); tx is what they received.
             return (down + self._tunnel_tx_bytes, up + self._tunnel_rx_bytes)
 
-    def _apply_tunnel_output_chains(self, *, passthrough: bool) -> None:
+    def _output_chain_rules(self, chain: str, *, passthrough: bool) -> List[List[str]]:
         """Kernel kill switch for Quick Tunnel traffic (sing-box sockets, fwmark 0x100).
 
-        Marked traffic may never reach loopback, the WireGuard subnet, private,
-        link-local or CGNAT space (the gateway's own services, the Docker host
-        and the home LAN), and otherwise only leaves via tun0. It may use eth0
-        only when the VPN is intentionally off (or the kill switch is disabled);
-        otherwise it is rejected so phone traffic never leaks while switching or
-        after a relay crash. Marked IPv6 is always rejected (relays are
-        IPv4-only). Nothing marked legitimately uses lo: sing-box resolves via
-        1.1.1.1/9.9.9.9 and the relay's loopback notifier is unmarked.
+        Marked traffic may never reach loopback, this gateway's own eth0
+        address, the WireGuard subnet, private, link-local or CGNAT space
+        (the gateway's own services, the Docker host and the home LAN), and
+        otherwise only leaves via tun0. It may use eth0 only when the VPN is
+        intentionally off (or the kill switch is disabled); whatever is left
+        is rejected in both states, so a locally assigned public address or
+        any other interface never falls through to OUTPUT's ACCEPT policy.
+        Marked IPv6 is always rejected (relays are IPv4-only). Nothing marked
+        legitimately uses lo: sing-box resolves via 1.1.1.1/9.9.9.9 and the
+        relay's loopback notifier is unmarked.
         """
-        for tool, chain in (("iptables", TUNNEL_OUT_CHAIN), ("ip6tables", TUNNEL_OUT6_CHAIN)):
-            self._runner([tool, "-N", chain])
-            self._runner([tool, "-D", "OUTPUT", "-j", chain])
-            self._runner([tool, "-I", "OUTPUT", "1", "-j", chain])
-            self._runner([tool, "-F", chain])
-
-        mark = ["-m", "mark", "--mark", TUNNEL_FWMARK_MASK]
-        out4 = ["iptables", "-A", TUNNEL_OUT_CHAIN, *mark]
+        mark = ["-A", chain, "-m", "mark", "--mark", TUNNEL_FWMARK_MASK]
+        if chain == TUNNEL_OUT6_CHAIN:
+            return [[*mark, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"]]
+        reject = ["-j", "REJECT", "--reject-with", "icmp-net-prohibited"]
+        rules = [[*mark, "-o", "lo", *reject]]
+        if self._eth_ip:
+            rules.append([*mark, "-d", f"{self._eth_ip}/32", *reject])
         for cidr in TUNNEL_PRIVATE_V4:
-            self._runner([*out4, "-d", cidr, "-j", "REJECT", "--reject-with", "icmp-net-prohibited"])
-        self._runner([*out4, "-o", TUN_INTERFACE, "-j", "ACCEPT"])
+            rules.append([*mark, "-d", cidr, *reject])
+        rules.append([*mark, "-o", TUN_INTERFACE, "-j", "ACCEPT"])
         if passthrough:
-            self._runner([*out4, "-o", self._eth_if, "-j", "ACCEPT"])
-        else:
-            self._runner([*out4, "-j", "REJECT", "--reject-with", "icmp-net-prohibited"])
-
-        out6 = ["ip6tables", "-A", TUNNEL_OUT6_CHAIN, *mark]
-        self._runner([*out6, "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"])
+            rules.append([*mark, "-o", self._eth_if, "-j", "ACCEPT"])
+        rules.append([*mark, *reject])
+        return rules
 
     def render_client_config(
         self,
@@ -2013,7 +2175,7 @@ class LinuxVpnGateway:
                 "freevpn-phone-connect",
                 f"Phone connected. Starting {geo.country_name(target)} VPN...",
                 target,
-                lambda: self.connect(country=target, provider=provider),
+                lambda: self.connect(country=target, provider=provider, _automatic=True),
             )
         finally:
             with self._tunnel_lock:
@@ -2030,7 +2192,8 @@ class LinuxVpnGateway:
 
         ``connect`` defaults to the ``auto_connect_on_client`` setting. The
         connect is explicit (the user tapped Import), so the post-disconnect
-        cooldown does not apply.
+        cooldown does not apply; it still dials with the kill switch closed
+        like every connect the gateway starts on its own.
         """
         cfg = self.render_tunnel_client_config(public_origin=public_origin)
         want = self._auto_connect_on_client_enabled() if connect is None else bool(connect)
@@ -2043,7 +2206,7 @@ class LinuxVpnGateway:
             with self._lock:
                 target = geo.normalize_country(country or self._state.get("country") or "US")
                 provider = self._requested_provider
-            self.connect_async(country=target, provider=provider)
+            self.connect_async(country=target, provider=provider, _automatic=True)
             vpn = "starting"
         return {**cfg, "vpn": vpn, "status": self.status(check_egress=False)}
 
@@ -2143,11 +2306,62 @@ class LinuxVpnGateway:
             return key
 
     @property
+    def relay_notify_secret_file(self) -> Path:
+        return self.tunnel_dir / "relay_notify_key"
+
+    def ensure_relay_notify_key(self) -> str:
+        """Return the relay -> gateway notifier secret, creating it (0600) once.
+
+        ``freevpn-relay`` sends it as ``X-FreeVPN-Internal-Key`` on
+        ``POST /api/relay/event``. It is internal to the container and distinct
+        from both the relay client key and the profile key phones hold.
+        """
+        with self._tunnel_lock:
+            if self._relay_notify_secret:
+                return self._relay_notify_secret
+            self.tunnel_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                key = self.relay_notify_secret_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                key = ""
+            if len(key) < 32:
+                key = secrets.token_urlsafe(24)
+                _write_private(self.relay_notify_secret_file, key + "\n")
+            self._relay_notify_secret = key
+            return key
+
+    def verify_relay_notify_key(self, candidate: str) -> bool:
+        key = self.ensure_relay_notify_key()
+        if not candidate or len(str(candidate)) > 128:
+            return False
+        # Bytes, not str: compare_digest raises on non-ASCII text (header
+        # values arrive latin-1 decoded), which must be a plain False.
+        return hmac.compare_digest(
+            str(candidate).encode("utf-8", "surrogateescape"), key.encode("utf-8")
+        )
+
+    @property
     def relay_enabled(self) -> bool:
         return bool(self.relay_host)
 
     def _relay_files_ready(self) -> bool:
-        return self.relay_cert.is_file() and self.relay_key_file.is_file()
+        """Both certificate files exist and this process can read them.
+
+        The container runs with ``cap_drop: ALL``, so root no longer reads a
+        bind-mounted key owned by another uid; that used to fail silently in
+        freevpn-relay, which is reported as ``relay_error`` instead.
+        """
+        self._relay_error = ""
+        for path in (self.relay_cert, self.relay_key_file):
+            if not path.is_file():
+                return False
+            if not os.access(path, os.R_OK):
+                self._relay_error = (
+                    f"relay certificate not readable: {path} (make /certs readable by root "
+                    "inside the container; CAP_DAC_OVERRIDE is dropped)"
+                )
+                return False
+        return True
 
     def _relay_command(self, binary: str) -> List[str]:
         return [
@@ -2158,16 +2372,18 @@ class LinuxVpnGateway:
             "--key-file", str(self.relay_secret_file),
             "--fwmark", hex(TUNNEL_FWMARK),
             "--notify-url", f"http://127.0.0.1:{self.web_port}/api/relay/event",
-            "--notify-secret-file", str(self.tunnel_dir / "profile_key"),
+            "--notify-secret-file", str(self.relay_notify_secret_file),
         ]
 
     def _ensure_relay(self) -> None:
         """Start freevpn-relay when a relay host and its certificate are configured."""
         if not self.relay_enabled or not self._relay_files_ready():
             self._relay_ready = False
+            if self._relay_error:
+                print(self._relay_error, flush=True)
             return
         self.ensure_relay_key()
-        self._ensure_tunnel_secrets()  # profile_key authenticates its events
+        self.ensure_relay_notify_key()  # authenticates its /api/relay/event reports
         if self._runner is not _default_runner:
             self._relay_ready = True
             return
@@ -2227,7 +2443,11 @@ class LinuxVpnGateway:
         self.stop_scheduler()
 
     def relay_status(self) -> Dict[str, Any]:
-        return {"relay_enabled": self.relay_enabled, "relay_ready": self._relay_alive()}
+        return {
+            "relay_enabled": self.relay_enabled,
+            "relay_ready": self._relay_alive(),
+            "relay_error": self._relay_error if self.relay_enabled else "",
+        }
 
     def relay_config(self, public_origin: str = "") -> Dict[str, Any]:
         """What the PWA needs to offer the no-app Apple profile."""
@@ -2285,12 +2505,19 @@ class LinuxVpnGateway:
         """
         if event not in RELAY_EVENTS:
             raise ValueError(f"event must be one of {', '.join(RELAY_EVENTS)}")
-        if isinstance(rx, bool) or isinstance(tx, bool):
-            raise ValueError("rx and tx must be integers")
-        try:
-            rx_n, tx_n = max(0, int(rx or 0)), max(0, int(tx or 0))
-        except (TypeError, ValueError):
-            raise ValueError("rx and tx must be integers") from None
+        counters = []
+        for value in (rx, tx):
+            # JSON numbers only when they are integers: json.loads also yields
+            # floats, Infinity and NaN, and int(inf) raises OverflowError.
+            if value is None:
+                value = 0
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("rx and tx must be integers")
+            try:
+                counters.append(max(0, min(int(value), RELAY_COUNTER_MAX)))
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("rx and tx must be integers") from None
+        rx_n, tx_n = counters
         if event == "connect":
             self.record_tunnel_connect()
         elif event == "disconnect":
@@ -2782,9 +3009,12 @@ class LinuxVpnGateway:
         except (OSError, ValueError, IndexError):
             return None
 
+    def _openvpn_alive(self, pid: Optional[int]) -> bool:
+        """``pid`` is alive and still OpenVPN (not a reused pid after a restart)."""
+        return _pid_alive(pid, comm=OPENVPN_COMM)
+
     def _is_openvpn_running(self) -> bool:
-        pid = self._read_pid()
-        return _pid_alive(pid)
+        return self._openvpn_alive(self._read_pid())
 
     def _is_tun_up(self) -> bool:
         res = self._runner(["ip", "link", "show", TUN_INTERFACE])
@@ -2825,15 +3055,18 @@ class LinuxVpnGateway:
             if any(not extract_inline_block(raw_cfg, tag) for tag in REQUIRED_INLINE_BLOCKS):
                 continue
             sanitized = sanitize_ovpn_config(raw_cfg)
+            host = _profile_host(srv)
+            if not host:
+                continue
             if usable_primary is None:
                 usable_primary = srv
                 primary_cfg = sanitized
                 for tag in ALL_INLINE_BLOCKS:
                     blocks[tag] = extract_inline_block(sanitized, tag)
-                remotes.append((srv.ip or srv.hostname, int(srv.port), srv.proto or "udp"))
+                remotes.append((host, int(srv.port), srv.proto or "udp"))
                 continue
             if all(blocks[tag] == extract_inline_block(sanitized, tag) for tag in ALL_INLINE_BLOCKS):
-                remotes.append((srv.ip or srv.hostname, int(srv.port), srv.proto or "udp"))
+                remotes.append((host, int(srv.port), srv.proto or "udp"))
             if len(remotes) >= max_remotes:
                 break
 
@@ -2890,6 +3123,7 @@ class LinuxVpnGateway:
             )
             lines.extend(_preserved_directives(primary_cfg))
 
+        lines.extend(PROFILE_ROUTE_DIRECTIVES)
         lines.extend(f'pull-filter ignore "{option}"' for option in PULL_FILTER_IGNORES)
         lines.extend(
             [
@@ -3072,15 +3306,16 @@ class LinuxVpnGateway:
 
     def _stop_openvpn_process(self) -> None:
         pid = self._read_pid()
-        if pid and _pid_alive(pid):
+        # Only ever signal a pid that still belongs to OpenVPN.
+        if pid and self._openvpn_alive(pid):
             try:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
             deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline and _pid_alive(pid):
+            while time.monotonic() < deadline and self._openvpn_alive(pid):
                 time.sleep(0.1)
-            if _pid_alive(pid):
+            if self._openvpn_alive(pid):
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
@@ -3113,6 +3348,7 @@ class LinuxVpnGateway:
         _from_rotate: bool = False,
         _end_reason: Optional[str] = None,
         _resume: bool = False,
+        _automatic: bool = False,
     ) -> Dict[str, Any]:
         """Connect to ``country``; Auto mode (no ``provider``) picks the fastest provider.
 
@@ -3123,7 +3359,11 @@ class LinuxVpnGateway:
         Auto mode, providers already visited by earlier rotations.
         ``_end_reason`` overrides how an open history session is closed.
         ``_resume`` (boot reconnect of a tunnel the last run had armed) keeps
-        the kill switch closed while dialing instead of passthrough.
+        the kill switch closed while dialing instead of passthrough, and so
+        does ``_automatic``: a connect nobody pressed a button for (phone
+        arrival, boot schedule, phone setup) must not open wg0 -> eth0 for the
+        dial, and a failed dial stays closed. Only an explicit user connect
+        from an idle gateway keeps passthrough while dialing.
 
         ``provider="home"``, or Auto mode for the home server's own country,
         uses the Home Server exit (:meth:`_connect_home`) instead of OpenVPN.
@@ -3170,10 +3410,12 @@ class LinuxVpnGateway:
                 self._stop_openvpn_process()
                 if _resume:
                     self._resume_country = None
+                elif _automatic:
+                    self._user_disconnected = False
                 elif not self._wd_reconnecting:
-                    # A watchdog failover or boot resume keeps the kill switch
-                    # armed; a user connect from an idle gateway keeps
-                    # passthrough while dialing.
+                    # A watchdog failover, boot resume or automatic connect
+                    # keeps the kill switch armed; a user connect from an idle
+                    # gateway keeps passthrough while dialing.
                     self._user_disconnected = not was_running
                 self._apply_firewall(vpn_running=False)
                 bad = set(self._state.get("bad_servers") or [])
@@ -3320,7 +3562,7 @@ class LinuxVpnGateway:
                 while time.monotonic() < deadline:
                     if pid is None:
                         pid = self._read_pid()
-                    elif not _pid_alive(pid):
+                    elif not self._openvpn_alive(pid):
                         break
                     if not tun_up:
                         link = self._runner(["ip", "link", "show", TUN_INTERFACE])
@@ -3334,7 +3576,7 @@ class LinuxVpnGateway:
                                 break
                     time.sleep(0.5)
 
-                if pid and _pid_alive(pid) and tun_up and egress_info and egress_info.country_code.upper() == target:
+                if pid and self._openvpn_alive(pid) and tun_up and egress_info and egress_info.country_code.upper() == target:
                     egress_city, egress_region = self._egress_location(egress_info)
                     with self._lock:
                         self._user_disconnected = False
@@ -3712,6 +3954,7 @@ class LinuxVpnGateway:
         killswitch: Optional[bool] = None,
         index: int = 0,
         _resume: bool = False,
+        _automatic: bool = False,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
@@ -3728,8 +3971,9 @@ class LinuxVpnGateway:
             detail,
             target,
             lambda: (
-                # Only a boot resume carries the private kwargs, so ordinary
-                # callers (and their tests) see the public signature.
+                # Only a boot resume or an automatic connect carries the private
+                # kwargs, so ordinary callers (and their tests) see the public
+                # signature.
                 self.connect(
                     country=target,
                     provider=provider,
@@ -3740,6 +3984,15 @@ class LinuxVpnGateway:
                     _resume=True,
                 )
                 if _resume
+                else self.connect(
+                    country=target,
+                    provider=provider,
+                    server_id=server_id,
+                    killswitch=killswitch,
+                    index=index,
+                    _automatic=True,
+                )
+                if _automatic
                 else self.connect(
                     country=target,
                     provider=provider,
@@ -3816,6 +4069,8 @@ class LinuxVpnGateway:
         """One health check; returns the action taken (for logs and tests)."""
         if self._runner is _default_runner and self._singbox_proc is not None and not self._singbox_alive():
             self._ensure_singbox()
+        if self._firewall_error and not self._retry_firewall():
+            return "firewall_retry"
 
         with self._lock:
             busy = bool(
@@ -4007,7 +4262,7 @@ class LinuxVpnGateway:
             # The resume rides along so the kill switch stays closed while dialing.
             self.connect_async(country=country, provider=ac.get("provider"), _resume=True)
         else:
-            self.connect_async(country=country, provider=ac.get("provider"))
+            self.connect_async(country=country, provider=ac.get("provider"), _automatic=True)
         return True
 
     # -- favorites -----------------------------------------------------------
@@ -4154,6 +4409,7 @@ class LinuxVpnGateway:
                 "connected_at": self._state.get("connected_at") if alive else None,
                 "killswitch": self._killswitch,
                 "error": self._state.get("error"),
+                "firewall_error": self._firewall_error,
                 "home_exit": self._home_info(),
                 **wg,
                 "ts_installed": ts.get("ts_installed", False),

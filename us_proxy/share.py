@@ -85,10 +85,14 @@ def _handler_for(
 
     class ProfileHandler(http.server.BaseHTTPRequestHandler):
         def _allowed(self) -> bool:
-            path = unquote(urlsplit(self.path).path)
-            # Constant-time per candidate: the token is the only thing
-            # standing between the LAN and the profile.
-            return any(hmac.compare_digest(path, allowed) for allowed in allowed_paths)
+            # Compared as bytes: compare_digest raises on non-ASCII str, and a
+            # request path is attacker-chosen.  Constant-time per candidate:
+            # the token is the only thing standing between the LAN and the
+            # profile.
+            path = unquote(urlsplit(self.path).path).encode("utf-8", "surrogateescape")
+            return any(
+                hmac.compare_digest(path, allowed.encode("utf-8")) for allowed in allowed_paths
+            )
 
         def _send(self, include_body: bool) -> None:
             if not self._allowed():
