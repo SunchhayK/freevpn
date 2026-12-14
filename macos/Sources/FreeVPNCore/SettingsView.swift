@@ -177,10 +177,26 @@ struct GeneralSettingsPane: View {
             Section("About") {
                 LabeledContent("Version", value: AppVersion.display)
                 if let helper = store.helperStatus {
-                    LabeledContent(
-                        "Privileged helper",
-                        value: helper.installed ? "v\(helper.version.isEmpty ? "?" : helper.version)" : "Not installed"
-                    )
+                    LabeledContent("One-Click helper") {
+                        HStack(spacing: 8) {
+                            Text(helperStatusText(helper))
+                                .foregroundColor(.secondary)
+                            if store.isConfiguringHelper {
+                                ProgressView().controlSize(.small)
+                            } else if store.isOneClickEnabled {
+                                Button("Remove") { Task { await store.disableOneClick() } }
+                                    .controlSize(.small)
+                            } else {
+                                Button(store.needsHelperUpdate ? "Update" : "Install") {
+                                    Task { await store.enableOneClick() }
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    Text("Lets FreeVPN connect without asking for your password.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
             }
         }
@@ -188,6 +204,12 @@ struct GeneralSettingsPane: View {
         .onAppear {
             launchAtLogin = LoginItem.isEnabled
         }
+    }
+
+    private func helperStatusText(_ helper: HelperStatusResponse) -> String {
+        guard helper.installed else { return "Not installed" }
+        let version = "v\(helper.version.isEmpty ? "?" : helper.version)"
+        return store.needsHelperUpdate ? "\(version) · update available" : version
     }
 }
 

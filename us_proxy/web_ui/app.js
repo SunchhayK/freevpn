@@ -162,7 +162,7 @@
 
   function fmtPing(ms) {
     const val = Number(ms) || 0;
-    return val > 0 ? `${Math.round(val)}ms` : "";
+    return val > 0 ? `${Math.round(val)} ms` : "";
   }
 
   function countryProviderDetails(c) {
@@ -510,7 +510,7 @@
     return { code, name: (st.running && st.country_name) || (countryObj && countryObj.name) || code };
   }
 
-  // "📍 Seattle, Washington" under the country name: the verified exit once
+  // "Seattle, Washington" under the country name: the verified exit once
   // connected, the relay being dialed while connecting, and the country's
   // known cities before connecting.
   function renderActiveLocation(place, { running, isConnecting, isDisconnecting, countryObj }) {
@@ -537,11 +537,8 @@
     el.hidden = !text;
     el.className = "hero-location" + (kind ? " " + kind : "");
     $("activeLocationText").textContent = text;
-    $("activeLocationTag").textContent = kind === "exit"
-      ? t("place.exit")
-      : kind === "relay"
-        ? t("place.relay")
-        : "";
+    // The verified exit needs no tag; only a relay-only place is marked.
+    $("activeLocationTag").textContent = kind === "relay" ? t("place.relay") : "";
     el.title = title;
   }
 
@@ -607,6 +604,7 @@
     $("powerBtn").title = (running ? t("hero.disconnect") : t("hero.connect")) + " (c)";
     $("powerBtn").querySelector(".power-icon").hidden = busy;
     $("powerSpinner").hidden = !busy;
+    // Idle and verified need no caption: the top bar and meta line say it.
     $("powerLabel").textContent = isDisconnecting
       ? t("power.disconnecting")
       : isConnecting
@@ -617,9 +615,7 @@
             ? t("power.notVerified")
             : verifying
               ? t("power.verifying")
-              : deviceVerified
-                ? t("power.protected", { country: code })
-                : t("power.tap");
+              : "";
     $("powerLabel").className = "power-label " + visualState;
 
     $("activeFlag").textContent = flagOf(code);
@@ -628,19 +624,20 @@
     const autoMode = running ? isAutoMode(st) : state.selectedProvider === "all";
     const activeName = st.provider_name || providerLabel(st.provider);
     const badge = $("activeProvider");
-    if (running) {
-      badge.textContent = autoMode ? t("hero.autoWith", { provider: activeName }) : activeName;
-    } else {
-      badge.textContent = autoMode ? t("hero.autoFastest") : providerLabel(state.selectedProvider);
-    }
+    // Connected: the provider in use. Idle: what a tap would use (Auto or a pin).
+    badge.textContent = running ? activeName : (autoMode ? providerLabel("all") : providerLabel(state.selectedProvider));
     const canSwitchToAuto = running && !busy && !autoMode;
+    // Idle, the provider label opens the provider filter in the list below.
+    const canPick = !running && !busy;
     badge.className = "provider-badge" + (autoMode ? " auto" : " pinned") + (canSwitchToAuto ? " switchable" : "");
-    badge.disabled = !canSwitchToAuto;
+    badge.disabled = !(canSwitchToAuto || canPick);
     badge.title = canSwitchToAuto
       ? `Pinned to ${activeName}. Tap to switch back to Auto (fastest provider).`
-      : autoMode
-        ? "Auto routing: the lowest-latency provider is picked for each country"
-        : "";
+      : canPick
+        ? "Choose a provider"
+        : autoMode
+          ? "Auto routing: the lowest-latency provider is picked for each country"
+          : "";
     $("rotateBtn").title = running && !autoMode
       ? `Rotate to another ${activeName} server`
       : "Rotate to the next fastest provider";
@@ -653,21 +650,19 @@
     } else if (isConnecting) {
       $("activeSubtitle").textContent = t("hero.connectingTo", { country: placeCountry });
     } else if (running) {
-      // The city / area has its own line above; this one names the relay.
-      const subParts = [place.text ? "" : st.city, st.hostname].filter(Boolean);
-      $("activeSubtitle").textContent = subParts.join(" · ") || st.server || t("hero.connected");
-    } else if (countryObj) {
-      const fastest = countryObj.best_provider
-        ? " · " + t("hero.fastest", { provider: providerLabel(countryObj.best_provider) })
-        : "";
-      const ping = countryObj.best_ping_ms ? ` ${countryObj.best_ping_ms} ms` : "";
-      $("activeSubtitle").textContent = t("hero.serversAvailable", { n: countryObj.servers }) + fastest + ping;
+      // The city / area line covers a known exit; otherwise name the relay.
+      $("activeSubtitle").textContent = place.text ? "" : ([st.city, st.hostname].filter(Boolean).join(" · ") || st.server || t("hero.connected"));
     } else {
-      $("activeSubtitle").textContent = t("hero.ready");
+      // Idle: the known-cities line and "Ready to connect" below say enough.
+      $("activeSubtitle").textContent = "";
     }
+    $("activeSubtitle").title = running ? [st.hostname, st.server].filter(Boolean).join(" · ") : "";
 
+    // One meta line: the VPN IP (tap to copy), provider, and a compact proof
+    // badge. The label only appears when the IP shown is this device's own.
     const ipEl = $("ipValue");
     const onPhone = !isDesktopPlatform(state.platform);
+    $("ipLabel").hidden = !deviceBypassed;
     if (isDisconnecting) {
       $("ipLabel").textContent = t("hero.status");
       ipEl.textContent = t("status.disconnecting");
@@ -686,18 +681,20 @@
       ipEl.className = "ip-value mono warn";
     } else if (checkFailed) {
       $("ipLabel").textContent = t("hero.status");
-      ipEl.textContent = t("status.checkFailed");
-      ipEl.className = "ip-value error";
+      ipEl.textContent = st.ip || t("status.checkFailed");
+      ipEl.className = "ip-value" + (st.ip ? " mono" : " error");
     } else {
       $("ipLabel").textContent = t("hero.status");
-      ipEl.textContent = running ? t("hero.verifying") : t("hero.notConnected");
-      ipEl.className = "ip-value";
+      ipEl.textContent = running ? (st.ip || t("hero.verifying")) : t("hero.ready");
+      ipEl.className = "ip-value" + (running && st.ip ? " mono" : "");
     }
     $("copyIpBtn").hidden = !(deviceVerified && st.ip);
+    ipEl.title = deviceVerified && st.ip ? t("hero.verifiedIp") + " · " + t("btn.copy") : "";
 
-    // Proof line under the IP: what was checked, and when.
+    // Proof badge on the meta line: "Verified" when fine; the full sentence
+    // sits in its tooltip. Problems get the notice below instead.
     const verifyRow = $("verifyRow");
-    verifyRow.hidden = !running || busy;
+    verifyRow.hidden = !running || busy || deviceBypassed || checkFailed;
     if (!verifyRow.hidden) {
       const ago = V ? V.agoParts(state.verify.checkedAt, Date.now()) : { key: "verify.justNow", vars: {} };
       const agoText = t(ago.key, ago.vars);
@@ -711,15 +708,16 @@
       } else if (checkFailed) {
         text = t("verify.failed", { ago: agoText });
       }
-      $("verifyText").textContent = text;
-      verifyRow.className = "verify-row " + protection.kind;
-      $("verifyBadge").textContent = deviceVerified ? "✓" : deviceBypassed || checkFailed ? "!" : "";
-      verifyRow.title = state.verify.checkedAt
-        ? t("verify.checkedAt", { time: new Date(state.verify.checkedAt).toLocaleTimeString() })
-        : "";
       const checking = Boolean(state.verifyInflight || state.verifyRetryTimer);
+      $("verifyText").textContent = deviceVerified && !checking ? t("hero.verified") : t("hero.checking");
+      verifyRow.className = "verify-row " + (checking && deviceVerified ? "verifying" : protection.kind);
+      $("verifyBadge").textContent = deviceVerified && !checking ? "✓" : "";
+      const when = state.verify.checkedAt
+        ? " · " + t("verify.checkedAt", { time: new Date(state.verify.checkedAt).toLocaleTimeString() })
+        : "";
+      $("verifyBtn").title = text + when + " · " + t("hero.recheck");
+      $("verifyBtn").setAttribute("aria-label", text + ". " + t("hero.recheck"));
       $("verifyBtn").disabled = checking || !V;
-      $("verifyBtn").textContent = checking ? t("hero.checking") : t("hero.recheck");
     }
 
     const noticeEl = $("deviceNotice");
@@ -744,7 +742,6 @@
       noticeEl.hidden = true;
     }
     $("noticeRecheckBtn").disabled = Boolean(state.verifyInflight || state.verifyRetryTimer);
-    $("verifyBtn").hidden = !noticeEl.hidden; // the notice carries its own Re-check
     $("rotateBtn").hidden = !running || busy || homeMode;
 
     const now = Date.now() / 1000;
@@ -820,7 +817,7 @@
       checkFailed || isDesktopPlatform(state.platform);
 
     const rateText = running && state.samples.length
-      ? `↓ ${$("downRate").textContent}` + (st.ping_ms ? ` · ${t("tele.ping", { ms: st.ping_ms })}` : "")
+      ? `↓ ${$("downRate").textContent}` + (st.ping_ms ? ` · ${Math.round(st.ping_ms)} ms` : "")
       : "";
     $("detailsSub").textContent = rateText;
 
@@ -849,23 +846,27 @@
     const container = $("providerPills");
     const total = state.providers.reduce((sum, p) => sum + (p.server_count || 0), 0);
     const items = [
-      { id: "all", label: total ? `${t("prov.autoAll")} ${total}` : t("prov.autoAll") },
-      ...state.providers.map((p) => ({ id: p.id, label: `${p.name} ${p.server_count || 0}` })),
+      { id: "all", label: t("prov.all"), count: total },
+      ...state.providers.map((p) => ({ id: p.id, label: p.name, count: p.server_count || 0 })),
     ];
     const current = items.find((i) => i.id === state.selectedProvider);
-    $("providerFilterValue").textContent = state.selectedProvider === "all"
-      ? t("hero.autoFastest")
-      : (current ? current.label.replace(/ \d+$/, "") : providerLabel(state.selectedProvider));
+    const filtered = state.selectedProvider !== "all";
+    $("providerFilterValue").textContent = filtered
+      ? (current ? current.label : providerLabel(state.selectedProvider))
+      : t("prov.all");
+    $("providerFilter").classList.toggle("active", filtered);
     container.innerHTML = "";
     items.forEach((item) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "prov-pill" + (item.id === "all" ? " auto" : "") + (state.selectedProvider === item.id ? " active" : "");
+      const cls = String(item.id).replace(/[^a-z0-9-]/gi, "");
+      btn.className = `prov-pill ${cls}` + (item.id === "all" ? " auto" : "") + (state.selectedProvider === item.id ? " active" : "");
       btn.setAttribute("aria-pressed", state.selectedProvider === item.id ? "true" : "false");
-      btn.textContent = item.label;
+      btn.innerHTML = `<span class="prov-name">${escapeHtml(item.label)}</span>` +
+        (item.count ? `<span class="prov-count">${escapeHtml(item.count)}</span>` : "");
       btn.title = item.id === "all"
         ? "Auto: connect to the lowest-latency provider in each country"
-        : `Only use ${item.label.replace(/ \d+$/, "")}`;
+        : `Only use ${item.label}`;
       btn.onclick = () => {
         state.selectedProvider = item.id;
         state.serversByCountry = {};
@@ -908,7 +909,7 @@
 
     const head = document.createElement("div");
     head.className = "chooser-head";
-    head.innerHTML = '<span class="chooser-title">Choose provider</span>';
+    head.innerHTML = '<span class="chooser-title">Provider</span>';
     const reping = document.createElement("button");
     reping.className = "chip-btn mini";
     reping.type = "button";
@@ -929,12 +930,13 @@
     auto.className = "route-card auto" + (autoHere ? " active" : "");
     auto.disabled = busy;
     const fastestLine = fastest
-      ? `Fastest: ${escapeHtml(fastest.name || providerLabel(fastest.id))}${fastest.best_ping_ms ? " · " + escapeHtml(fmtPing(fastest.best_ping_ms)) : ""}`
-      : "Lowest latency provider";
+      ? `${escapeHtml(fastest.id === "home" ? "Direct" : (fastest.name || providerLabel(fastest.id)))}${fastest.best_ping_ms ? " · " + escapeHtml(fmtPing(fastest.best_ping_ms)) : ""}`
+      : "Lowest latency";
     auto.innerHTML = `
-      <span class="route-name">⚡ Auto (Fastest)</span>
+      <span class="route-name"><span class="route-dot" aria-hidden="true"></span>Auto</span>
       <span class="route-sub">${fastestLine}</span>
     `;
+    auto.title = `Connect to ${c.name} using the fastest provider`;
     auto.onclick = (e) => {
       e.stopPropagation();
       connectCountry(c.code, "auto");
@@ -949,17 +951,17 @@
       chip.className = `route-card ${cls}` + (pinnedHere ? " active" : "") + (d.reachable === false ? " down" : "");
       chip.disabled = busy;
       const ping = d.reachable === false
-        ? '<span class="ping-badge ping-bad">down</span>'
+        ? '<span class="ping-text ping-down">down</span>'
         : d.best_ping_ms
-          ? `<span class="ping-badge ${pingClass(d.best_ping_ms)}">${escapeHtml(fmtPing(d.best_ping_ms))}</span>`
-          : '<span class="ping-badge">--</span>';
-      const count = d.servers ? ` <span class="route-count">(${escapeHtml(d.servers)})</span>` : "";
+          ? `<span class="ping-text ${pingClass(d.best_ping_ms)}">${escapeHtml(fmtPing(d.best_ping_ms))}</span>`
+          : d.id === "home" ? '<span class="ping-text ping-good">Direct</span>' : '<span class="ping-text">--</span>';
+      const count = d.servers ? `<span class="route-count">${escapeHtml(d.servers)}</span>` : "";
       const provCities = P.citiesSummary(d.cities, 2);
       chip.innerHTML = `
-        <span class="route-name">${escapeHtml(d.name || providerLabel(d.id))}${count}</span>
-        ${provCities ? `<span class="route-city">📍 ${escapeHtml(provCities)}</span>` : ""}
-        <span class="route-sub">${ping}${idx === 0 && d.best_ping_ms ? ' <span class="fastest-tag">fastest</span>' : ""}</span>
+        <span class="route-name"><span class="route-dot" aria-hidden="true"></span><span class="route-label">${escapeHtml(d.name || providerLabel(d.id))}</span>${count}</span>
+        <span class="route-sub">${ping}${provCities ? `<span class="route-city">${escapeHtml(provCities)}</span>` : ""}</span>
       `;
+      if (idx === 0 && d.best_ping_ms) chip.classList.add("fastest");
       chip.title = `Connect to ${c.name} using ${d.name || providerLabel(d.id)} only`;
       chip.onclick = (e) => {
         e.stopPropagation();
@@ -1005,6 +1007,9 @@
       hdr.setAttribute("aria-level", "3");
       hdr.textContent = region;
       list.appendChild(hdr);
+      const group = document.createElement("div");
+      group.className = "country-group";
+      list.appendChild(group);
 
       items.forEach((c) => {
         const row = document.createElement("div");
@@ -1029,31 +1034,32 @@
         row.setAttribute("aria-label", t("list.connectTo", { country: c.name }) + cityText + pingText);
         if (isSel) row.setAttribute("aria-current", "true");
 
+        // Line 2 names the fastest provider and how many others there are;
+        // the full list lives in the expanded drawer.
         const details = countryProviderDetails(c);
-        const fastestId = c.best_provider || (details[0] && details[0].best_ping_ms ? details[0].id : null);
-        const tags = details
-          .map((d) => {
-            const cls = String(d.id).replace(/[^a-z0-9-]/gi, "");
-            const fast = d.id === fastestId ? " fastest" : "";
-            return `<span class="mini-tag ${cls}${fast}">${escapeHtml(d.name || providerLabel(d.id))}</span>`;
-          })
-          .join("");
+        const fastestId = c.best_provider || (details[0] && details[0].id) || null;
+        const lead = details.find((d) => d.id === fastestId) || details[0];
+        const provNames = details.map((d) => d.name || providerLabel(d.id));
+        const leadName = lead ? (lead.id === "home" ? "Direct" : (lead.name || providerLabel(lead.id))) : "";
+        const provSummary = leadName + (details.length > 1 ? ` +${details.length - 1}` : "");
         const ping = c.is_home
           ? `<span class="mini-tag home" title="Direct exit through the home server">Home</span>`
           : c.best_ping_ms
-            ? `<span class="ping-badge ${pingClass(c.best_ping_ms)}" title="${c.latency_measured ? "Measured from the gateway" : "Reported by the provider"}">${escapeHtml(fmtPing(c.best_ping_ms))}</span>`
+            ? `<span class="country-ping ${pingClass(c.best_ping_ms)}" title="${c.latency_measured ? "Measured from the gateway" : "Reported by the provider"}">${escapeHtml(fmtPing(c.best_ping_ms))}</span>`
             : "";
 
-        const citiesText = P.citiesSummary(c.cities, 3);
+        const citiesText = P.citiesSummary(c.cities, 2);
         const cities = citiesText
-          ? `<div class="country-cities" title="${escapeHtml(t("place.cities", { cities: (c.cities || []).join(", ") }))}">📍 ${escapeHtml(citiesText)}</div>`
+          ? `<span class="country-cities" title="${escapeHtml(t("place.cities", { cities: (c.cities || []).join(", ") }))}">${escapeHtml(citiesText)}</span>`
+          : "";
+        const provs = provSummary
+          ? `<span class="country-provs" title="${escapeHtml(provNames.join(", ") + " · " + c.servers)}">${escapeHtml(provSummary)}</span>`
           : "";
         row.innerHTML = `
           <span class="flag">${flagOf(c.code)}</span>
           <div class="country-main">
-            <div class="country-title">${escapeHtml(c.name)} <span class="country-count">${escapeHtml(c.servers)}</span></div>
-            ${cities}
-            <div class="country-tags">${tags}</div>
+            <div class="country-title">${escapeHtml(c.name)}</div>
+            <div class="country-sub">${cities}${provs}</div>
           </div>
           ${ping}
         `;
@@ -1062,7 +1068,7 @@
         const star = document.createElement("button");
         star.type = "button";
         star.className = "star-btn" + (isFav ? " fav" : "");
-        star.textContent = isFav ? "★" : "☆";
+        star.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="${isFav ? "currentColor" : "none"}" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><polygon points="12 3 14.8 8.8 21 9.6 16.5 14 17.6 20.3 12 17.3 6.4 20.3 7.5 14 3 9.6 9.2 8.8"/></svg>`;
         star.dataset.focusKey = `${groupKey}:${c.code}:star`;
         star.setAttribute("aria-pressed", isFav ? "true" : "false");
         star.setAttribute("aria-label", t(isFav ? "fav.remove" : "fav.add", { country: c.name }));
@@ -1076,7 +1082,7 @@
         const exp = document.createElement("button");
         exp.type = "button";
         exp.className = "expand-btn";
-        exp.textContent = expanded ? "⌄" : "›";
+        exp.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 6 15 12 9 18"/></svg>';
         exp.title = t("list.expand", { country: c.name });
         exp.dataset.focusKey = `${groupKey}:${c.code}:exp`;
         exp.setAttribute("aria-label", exp.title);
@@ -1095,7 +1101,8 @@
 
         row.appendChild(star);
         row.appendChild(exp);
-        list.appendChild(row);
+        if (expanded) row.classList.add("expanded");
+        group.appendChild(row);
 
         if (state.expandedCountry === c.code) {
           const drawer = document.createElement("div");
@@ -1104,7 +1111,8 @@
 
           const label = document.createElement("div");
           label.className = "chooser-title servers-title";
-          label.textContent = "Servers (lowest latency first)";
+          label.textContent = "Servers";
+          label.title = "Lowest latency first";
           drawer.appendChild(label);
 
           const servers = state.serversByCountry[c.code];
@@ -1117,15 +1125,16 @@
               const item = document.createElement("div");
               item.className = "server-item" + (s.reachable === false ? " down" : "");
               const rtt = s.reachable === false
-                ? '<span class="ping-badge ping-bad">down</span>'
+                ? '<span class="ping-text ping-down">down</span>'
                 : s.ping_ms
-                  ? `<span class="ping-badge ${pingClass(s.ping_ms)}">${escapeHtml(fmtPing(s.ping_ms))}</span>`
+                  ? `<span class="ping-text ${pingClass(s.ping_ms)}"${s.measured_ping_ms ? ' title="Measured from the gateway"' : ""}>${escapeHtml(fmtPing(s.ping_ms))}</span>`
                   : "";
               const srvPlace = P.serverPlace(s);
+              const scls = String(s.provider || "").replace(/[^a-z0-9-]/gi, "");
               item.innerHTML = `
-                <div>
-                  <div><strong>${escapeHtml(srvPlace || s.hostname || s.ip)}</strong></div>
-                  <div class="server-meta">${srvPlace ? escapeHtml(s.hostname || s.ip) + " · " : ""}${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())}:${escapeHtml(s.port)}${s.measured_ping_ms ? " · measured" : ""}</div>
+                <div class="server-main">
+                  <div class="server-city"><span class="route-dot ${scls}" aria-hidden="true"></span>${escapeHtml(srvPlace || s.hostname || s.ip)}</div>
+                  <div class="server-meta">${srvPlace ? escapeHtml(s.hostname || s.ip) + " · " : ""}${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())} ${escapeHtml(s.port)}</div>
                 </div>
                 ${rtt}
               `;
@@ -1140,7 +1149,7 @@
               drawer.appendChild(item);
             });
           }
-          list.appendChild(drawer);
+          group.appendChild(drawer);
         }
       });
     });
@@ -1369,17 +1378,17 @@
     items.forEach((f) => {
       const c = state.countries.find((x) => x.code === f.country);
       const fullName = (c && c.name) || f.country;
-      const short = f.fav ? (f.label || fullName) : f.country;
+      const short = f.fav ? (f.label || fullName) : f.home ? "Home" : f.country;
       const chip = document.createElement("button");
       chip.type = "button";
       chip.setAttribute("role", "listitem");
       const active = activeCode === f.country &&
         (!f.provider || (!isAutoMode(st) && st.provider === f.provider));
-      chip.className = "quick-pill" + (active ? " active" : "") + (f.fav ? " fav" : "");
+      chip.className = "quick-pill" + (active ? " active" : "") + (f.fav ? " fav" : "") + (f.home ? " home" : "");
       chip.disabled = Boolean(state.action);
       const prov = f.provider
         ? `<span class="fav-prov">${escapeHtml(providerLabel(f.provider))}</span>`
-        : f.home ? `<span class="fav-prov">Home</span>` : "";
+        : "";
       chip.innerHTML = `<span class="flag" aria-hidden="true">${flagOf(f.country)}</span>` +
         `<span class="fav-name">${escapeHtml(short)}</span>${prov}`;
       const label = f.provider
@@ -1568,9 +1577,23 @@
   $("rotateBtn").onclick = rotate;
   $("activeProvider").onclick = () => {
     const st = state.status;
-    if (st.running && !isAutoMode(st) && !state.action) connectCountry(st.country, "auto");
+    if (st.running && !isAutoMode(st) && !state.action) {
+      connectCountry(st.country, "auto");
+    } else if (!st.running && !state.action) {
+      if ($("providerPills").hidden) $("providerFilter").click();
+      showAllCountries();
+    }
   };
   $("pingBtn").onclick = () => pingCountries({ force: true });
+  $("providerFilter").onclick = () => {
+    const pills = $("providerPills");
+    pills.hidden = !pills.hidden;
+    $("providerFilter").setAttribute("aria-expanded", pills.hidden ? "false" : "true");
+    if (!pills.hidden) {
+      const active = pills.querySelector(".prov-pill.active");
+      if (active) active.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  };
   $("refreshBtn").onclick = loadAll;
   $("dismissErrorBtn").onclick = () => showError("");
   $("searchInput").oninput = (e) => {
@@ -1580,11 +1603,24 @@
 
   $("copyIpBtn").onclick = async () => {
     if (!state.status.ip) return;
+    const btn = $("copyIpBtn");
     try {
       await navigator.clipboard.writeText(state.status.ip);
-      $("copyIpBtn").textContent = "Copied";
-      setTimeout(() => { $("copyIpBtn").textContent = "Copy"; }, 1400);
+      btn.classList.add("copied");
+      btn.title = t("btn.copied");
+      btn.setAttribute("aria-label", t("btn.copied"));
+      announce(t("btn.copied"));
+      clearTimeout(btn._copiedTimer);
+      btn._copiedTimer = setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.title = t("btn.copy");
+        btn.setAttribute("aria-label", t("btn.copy"));
+      }, 1400);
     } catch (_) {}
+  };
+  // The IP itself is the copy target too.
+  $("ipValue").onclick = () => {
+    if (!$("copyIpBtn").hidden) $("copyIpBtn").click();
   };
 
   $("killSwitchToggle").onchange = async (e) => {
