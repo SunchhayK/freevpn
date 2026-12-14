@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.4.0] - 2026-12-14
+
+### Changed
+
+- **Decluttered Phone & Web PWA (`us_proxy/web_ui/`):**
+  - Streamlined the topbar to a single row fitting down to 360px with zero horizontal overflow, placing status cleanly under the brand mark.
+  - Simplified the hero card to show country, monochrome-pin city/area, a single click-to-copy IP/provider/verified/rotate meta line (eliminating duplicate IPs, repeated Protected indicators, and verbose verification banners when verified), and edge-to-edge 44px-target quick-switch pills.
+  - Replaced nested country cards and per-row rainbow provider pills with a single hairline-divided grouped list, crisp 2-line rows (`city · provider`), and a unified single-row search + provider filter + ping toolbar; moved full provider routing cards (with colored dot indicators) and city-labeled servers into the expanded drawer.
+  - Refined `Details & tools`, slimmer bottom bar (with keyboard-accessible Kill Switch toggle), modal sheets (drag handle and 44px controls), and both dark and light palettes.
+- **Decluttered native macOS menu bar app (`macos/Sources/FreeVPNCore/`):**
+  - Hid the telemetry card while disconnected (revealing 5–6 countries at a glance) and collapsed connected telemetry into a single expandable 32pt live strip (`down / up / ping`) that opens on click for the sparkline, session totals, `pf`, DNS, relay host, and Speed Test.
+  - Streamlined the hero card (moving uptime into the connected meta strip, removing noisy `EXIT` badges and raw hostnames from primary view), replaced the clipped horizontal provider pill strip with a native `Menu` dropdown beside search, simplified country rows to hairline-divided 2-line entries, and cleaned up the header, footer, History, and Diagnostics views.
+
 ## [3.3.0] - 2026-12-14
 
 ### Added
