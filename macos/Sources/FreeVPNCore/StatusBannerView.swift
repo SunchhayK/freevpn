@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Offline and auto-reconnect banner shown above the hero card.
+/// Auto-reconnect progress banner shown above the hero card.
 public struct StatusBannerView: View {
     @ObservedObject public var store: VPNStore
     public let palette: FreeVPNPalette
@@ -26,7 +26,7 @@ public struct StatusBannerView: View {
             return false
         }()
         let tint = failed ? palette.danger : palette.amber
-        let message = store.reconnectState.message
+        let message = store.reconnectState.message(naming: store.countryName(for:))
 
         return HStack(spacing: 7) {
             Group {
@@ -78,16 +78,18 @@ public struct StatusBannerView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(tint.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
-            RoundedRectangle(cornerRadius: 9).stroke(tint.opacity(0.25), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.25), lineWidth: 1)
         )
     }
 
     private var bannerSymbol: String {
         switch store.reconnectState {
-        case .waitingForNetwork, .idle:
+        case .waitingForNetwork:
             return "wifi.slash"
+        case .idle:
+            return ""
         case .failed:
             return "exclamationmark.triangle.fill"
         case .waiting, .connecting:

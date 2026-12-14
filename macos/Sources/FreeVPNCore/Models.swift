@@ -812,14 +812,6 @@ public enum LocationLineKind: String, Sendable, Equatable {
     case relay
     /// Known cities of the selected country, before connecting.
     case cities
-
-    public var tag: String {
-        switch self {
-        case .exit: return "Exit"
-        case .relay: return "Relay"
-        case .cities: return ""
-        }
-    }
 }
 
 public enum ConnectionPhase: String, Sendable, Equatable {
@@ -835,21 +827,6 @@ public enum ConnectionPhase: String, Sendable, Equatable {
             return true
         case .disconnected, .connected:
             return false
-        }
-    }
-
-    public var statusLabel: String {
-        switch self {
-        case .connected:
-            return "Protected"
-        case .connecting:
-            return "Connecting..."
-        case .rotating:
-            return "Rotating..."
-        case .disconnecting:
-            return "Disconnecting..."
-        case .disconnected:
-            return "Unprotected"
         }
     }
 

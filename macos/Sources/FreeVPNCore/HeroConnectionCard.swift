@@ -17,6 +17,8 @@ public struct HeroConnectionCard: View {
     private var running: Bool { store.status.running }
     private var transitioning: Bool { store.phase.isTransitioning }
     private var offline: Bool { !store.networkOnline && !running && !transitioning }
+    /// Auto-reconnect is counting down or waiting for the network.
+    private var reconnectPending: Bool { store.reconnectState.isActive && !running && !transitioning }
 
     private var stateColor: Color {
         if offline { return palette.textMuted }
@@ -43,6 +45,10 @@ public struct HeroConnectionCard: View {
 
     /// Second line under the title. While connected it is the exit location.
     private var detail: String {
+        if reconnectPending {
+            // The banner above carries the specifics.
+            return "Auto-reconnect is on"
+        }
         if offline {
             return "Waiting for a network connection"
         }
@@ -58,9 +64,8 @@ public struct HeroConnectionCard: View {
         return "Your IP address and location are visible"
     }
 
-    private var killSwitchOn: Bool {
-        store.status.firewall || (running && store.killSwitchEnabled)
-    }
+    /// Only claim the firewall is up when the backend says pf is active.
+    private var killSwitchOn: Bool { store.status.firewall }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -68,6 +73,9 @@ public struct HeroConnectionCard: View {
             actionRow
             if running {
                 LiveStatsRow(store: store, meter: store.trafficMeter, palette: palette)
+            }
+            if store.isRunningSpeedTest || store.speedTestResult != nil {
+                speedTestLine
             }
             alerts
         }
@@ -89,7 +97,7 @@ public struct HeroConnectionCard: View {
                     .fill(stateColor.opacity(running || transitioning ? 0.16 : 0.12))
                 Circle()
                     .stroke(stateColor.opacity(0.45), lineWidth: 1.5)
-                if transitioning && !store.isPreviewMode {
+                if transitioning {
                     ProgressView()
                         .controlSize(.small)
                         .tint(palette.amber)
@@ -109,15 +117,12 @@ public struct HeroConnectionCard: View {
                         .foregroundColor(running ? palette.emerald : palette.textPrimary)
                         .lineLimit(1)
                     if running && killSwitchOn {
-                        Label("Kill switch", systemImage: "lock.fill")
+                        Label("Kill switch on", systemImage: "lock.fill")
                             .labelStyle(.titleAndIcon)
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(palette.emerald)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(palette.emerald.opacity(0.12))
-                            .clipShape(Capsule())
-                            .help("The firewall blocks traffic if the VPN drops")
+                            .foregroundColor(palette.emerald.opacity(0.85))
+                            .padding(.top, 3)
+                            .help("The firewall blocks all traffic if the VPN drops. Change this in Settings.")
                     }
                 }
                 HStack(spacing: 5) {
@@ -148,11 +153,14 @@ public struct HeroConnectionCard: View {
         case .disconnecting: return "Disconnecting…"
         case .connected: return "Disconnect"
         case .disconnected:
-            return running ? "Disconnect" : "Connect to \(FlagHelper.flag(for: store.activeCountryCode)) \(store.activeCountryDisplayName)"
+            if running { return "Disconnect" }
+            if reconnectPending { return "Stop Reconnecting" }
+            return "Connect to \(FlagHelper.flag(for: store.activeCountryCode)) \(store.activeCountryDisplayName)"
         }
     }
 
     private var helpText: String {
+        if reconnectPending { return "Give up on reconnecting automatically" }
         if offline { return "Reconnect to a network first" }
         if canCancel { return "Stop connecting and stay unprotected" }
         if running { return "Disconnect VPN" }
@@ -162,19 +170,19 @@ public struct HeroConnectionCard: View {
     /// Cancel looks like the quiet secondary button; Switching/Disconnecting
     /// stay amber so a disabled wait is visibly different from an action.
     private var buttonForeground: Color {
-        if canCancel { return palette.textPrimary }
+        if canCancel || reconnectPending { return palette.textPrimary }
         if transitioning { return palette.amber }
         return running ? palette.textPrimary : .white
     }
 
     private var buttonBackground: Color {
-        if canCancel { return palette.cardElevated }
+        if canCancel || reconnectPending { return palette.cardElevated }
         if transitioning { return palette.amber.opacity(0.14) }
         return running ? palette.cardElevated : palette.buttonFill
     }
 
     private var buttonBorder: Color {
-        if canCancel { return palette.textMuted.opacity(0.35) }
+        if canCancel || reconnectPending { return palette.textMuted.opacity(0.35) }
         if transitioning { return palette.amber.opacity(0.4) }
         return running ? palette.textMuted.opacity(0.35) : Color.clear
     }
@@ -189,7 +197,7 @@ public struct HeroConnectionCard: View {
                 }
             } label: {
                 HStack(spacing: 7) {
-                    if !transitioning {
+                    if !transitioning && !reconnectPending {
                         Image(systemName: "power")
                             .font(.system(size: 13, weight: .bold))
                     }
@@ -209,8 +217,8 @@ public struct HeroConnectionCard: View {
                 .contentShape(RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
-            .disabled((transitioning && !canCancel) || offline)
-            .opacity(offline ? 0.55 : 1)
+            .disabled((transitioning && !canCancel) || (offline && !reconnectPending))
+            .opacity(offline && !reconnectPending ? 0.55 : 1)
             .help(helpText)
 
             if running {
@@ -239,8 +247,55 @@ public struct HeroConnectionCard: View {
 
     // MARK: Rare alerts
 
+    private var speedTestLine: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "gauge.with.dots.needle.33percent")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(palette.cyan)
+            Group {
+                if store.isRunningSpeedTest {
+                    Text("Measuring speed\(running ? " through the VPN" : "")…")
+                } else if let result = store.speedTestResult {
+                    Text(String(format: "Speed test: %.0f Mbps down · %.0f ms", result.downloadMbps, result.latencyMs))
+                }
+            }
+            .font(.system(size: 11.5))
+            .foregroundColor(palette.textSecondary)
+            .lineLimit(1)
+            Spacer(minLength: 4)
+            if store.isRunningSpeedTest {
+                ProgressView().controlSize(.mini)
+            } else {
+                Button {
+                    store.dismissSpeedTestResult()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(palette.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss speed test result")
+                .help("Dismiss")
+            }
+        }
+        .padding(.horizontal, 2)
+    }
+
     @ViewBuilder
     private var alerts: some View {
+        if running && !store.networkOnline {
+            InlineAlert(
+                symbol: "wifi.slash",
+                message: "No internet connection. Waiting for the network to come back.",
+                tint: palette.amber,
+                palette: palette,
+                actionTitle: nil,
+                action: nil
+            )
+        }
+
         if store.status.killSwitchBlocked {
             InlineAlert(
                 symbol: "exclamationmark.triangle.fill",
@@ -254,15 +309,18 @@ public struct HeroConnectionCard: View {
             // Dismissable for this launch; it stays one click away in the ⋯ menu.
             InlineAlert(
                 symbol: "bolt.shield.fill",
-                message: store.needsHelperUpdate ? "One-Click Connect needs an update." : "Connect without entering your Mac password.",
+                message: store.needsHelperUpdate
+                    ? "One-Click Connect needs an update."
+                    : "One-Click Connect skips the password prompt.",
                 tint: palette.cyan,
                 palette: palette,
-                actionTitle: store.isConfiguringHelper ? "Setting up…" : (store.needsHelperUpdate ? "Update" : "Set Up"),
+                actionTitle: store.isConfiguringHelper ? "Setting up…" : (store.needsHelperUpdate ? "Update" : "Turn On"),
                 action: { Task { await store.enableOneClick() } },
                 onDismiss: { store.oneClickPromptDismissed = true },
-                quiet: true
+                quiet: true,
+                actionDisabled: store.isConfiguringHelper
             )
-            .disabled(store.isConfiguringHelper)
+            .help("Installs a small helper. macOS asks for your password once, then never again for connecting.")
         }
 
         if let error = store.lastError, !error.isEmpty {
@@ -347,6 +405,7 @@ struct InlineAlert: View {
     let action: (() -> Void)?
     var onDismiss: (() -> Void)? = nil
     var quiet: Bool = false
+    var actionDisabled: Bool = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -362,6 +421,8 @@ struct InlineAlert: View {
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .buttonStyle(.plain)
+                    .disabled(actionDisabled)
+                    .opacity(actionDisabled ? 0.6 : 1)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(tint)
                     .padding(.horizontal, 10)

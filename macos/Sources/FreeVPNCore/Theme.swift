@@ -15,6 +15,8 @@ public struct FreeVPNPalette: Sendable {
     public let danger: Color
     /// Fill for the primary Connect button: white text reads at 5.5:1 on it.
     public let buttonFill: Color
+    /// Favorite star fill. An icon, so it can stay brighter than amber text.
+    public let favorite: Color
 
     public static func forColorScheme(_ scheme: ColorScheme) -> FreeVPNPalette {
         switch scheme {
@@ -32,7 +34,8 @@ public struct FreeVPNPalette: Sendable {
                 amber: Color(red: 0.706, green: 0.325, blue: 0.035),            // #B45309
                 slate: Color(red: 0.392, green: 0.455, blue: 0.545),            // #64748B
                 danger: Color(red: 0.863, green: 0.149, blue: 0.149),           // #DC2626
-                buttonFill: Color(red: 0.016, green: 0.471, blue: 0.341)        // #047857
+                buttonFill: Color(red: 0.016, green: 0.471, blue: 0.341),       // #047857
+                favorite: Color(red: 0.851, green: 0.467, blue: 0.024)          // #D97706
             )
         case .dark:
             fallthrough
@@ -50,7 +53,8 @@ public struct FreeVPNPalette: Sendable {
                 amber: Color(red: 0.961, green: 0.620, blue: 0.043),            // #F59E0B
                 slate: Color(red: 0.392, green: 0.455, blue: 0.545),            // #64748B
                 danger: Color(red: 0.973, green: 0.443, blue: 0.443),           // #F87171
-                buttonFill: Color(red: 0.016, green: 0.471, blue: 0.341)        // #047857
+                buttonFill: Color(red: 0.016, green: 0.471, blue: 0.341),       // #047857
+                favorite: Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
             )
         }
     }

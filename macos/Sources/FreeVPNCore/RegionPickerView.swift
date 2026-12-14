@@ -32,17 +32,10 @@ public struct RegionPickerView: View {
                 .font(.system(size: 11.5))
                 .foregroundColor(palette.textMuted)
 
-            if store.isPreviewMode {
-                Text(store.searchText.isEmpty ? "Search locations" : store.searchText)
-                    .font(.system(size: 12))
-                    .foregroundColor(store.searchText.isEmpty ? palette.textMuted : palette.textPrimary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                TextField("Search locations", text: $store.searchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(palette.textPrimary)
-            }
+            TextField("Search locations", text: $store.searchText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundColor(palette.textPrimary)
 
             if !store.searchText.isEmpty {
                 Button {
@@ -104,10 +97,7 @@ public struct RegionPickerView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.hairline, lineWidth: 1))
         .contentShape(RoundedRectangle(cornerRadius: 8))
 
-        if store.isPreviewMode {
-            label
-        } else {
-            Menu {
+        Menu {
                 Button {
                     store.selectProvider(nil)
                 } label: {
@@ -133,12 +123,12 @@ public struct RegionPickerView: View {
             } label: {
                 label
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityLabel("Provider: \(selectedProviderTitle)")
             .help("Show and connect through one provider, or let FreeVPN pick the fastest")
-        }
     }
 
     @ViewBuilder
@@ -170,39 +160,15 @@ public struct RegionPickerView: View {
             }
         }
 
-        if store.isPreviewMode {
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .topLeading) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(sections) { section in
-                            VStack(alignment: .leading, spacing: 2) {
-                                SectionHeader(title: section.group.rawValue, palette: palette)
-
-                                ForEach(section.countries) { country in
-                                    CountryRowView(
-                                        country: country,
-                                        sectionId: section.id,
-                                        store: store,
-                                        palette: palette
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                .clipped()
-        } else {
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: true) {
-                    content
-                }
-                .frame(maxHeight: .infinity)
-                .onChange(of: store.expandedCountryCode) { code in
-                    guard let code, let section = store.expandedSectionId ?? sections.first(where: { $0.countries.contains { $0.code.caseInsensitiveCompare(code) == .orderedSame } })?.id else { return }
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo("\(section)/\(code.uppercased())", anchor: .top)
-                    }
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: true) {
+                content
+            }
+            .frame(maxHeight: .infinity)
+            .onChange(of: store.expandedCountryCode) { code in
+                guard let code, let section = store.expandedSectionId ?? sections.first(where: { $0.countries.contains { $0.code.caseInsensitiveCompare(code) == .orderedSame } })?.id else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("\(section)/\(code.uppercased())", anchor: .top)
                 }
             }
         }
@@ -220,13 +186,7 @@ private struct CountryRowView: View {
     }
 
     private var isExpanded: Bool {
-        guard store.expandedCountryCode?.caseInsensitiveCompare(country.code) == .orderedSame else {
-            return false
-        }
-        if let expandedSection = store.expandedSectionId {
-            return expandedSection == sectionId
-        }
-        return true
+        store.expandedCountryCode?.caseInsensitiveCompare(country.code) == .orderedSame
     }
 
     @State private var isHovering = false
@@ -280,7 +240,12 @@ private struct CountryRowView: View {
 
                         Spacer(minLength: 4)
 
-                        if let ping = country.bestPingMs {
+                        // Hover says what a click does; the chevron is for details.
+                        if isHovering && !isConnectedCountry && !store.phase.isTransitioning {
+                            Text("Connect")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(palette.emerald)
+                        } else if let ping = country.bestPingMs {
                             Text("\(ping) ms")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
                                 .foregroundColor(ping > 200 ? palette.amber : palette.textMuted)
@@ -299,7 +264,7 @@ private struct CountryRowView: View {
                 } label: {
                     Image(systemName: fav ? "star.fill" : "star")
                         .font(.system(size: 11))
-                        .foregroundColor(fav ? palette.amber : palette.textMuted)
+                        .foregroundColor(fav ? palette.favorite : palette.textMuted)
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
@@ -332,6 +297,14 @@ private struct CountryRowView: View {
             )
             .clipShape(RoundedRectangle(cornerRadius: 8))
             .onHover { isHovering = $0 }
+            .contextMenu {
+                Button(store.isFavorite(country.code) ? "Remove from Favorites" : "Add to Favorites") {
+                    store.toggleFavorite(country.code)
+                }
+                Button(isExpanded ? "Hide Servers" : "Show Providers and Servers") {
+                    Task { await store.toggleExpandedCountry(country.code, sectionId: sectionId) }
+                }
+            }
 
             if isExpanded {
                 expandedServerList

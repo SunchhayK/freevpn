@@ -42,7 +42,9 @@ public final class VPNStore: ObservableObject {
     @Published public private(set) var reconnectState: ReconnectState = .idle
     @Published public private(set) var networkOnline: Bool = true
     /// Hides the "skip the password prompt" notice until the next launch.
-    @Published public var oneClickPromptDismissed: Bool = false
+    @Published public var oneClickPromptDismissed: Bool = false {
+        didSet { defaults.set(oneClickPromptDismissed, forKey: Self.oneClickPromptDismissedKey) }
+    }
     /// Set by Cancel while connecting. The start command is never killed
     /// mid-flight (that could leave the tunnel half-up); instead the connect
     /// is undone the moment it finishes.
@@ -89,6 +91,7 @@ public final class VPNStore: ObservableObject {
     private static let killSwitchKey = "com.usproxy.freevpn.killSwitchEnabled"
     private static let barSpeedKey = "com.usproxy.freevpn.barSpeedEnabled"
     private static let selectedCountryKey = "com.usproxy.freevpn.selectedCountryCode"
+    private static let oneClickPromptDismissedKey = "com.usproxy.freevpn.oneClickPromptDismissed"
 
     public init(
         cli: CLIExecuting = ProcessCLIExecutor(),
@@ -123,6 +126,7 @@ public final class VPNStore: ObservableObject {
         }
         self.barSpeedEnabled = defaults.bool(forKey: Self.barSpeedKey)
         self.selectedCountryCode = defaults.string(forKey: Self.selectedCountryKey) ?? "US"
+        self.oneClickPromptDismissed = defaults.bool(forKey: Self.oneClickPromptDismissedKey)
         self.favoriteCodes = favoritesStore.load()
         // The menu bar label reads settings, so republish their changes.
         self.settingsObserver = self.settings.objectWillChange.sink { [weak self] _ in
@@ -162,6 +166,19 @@ public final class VPNStore: ObservableObject {
         return selectedCountryCode.uppercased()
     }
 
+    /// Display name for a country code, falling back to the code itself.
+    public func countryName(for code: String) -> String {
+        if status.running && status.country.caseInsensitiveCompare(code) == .orderedSame && !status.countryName.isEmpty {
+            return status.countryName
+        }
+        return countries.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame })?.name
+            ?? (code.uppercased() == "US" ? "United States" : code.uppercased())
+    }
+
+    public func dismissSpeedTestResult() {
+        speedTestResult = nil
+    }
+
     public var activeCountryDisplayName: String {
         if status.running && !status.countryName.isEmpty {
             return status.countryName
@@ -195,28 +212,6 @@ public final class VPNStore: ObservableObject {
             return cities.isEmpty ? nil : (cities, .cities)
         }
         return nil
-    }
-
-    public var activeLocationSubtitle: String {
-        if status.running {
-            // The city / area has its own line; this one names the relay host.
-            let parts = [status.location.isEmpty ? status.city : "", status.hostname].filter { !$0.isEmpty }
-            if !parts.isEmpty {
-                return parts.joined(separator: " · ")
-            }
-            if !status.server.isEmpty {
-                return status.server
-            }
-            return "Active OpenVPN tunnel"
-        }
-        if let found = countries.first(where: { $0.code.caseInsensitiveCompare(activeCountryCode) == .orderedSame }) {
-            let countText = found.servers == 1 ? "1 server available" : "\(found.servers) servers available"
-            if let ping = found.bestPingMs {
-                return "\(countText) · \(ping) ms"
-            }
-            return countText
-        }
-        return "Ready to connect"
     }
 
     /// True when the tunnel (or the next connect) picks the fastest provider itself.
@@ -449,9 +444,11 @@ public final class VPNStore: ObservableObject {
         }
     }
 
+    /// `sectionId` only records where the row was; a country is listed once, so
+    /// expansion follows the code and survives a move into Favorites.
     public func toggleExpandedCountry(_ countryCode: String, sectionId: String? = nil) async {
         let code = countryCode.uppercased()
-        if expandedCountryCode == code && (sectionId == nil || expandedSectionId == sectionId) {
+        if expandedCountryCode == code {
             expandedCountryCode = nil
             expandedSectionId = nil
             return

@@ -43,14 +43,15 @@ enum PreviewRenderer {
             ("connecting-dark.png", .dark, VPNStore.previewConnecting()),
             ("disconnected-light.png", .light, VPNStore.previewDisconnected()),
             ("connected-light.png", .light, VPNStore.previewConnected()),
-            ("offline-banner-dark.png", .dark, offline),
+            ("offline-dark.png", .dark, offline),
         ]
 
         var writtenPaths: [String] = []
         for spec in specs {
             let fileURL = dirURL.appendingPathComponent(spec.filename)
-            try renderOne(
+            try renderHosted(
                 view: FreeVPNPopoverView(store: spec.store, forcedColorScheme: spec.scheme),
+                size: popoverSize,
                 scheme: spec.scheme,
                 to: fileURL
             )
@@ -129,34 +130,6 @@ enum PreviewRenderer {
             DoctorCheck(id: "dns", label: "DNS resolution", status: .fail, detail: "Timed out resolving example.com via 1.1.1.1"),
             DoctorCheck(id: "tailscale", label: "Tailscale", status: .unknown, detail: "Not installed"),
         ])
-    }
-
-    private static func renderOne<V: View>(
-        view: V,
-        scheme: ColorScheme,
-        to url: URL
-    ) throws {
-        let appearanceName: NSAppearance.Name = scheme == .dark ? .darkAqua : .aqua
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 2.0
-        renderer.proposedSize = ProposedViewSize(popoverSize)
-
-        var renderedCGImage: CGImage?
-        if let appearance = NSAppearance(named: appearanceName) {
-            appearance.performAsCurrentDrawingAppearance {
-                renderedCGImage = renderer.cgImage
-            }
-        } else {
-            renderedCGImage = renderer.cgImage
-        }
-
-        guard let cgImage = renderedCGImage else {
-            throw PreviewRenderError.imageRenderFailed(url.lastPathComponent)
-        }
-
-        let bitmap = NSBitmapImageRep(cgImage: cgImage)
-        bitmap.size = popoverSize
-        try writePNG(bitmap, to: url)
     }
 
     /// Renders through an offscreen window so AppKit-backed controls draw for real.

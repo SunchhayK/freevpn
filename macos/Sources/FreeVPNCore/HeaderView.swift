@@ -25,20 +25,18 @@ public struct HeaderView: View {
 
             Spacer(minLength: 8)
 
-            if store.isPreviewMode {
-                // ImageRenderer draws Menu as a placeholder, so show its label only.
+            // `.button` + `.plain` keeps the whole custom label; `.borderlessButton`
+            // would strip it down to a bare glyph.
+            Menu {
+                menuItems
+            } label: {
                 moreLabel
-            } else {
-                Menu {
-                    menuItems
-                } label: {
-                    moreLabel
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("More")
             }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More")
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)
