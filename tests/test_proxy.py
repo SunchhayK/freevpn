@@ -12,6 +12,7 @@ import errno
 import io
 import json
 import os
+import stat
 import signal
 import socket
 import tempfile
@@ -38,8 +39,8 @@ class FakeResponse:
     def __init__(self, payload: bytes) -> None:
         self.payload = payload
 
-    def read(self) -> bytes:
-        return self.payload
+    def read(self, size: int = -1) -> bytes:
+        return self.payload if size is None or size < 0 else self.payload[:size]
 
     def __enter__(self) -> "FakeResponse":
         return self
@@ -270,11 +271,20 @@ class TestGeoLookups(unittest.TestCase):
         with self.assertRaises(geo.GeoLookupError):
             geo._http_get("http://x", RaisingOpener(error), 1.0)
 
-    def test_get_geo_falls_back_to_next_provider(self):
+    def test_get_geo_asks_the_tls_provider_first(self):
+        # ipinfo.io (HTTPS) answers before ip-api.com (plain HTTP) is tried:
+        # the result verifies an untrusted relay's exit country.
         info = geo.GeoInfo(ip="9.9.9.9", country_code="US", source="ipinfo.io")
-        with mock.patch.object(geo, "_lookup_ip_api", side_effect=geo.GeoLookupError("down")):
-            with mock.patch.object(geo, "_lookup_ipinfo", return_value=info) as fallback:
-                self.assertEqual(geo.get_geo(), info)
+        with mock.patch.object(geo, "_lookup_ip_api") as plaintext:
+            with mock.patch.object(geo, "_lookup_ipinfo", return_value=info):
+                self.assertEqual(geo.get_geo(use_cache=False), info)
+        plaintext.assert_not_called()
+
+    def test_get_geo_falls_back_to_next_provider(self):
+        info = geo.GeoInfo(ip="9.9.9.9", country_code="US", source="ip-api.com")
+        with mock.patch.object(geo, "_lookup_ipinfo", side_effect=geo.GeoLookupError("down")):
+            with mock.patch.object(geo, "_lookup_ip_api", return_value=info) as fallback:
+                self.assertEqual(geo.get_geo(use_cache=False), info)
         fallback.assert_called_once()
 
     def test_get_geo_all_providers_failing(self):
@@ -287,7 +297,7 @@ class TestGeoLookups(unittest.TestCase):
 
     def test_get_geo_caches_and_can_bypass(self):
         info = geo.GeoInfo(ip="5.5.5.5", country_code="US")
-        with mock.patch.object(geo, "_lookup_ip_api", return_value=info) as lookup:
+        with mock.patch.object(geo, "_lookup_ipinfo", return_value=info) as lookup:
             self.assertEqual(geo.get_geo(), info)
             self.assertEqual(geo.get_geo(), info)
             self.assertEqual(lookup.call_count, 1)
@@ -478,11 +488,27 @@ class TestVpnGate(unittest.TestCase):
             )
         self.assertEqual(len(servers), 1)
 
-    def test_export_ovpn_writes_decoded_profile(self):
-        server = vpngate.VpnGateServer(hostname="vpn1", ip="1.1.1.1", config_base64=BLOB)
+    def test_export_ovpn_writes_sanitized_profile(self):
+        # A usable profile keeps its remote and crypto blocks; a planted
+        # ``up`` script and the runtime-managed ``auth-user-pass`` are dropped.
+        text = openvpn_config() + "script-security 2\nup /tmp/pwn.sh\nauth-user-pass\n"
+        server = vpngate.VpnGateServer(
+            hostname="vpn1", ip="1.1.1.1", config_base64=base64.b64encode(text.encode()).decode()
+        )
         with tempfile.TemporaryDirectory() as tmp:
             target = vpngate.export_ovpn(server, Path(tmp) / "us-vpn.ovpn")
-            self.assertEqual(target.read_text(encoding="utf-8"), "client\ndev tun\nproto udp\n")
+            written = target.read_text(encoding="utf-8")
+            self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o600)
+        self.assertIn("remote 1.1.1.1 1194", written)
+        self.assertIn("<key>\nKEY-BLOCK\n</key>", written)
+        for gone in ("script-security", "/tmp/pwn.sh", "auth-user-pass"):
+            self.assertNotIn(gone, written)
+
+    def test_export_ovpn_refuses_profile_without_crypto_blocks(self):
+        server = vpngate.VpnGateServer(hostname="vpn1", ip="1.1.1.1", config_base64=BLOB)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(vpngate.VpnGateError):
+                vpngate.export_ovpn(server, Path(tmp) / "us-vpn.ovpn")
 
     def test_export_ovpn_without_config_raises(self):
         server = vpngate.VpnGateServer(hostname="vpn1", ip="1.1.1.1")
@@ -2777,10 +2803,44 @@ class TestTorBackend(unittest.TestCase):
             self.assertFalse(backend.status().running)
             backend.pid_file.write_text("4242", encoding="utf-8")
             with mock.patch.object(tor_backend, "_pid_alive", return_value=True):
-                status = backend.status()
+                with mock.patch.object(tor_backend, "_process_name", return_value="/opt/bin/tor"):
+                    with mock.patch.object(tor_backend, "_port_open", return_value=True):
+                        status = backend.status()
             self.assertTrue(status.running)
             self.assertEqual(status.pid, 4242)
             self.assertEqual(status.socks_port, tor_backend.DEFAULT_SOCKS_PORT)
+
+    def test_is_running_needs_a_tor_process_and_an_open_socks_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = tor_backend.TorBackend(data_dir=tmp, which=lambda name: None)
+            backend.pid_file.write_text("4242", encoding="utf-8")
+            cases = [
+                # (alive, comm, port open) -> running
+                (True, "tor", True, True),
+                (True, "sleep", True, False),  # recycled PID
+                (True, "tor", False, False),  # port not listening
+                (True, None, True, False),  # ps unavailable
+                (False, "tor", True, False),
+            ]
+            for alive, comm, port_open, expected in cases:
+                with self.subTest(alive=alive, comm=comm, port_open=port_open):
+                    backend._running_cache = (None, 0.0, False)
+                    with mock.patch.object(tor_backend, "_pid_alive", return_value=alive):
+                        with mock.patch.object(tor_backend, "_process_name", return_value=comm):
+                            with mock.patch.object(tor_backend, "_port_open", return_value=port_open):
+                                self.assertEqual(backend.is_running(), expected)
+                                self.assertEqual(backend.status().running, expected)
+
+    def test_stop_never_signals_a_recycled_pid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = tor_backend.TorBackend(data_dir=tmp, which=lambda name: None)
+            backend.pid_file.write_text("1234", encoding="utf-8")
+            with mock.patch.object(tor_backend, "_pid_alive", return_value=True):
+                with mock.patch.object(tor_backend, "_process_name", return_value="postgres"):
+                    with mock.patch.object(tor_backend.os, "kill") as kill:
+                        self.assertFalse(backend.stop())
+            kill.assert_not_called()
+            self.assertFalse(backend.pid_file.exists())
 
     def test_proxy_url_and_binary_resolution(self):
         backend = tor_backend.TorBackend(socks_port=9150, tor_binary="/opt/tor")
@@ -2845,9 +2905,10 @@ class TestTorBackend(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             backend = tor_backend.TorBackend(data_dir=tmp, which=lambda name: None)
             backend.pid_file.write_text("1234", encoding="utf-8")
-            with mock.patch.object(tor_backend, "_pid_alive", side_effect=[True, False]):
-                with mock.patch.object(tor_backend.os, "kill") as kill:
-                    self.assertTrue(backend.stop())
+            with mock.patch.object(tor_backend, "_pid_alive", side_effect=[True, True, False]):
+                with mock.patch.object(tor_backend, "_process_name", return_value="tor"):
+                    with mock.patch.object(tor_backend.os, "kill") as kill:
+                        self.assertTrue(backend.stop())
             kill.assert_called_once_with(1234, signal.SIGTERM)
             self.assertFalse(backend.pid_file.exists())
 
@@ -2861,9 +2922,10 @@ class TestTorBackend(unittest.TestCase):
             backend = tor_backend.TorBackend(data_dir=tmp, which=lambda name: None)
             backend.pid_file.write_text("1234", encoding="utf-8")
             with mock.patch.object(tor_backend, "_pid_alive", return_value=True):
-                with mock.patch.object(tor_backend.os, "kill"):
-                    with self.assertRaises(tor_backend.TorError):
-                        backend.stop(timeout=0)
+                with mock.patch.object(tor_backend, "_process_name", return_value="tor"):
+                    with mock.patch.object(tor_backend.os, "kill"):
+                        with self.assertRaises(tor_backend.TorError):
+                            backend.stop(timeout=0)
 
     def test_verify_us_exit_success(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3101,12 +3163,46 @@ class TestProxyParsing(unittest.TestCase):
         with_scheme = pool_module.parse_proxy_line("http://user:pass@1.2.3.4:3128")
         self.assertEqual(with_scheme.key, ("1.2.3.4", 3128))
 
-        ipv6 = pool_module.parse_proxy_line("[::1]:8080")
-        self.assertEqual(ipv6.host, "::1")
+        ipv6 = pool_module.parse_proxy_line("[2001:db8::10]:8080")
+        self.assertIsNone(ipv6)  # documentation range is not global
+        ipv6 = pool_module.parse_proxy_line("[2606:4700::1111]:8080")
+        self.assertEqual(ipv6.host, "2606:4700::1111")
+        mapped = pool_module.parse_proxy_line("[::ffff:1.2.3.4]:8080")
+        self.assertEqual(mapped.host, "1.2.3.4")
 
     def test_parse_proxy_line_rejects_invalid(self):
         for line in ("", "   ", "# comment", "1.2.3.4", "1.2.3.4:0", "1.2.3.4:99999", "host:port"):
             self.assertIsNone(pool_module.parse_proxy_line(line), line)
+
+    def test_parse_proxy_line_drops_internal_hosts(self):
+        # A poisoned list must not point the health probe at this host or LAN.
+        for line in (
+            "127.0.0.1:9051", "[::1]:8080", "[::ffff:127.0.0.1]:80", "10.0.0.5:80",
+            "172.16.4.4:3128", "192.168.1.1:443", "169.254.169.254:80", "100.64.0.1:80",
+            "0.0.0.0:80", "224.0.0.1:80", "255.255.255.255:80", "240.0.0.1:80",
+            "[fe80::1]:80", "[fc00::1]:80", "203.0.113.9:80", "proxy.example.com:8080",
+            "localhost:8080", "127.1:80", "0x7f000001:80",
+        ):
+            self.assertIsNone(pool_module.parse_proxy_line(line), line)
+        self.assertEqual(pool_module.public_proxy_host("8.8.8.8"), "8.8.8.8")
+        self.assertIsNone(pool_module.public_proxy_host("evil.test"))
+        # Key lookups of proxies already in the pool are not filtered.
+        self.assertEqual(pool_module._proxy_key("10.0.0.1:80"), ("10.0.0.1", 80))
+
+    def test_fetch_monosans_drops_internal_hosts(self):
+        payload = json.dumps([
+            {"protocol": "http", "host": "127.0.0.1", "port": 9051,
+             "geolocation": {"country": {"iso_code": "US"}}},
+            {"protocol": "http", "host": "169.254.169.254", "port": 80,
+             "geolocation": {"country": {"iso_code": "US"}}},
+            {"protocol": "http", "host": "8.8.4.4", "port": 3128,
+             "geolocation": {"country": {"iso_code": "US"}}},
+        ])
+        proxies = pool_module.fetch_monosans(fetcher=lambda url, timeout: payload)
+        self.assertEqual([proxy.address for proxy in proxies], ["8.8.4.4:3128"])
+        geonode = json.dumps({"data": [{"ip": "192.168.0.9", "port": "80"}, {"ip": "9.9.9.9", "port": "80"}]})
+        proxies = pool_module.fetch_geonode(fetcher=lambda url, timeout: geonode)
+        self.assertEqual([proxy.address for proxy in proxies], ["9.9.9.9:80"])
 
     def test_parse_proxy_lines(self):
         proxies = pool_module.parse_proxy_lines("1.1.1.1:80\n# c\n\n2.2.2.2:81\n")
@@ -3846,11 +3942,29 @@ class TestCliStartStop(unittest.TestCase):
         state = {"pid": 7, "host": "127.0.0.1", "port": 8080, "mode": "auto"}
         with mock.patch.object(cli, "read_state", return_value=state):
             with mock.patch.object(cli, "_pid_is_alive", return_value=True):
-                with mock.patch.object(cli.subprocess, "Popen") as popen:
-                    with redirect_stdout(io.StringIO()):
-                        code = cli.main(["start", "--daemon"])
+                with mock.patch.object(cli, "_state_is_proxy", return_value=True):
+                    with mock.patch.object(cli.subprocess, "Popen") as popen:
+                        with redirect_stdout(io.StringIO()):
+                            code = cli.main(["start", "--daemon"])
         self.assertEqual(code, 1)
         popen.assert_not_called()
+
+    def test_start_daemon_clears_a_stale_state_file(self):
+        # The recorded PID is alive but belongs to another process: the state
+        # file is removed and a fresh daemon is launched.
+        state = {"pid": 7, "host": "127.0.0.1", "port": 8080, "mode": "auto"}
+        fresh = {"pid": 4242, "host": "127.0.0.1", "port": 8080, "mode": "auto"}
+        with mock.patch.object(cli, "read_state", return_value=state):
+            with mock.patch.object(cli, "_pid_is_alive", return_value=True):
+                with mock.patch.object(cli, "_state_is_proxy", return_value=False):
+                    with mock.patch.object(cli, "clear_state") as clear:
+                        with mock.patch.object(cli.subprocess, "Popen", return_value=FakeProcess()) as popen:
+                            with mock.patch.object(cli, "_wait_for_state", return_value=fresh):
+                                with redirect_stdout(io.StringIO()):
+                                    code = cli.main(["start", "--daemon"])
+        self.assertEqual(code, 0)
+        clear.assert_called_once()
+        popen.assert_called_once()
 
     def test_stop_not_running(self):
         with mock.patch.object(cli, "read_state", return_value={}):
@@ -3864,24 +3978,40 @@ class TestCliStartStop(unittest.TestCase):
     def test_stop_sends_sigterm_and_clears_state(self):
         with mock.patch.object(cli, "read_state", return_value={"pid": 1234}):
             with mock.patch.object(cli, "_pid_is_alive", return_value=True):
-                with mock.patch.object(cli, "_wait_for_exit", return_value=True):
-                    with mock.patch.object(cli, "_signal_process") as kill:
-                        with mock.patch.object(cli, "clear_state") as clear:
-                            with redirect_stdout(io.StringIO()):
-                                code = cli.main(["stop"])
+                with mock.patch.object(cli, "_state_is_proxy", return_value=True):
+                    with mock.patch.object(cli, "_wait_for_exit", return_value=True):
+                        with mock.patch.object(cli, "_signal_process") as kill:
+                            with mock.patch.object(cli, "clear_state") as clear:
+                                with redirect_stdout(io.StringIO()):
+                                    code = cli.main(["stop"])
         self.assertEqual(code, 0)
         kill.assert_called_once_with(1234, signal.SIGTERM)
         clear.assert_called_once()
 
+    def test_stop_refuses_an_unverified_pid(self):
+        with mock.patch.object(cli, "read_state", return_value={"pid": 1234}):
+            with mock.patch.object(cli, "_pid_is_alive", return_value=True):
+                with mock.patch.object(cli, "_state_is_proxy", return_value=False):
+                    with mock.patch.object(cli, "_signal_process") as kill:
+                        with mock.patch.object(cli, "clear_state") as clear:
+                            with redirect_stdout(io.StringIO()):
+                                with redirect_stderr(io.StringIO()) as stderr:
+                                    code = cli.main(["stop"])
+        self.assertEqual(code, 1)
+        kill.assert_not_called()
+        clear.assert_called_once()
+        self.assertIn("Stale state file", stderr.getvalue())
+
     def test_stop_escalates_to_sigkill(self):
         with mock.patch.object(cli, "read_state", return_value={"pid": 1234}):
             with mock.patch.object(cli, "_pid_is_alive", return_value=True):
-                with mock.patch.object(cli, "_wait_for_exit", return_value=False):
-                    with mock.patch.object(cli, "_signal_process") as kill:
-                        with mock.patch.object(cli, "clear_state"):
-                            with redirect_stdout(io.StringIO()):
-                                with redirect_stderr(io.StringIO()):
-                                    code = cli.main(["stop"])
+                with mock.patch.object(cli, "_state_is_proxy", return_value=True):
+                    with mock.patch.object(cli, "_wait_for_exit", return_value=False):
+                        with mock.patch.object(cli, "_signal_process") as kill:
+                            with mock.patch.object(cli, "clear_state"):
+                                with redirect_stdout(io.StringIO()):
+                                    with redirect_stderr(io.StringIO()):
+                                        code = cli.main(["stop"])
         self.assertEqual(code, 0)
         self.assertEqual(kill.call_count, 2)
         self.assertEqual(kill.call_args_list[0].args, (1234, signal.SIGTERM))
@@ -3890,12 +4020,13 @@ class TestCliStartStop(unittest.TestCase):
     def test_stop_handles_dying_process(self):
         with mock.patch.object(cli, "read_state", return_value={"pid": 1234}):
             with mock.patch.object(cli, "_pid_is_alive", return_value=True):
-                with mock.patch.object(
-                    cli, "_signal_process", side_effect=ProcessLookupError
-                ):
-                    with mock.patch.object(cli, "clear_state"):
-                        with redirect_stdout(io.StringIO()):
-                            code = cli.main(["stop"])
+                with mock.patch.object(cli, "_state_is_proxy", return_value=True):
+                    with mock.patch.object(
+                        cli, "_signal_process", side_effect=ProcessLookupError
+                    ):
+                        with mock.patch.object(cli, "clear_state"):
+                            with redirect_stdout(io.StringIO()):
+                                code = cli.main(["stop"])
         self.assertEqual(code, 0)
 
 
@@ -4147,7 +4278,8 @@ class TestCliCommands(unittest.TestCase):
             with mock.patch.object(
                 cli, "read_state", return_value={"pid": 4242, "host": "127.0.0.1", "port": 8080}
             ):
-                with mock.patch.object(cli, "_pid_is_alive", return_value=True):
+                with mock.patch.object(cli, "_pid_is_alive", return_value=True), \
+                        mock.patch.object(cli, "_state_is_proxy", return_value=True):
                     with mock.patch.object(cli, "_wait_for_exit", return_value=True):
                         with mock.patch.object(
                             cli, "_signal_process", side_effect=lambda *a: events.append("proxy")
@@ -5727,8 +5859,10 @@ class TestBugfixRegressions(unittest.TestCase):
                 data_dir=tmp, tor_binary="/usr/bin/tor", country="US"
             )
             with mock.patch.object(tor_backend, "_pid_alive", return_value=True):
-                with self.assertRaises(tor_backend.TorError) as caught:
-                    us.start()
+                with mock.patch.object(tor_backend, "_process_name", return_value="tor"):
+                    with mock.patch.object(tor_backend, "_port_open", return_value=True):
+                        with self.assertRaises(tor_backend.TorError) as caught:
+                            us.start()
             self.assertIn("SG", str(caught.exception))
             self.assertIn("tor stop", str(caught.exception))
 

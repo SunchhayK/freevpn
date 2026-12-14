@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import ipaddress
 import json
 import os
 import time
@@ -36,6 +37,7 @@ __all__ = [
     "ProxyPool",
     "parse_proxy_line",
     "parse_proxy_lines",
+    "public_proxy_host",
     "proxyscrape_url",
     "geonode_url",
     "fetch_proxyscrape",
@@ -158,8 +160,35 @@ def _fetch_text(url: str, timeout: float, fetcher: Optional[Fetcher] = None) -> 
         raise RuntimeError(f"{url} unavailable: {exc}") from exc
 
 
-def parse_proxy_line(line: str, source: str = "") -> Optional[Proxy]:
-    """Parse ``host:port`` (optionally ``scheme://host:port``)."""
+def public_proxy_host(host: str) -> Optional[str]:
+    """Canonical form of ``host`` when it is a public IP literal, else None.
+
+    Public lists are untrusted input: an entry such as ``127.0.0.1:9051`` or
+    ``169.254.169.254:80`` would make the health probe (and later every
+    request) connect from this machine into itself or its network.  Host
+    names are dropped too, since resolving them would be the same problem one
+    step removed.
+    """
+    text = (host or "").strip().strip("[]")
+    try:
+        address = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return None
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    if not address.is_global or address.is_multicast:
+        return None
+    return str(address)
+
+
+def parse_proxy_line(line: str, source: str = "", public_only: bool = True) -> Optional[Proxy]:
+    """Parse ``host:port`` (optionally ``scheme://host:port``).
+
+    Entries whose host is not a public IP literal are dropped (see
+    :func:`public_proxy_host`) unless ``public_only`` is False, which only
+    key lookups of proxies already in the pool use.
+    """
     text = line.strip()
     if not text or text.startswith("#"):
         return None
@@ -177,7 +206,12 @@ def parse_proxy_line(line: str, source: str = "") -> Optional[Proxy]:
         return None
     if not 1 <= port <= 65535:
         return None
-    return Proxy(host=host.strip("[]"), port=port, source=source)
+    if not public_only:
+        return Proxy(host=host.strip("[]"), port=port, source=source)
+    public = public_proxy_host(host)
+    if public is None:
+        return None
+    return Proxy(host=public, port=port, source=source)
 
 
 def parse_proxy_lines(text: str, source: str = "") -> List[Proxy]:
@@ -229,7 +263,8 @@ def fetch_monosans(
         if _monosans_country_code(item) != wanted:
             continue
         host = item.get("host")
-        if not isinstance(host, str) or not host.strip():
+        public = public_proxy_host(host) if isinstance(host, str) else None
+        if public is None:
             continue
         try:
             port = int(item.get("port"))
@@ -237,7 +272,7 @@ def fetch_monosans(
             continue
         if not 1 <= port <= 65535:
             continue
-        proxies.append(Proxy(host=host.strip().strip("[]"), port=port, source="monosans"))
+        proxies.append(Proxy(host=public, port=port, source="monosans"))
     return proxies
 
 
@@ -321,7 +356,7 @@ def _proxy_key(proxy: Proxy | str | Tuple[str, int]) -> Optional[Tuple[str, int]
     if isinstance(proxy, Proxy):
         return proxy.key
     if isinstance(proxy, str):
-        parsed = parse_proxy_line(proxy)
+        parsed = parse_proxy_line(proxy, public_only=False)
         return parsed.key if parsed else None
     if isinstance(proxy, tuple) and len(proxy) == 2:
         try:

@@ -11,11 +11,18 @@ Every destination goes through a :class:`~us_proxy.routing.RuleSet` that picks
 ``proxy`` / ``direct`` / ``block``.  Requests addressed to the proxy itself
 serve ``/proxy.pac`` and the ``/__us-proxy/`` JSON endpoints (stats, rules,
 route).
+
+Destinations are canonicalised before routing (``127.1`` is ``127.0.0.1``) and
+clients that are not on this host may not use the proxy as a pivot into the
+host itself, link-local or (unless ``allow_lan_destinations``) private ranges;
+``direct`` connections re-check every resolved address so a public name that
+resolves to an internal address is refused too.
 """
 
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import errno
 import hmac
@@ -23,17 +30,20 @@ import ipaddress
 import json
 import os
 import re
+import signal
+import socket
 import struct
+import subprocess
 import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, List, Optional, Sequence, Tuple, Union
 
 from .pool import ProxyPool, cache_file
 from .proxy_stats import ProxyStats
-from .routing import Decision, RuleSet, RulesError
+from .routing import Decision, RuleSet
 from .tor_backend import DEFAULT_SOCKS_PORT, TorBackend
 
 __all__ = [
@@ -50,6 +60,8 @@ __all__ = [
     "socks5_connect",
     "parse_credentials",
     "fetch_stats",
+    "normalize_destination",
+    "process_start_time",
     "read_state",
     "clear_state",
     "run_server",
@@ -68,12 +80,33 @@ UPSTREAM_TIMEOUT = 10.0
 MAX_BODY_BYTES = 4 * 1024 * 1024
 MAX_CONNECT_ATTEMPTS = 5
 RELAY_CHUNK = 65536
+# Resource caps: total and per-peer concurrent connections, and how long an
+# established tunnel may sit with no bytes in either direction.
+MAX_CONNECTIONS = 512
+MAX_CONNECTIONS_PER_PEER = 64
+IDLE_TIMEOUT = 600.0
+OVERLOAD_PEEK_TIMEOUT = 1.0
 
 LOCAL_PREFIX = "/__us-proxy/"
 PAC_PATHS = frozenset({"/proxy.pac", "/wpad.dat"})
 PAC_CONTENT_TYPE = "application/x-ns-proxy-autoconfig"
 AUTH_REALM = "us-proxy"
 _SAFE_AUTHORITY = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+# RFC 7230 token (header field names).
+_HEADER_TOKEN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+# Characters that can appear in the IPv4 shorthands ``inet_aton`` accepts
+# (``127.1``, ``0x7f000001``, ``0177.0.0.1``); used as a pre-filter so host
+# names are never handed to ``inet_aton``, which tolerates trailing garbage.
+_IPV4_NUMERIC = re.compile(r"^[0-9A-Fa-fx.]+$")
+# One DNS label: letters, digits and inner hyphens, at most 63 characters.
+_HOST_LABEL = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+# What the upstream request builders accept as a host: a bare literal.
+_CLEAN_HOST = re.compile(r"^[A-Za-z0-9.\-:]+$")
+# RFC 1918, CGNAT and IPv6 ULA: reachable from the proxy host's LAN only.
+_LAN_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+)
 
 HOP_BY_HOP = {
     "connection",
@@ -112,6 +145,10 @@ class UpstreamError(ProxyServerError):
 
 class Socks5Error(UpstreamError):
     """Raised when the SOCKS5 handshake fails."""
+
+
+class _BodyTooLarge(Exception):
+    """A chunked request body grew past ``MAX_BODY_BYTES``."""
 
 
 # ---------------------------------------------------------------------------
@@ -154,14 +191,25 @@ def _parse_request(raw: bytes) -> _Request:
     if len(parts) != 3:
         raise ValueError("Malformed request line")
     method, target, version = parts
+    if not version.upper().startswith("HTTP/"):
+        raise ValueError("Malformed request line")
     headers: List[Tuple[str, str]] = []
     for line in lines[1:]:
         if not line:
             continue
         name, separator, value = line.partition(":")
         if not separator:
-            continue
-        headers.append((name.strip(), value.strip()))
+            raise ValueError("Malformed header line")
+        name, value = name.strip(), value.strip()
+        # Only CRLF terminates a line here; a bare LF or CR left inside a
+        # name or value would be re-emitted verbatim and read as a line
+        # break by the next hop (header injection past our hop-by-hop
+        # filtering).
+        if not _HEADER_TOKEN.match(name):
+            raise ValueError(f"Invalid header name {name!r}")
+        if any(ch in value for ch in "\r\n\x00"):
+            raise ValueError(f"Invalid characters in header {name}")
+        headers.append((name, value))
     return _Request(method.upper(), target, version, _Headers(headers))
 
 
@@ -214,11 +262,129 @@ def parse_credentials(value: str | Tuple[str, str] | None) -> Optional[Tuple[str
     return (user, password)
 
 
-def _ip(host: str) -> Optional[ipaddress._BaseAddress]:
+#: A parsed v4 or v6 literal (the public types, not ipaddress's private base).
+IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+
+
+def _ip(host: str) -> Optional[IPAddress]:
     try:
-        return ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+        address = ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
     except ValueError:
         return None
+    # ``::ffff:127.0.0.1`` is loopback; Python 3.11 does not say so itself.
+    mapped = getattr(address, "ipv4_mapped", None)
+    return mapped or address
+
+
+def normalize_destination(host: str) -> str:
+    """Canonical destination host: IP literals in standard form, names lower-cased.
+
+    ``inet_aton`` shorthands (``127.1``, ``0x7f000001``, ``2130706433``,
+    ``0177.0.0.1``) are rewritten to dotted quads so routing rules and the loop
+    guard see the same address the resolver would use.  Raises ``ValueError``
+    for an empty host or a name that is not a valid DNS name (letters, digits
+    and hyphens per label, 253 characters at most, optional trailing dot).
+    """
+    text = (host or "").strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if not text:
+        raise ValueError("Destination host is empty")
+    address = _ip(text)
+    if address is not None:
+        return str(address)
+    if _IPV4_NUMERIC.match(text):
+        try:
+            return str(ipaddress.IPv4Address(socket.inet_aton(text)))
+        except OSError:
+            pass
+    name = text[:-1] if text.endswith(".") else text
+    labels = name.split(".")
+    if (
+        not name
+        or len(name) > 253
+        or not all(_HOST_LABEL.match(label) for label in labels)
+        or labels[-1].isdigit()  # "1.2.3.4.5": neither an address nor a name
+    ):
+        raise ValueError(f"Invalid destination host {host!r}")
+    return name.lower()
+
+
+def _check_port(port: int) -> int:
+    if not 0 < int(port) <= 65535:
+        raise ValueError(f"Invalid destination port {port}")
+    return int(port)
+
+
+def _assert_clean_host(host: str, port: int, error: type = UpstreamError) -> None:
+    """Defence in depth for the upstream request builders.
+
+    The handlers already canonicalise destinations; this refuses anything that
+    is not a bare literal (brackets, whitespace, CR/LF) or an out-of-range port
+    before it is interpolated into a CONNECT line or a SOCKS5 request.
+    """
+    if not host or not _CLEAN_HOST.match(host) or not 0 < int(port) <= 65535:
+        raise error(f"refusing malformed destination {host!r}:{port!r}")
+
+
+def _forbidden_reason(
+    address: IPAddress,
+    allow_lan: bool = False,
+    own_addresses: Collection[IPAddress] = (),
+) -> Optional[str]:
+    """Why a remote client may not reach ``address`` from this host, or None."""
+    if address.is_loopback:
+        return "loopback"
+    if address.is_unspecified:
+        return "unspecified"
+    if address.is_link_local:
+        return "link-local"
+    if address.is_multicast:
+        return "multicast"
+    if address.is_reserved:
+        return "reserved"
+    if allow_lan:
+        return None
+    if getattr(address, "is_site_local", False) or any(
+        address.version == network.version and address in network
+        for network in _LAN_NETWORKS
+    ):
+        return "private network"
+    if address in own_addresses:
+        return "the proxy host"
+    return None
+
+
+def process_start_time(pid: int) -> Optional[str]:
+    """Start time of ``pid`` as the OS reports it, or None when unavailable.
+
+    Linux: field 22 of ``/proc/PID/stat`` (clock ticks since boot).  Elsewhere
+    ``ps -o lstart=`` (BSD/macOS).  Callers compare the value as an opaque
+    string, so a recycled PID is recognised as a different process.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            stat = handle.read()
+    except OSError:
+        stat = b""
+    if stat:
+        # ``comm`` may contain spaces and parentheses; the fixed fields start
+        # after the last ')' with field 3 (state), so field 22 is index 19.
+        fields = stat.rpartition(b")")[2].split()
+        if len(fields) >= 20:
+            return fields[19].decode("ascii", "replace")
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    text = result.stdout.strip()
+    return text or None
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +393,7 @@ def _ip(host: str) -> Optional[ipaddress._BaseAddress]:
 
 
 def _encode_socks_destination(host: str, port: int) -> bytes:
+    _assert_clean_host(host, port, Socks5Error)
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
@@ -325,6 +492,11 @@ class USProxyServer:
         rules: Optional[RuleSet | str | Path] = None,
         auth: Optional[str | Tuple[str, str]] = None,
         stats: Optional[ProxyStats] = None,
+        allow_lan_destinations: bool = False,
+        public_pac: bool = False,
+        max_connections: int = MAX_CONNECTIONS,
+        max_connections_per_peer: int = MAX_CONNECTIONS_PER_PEER,
+        idle_timeout: Optional[float] = IDLE_TIMEOUT,
     ) -> None:
         selected = (mode or "auto").strip().lower()
         if selected not in MODES:
@@ -350,10 +522,26 @@ class USProxyServer:
             f"{self.auth[0]}:{self.auth[1]}".encode("utf-8") if self.auth else b""
         )
         self.stats = stats if stats is not None else ProxyStats()
+        # Remote (non-local) clients may reach RFC 1918 / CGNAT destinations
+        # and the proxy host's own addresses only when the operator opts in.
+        self.allow_lan_destinations = bool(allow_lan_destinations)
+        # Serve the PAC (an exact map of the rule set) to remote clients that
+        # present no credentials.
+        self.public_pac = bool(public_pac)
+        self.max_connections = max(1, int(max_connections))
+        self.max_connections_per_peer = max(1, int(max_connections_per_peer))
+        self.idle_timeout = float(idle_timeout) if idle_timeout else None
         self._server: Optional[asyncio.AbstractServer] = None
         self._socks_server: Optional[asyncio.AbstractServer] = None
         self._started_at: Optional[float] = None
         self._background: List[asyncio.Task] = []
+        self._connections = 0
+        self._peer_connections: Dict[str, int] = {}
+        self._clients: set[asyncio.Task] = set()
+        self._stopped: Optional[asyncio.Event] = None
+        # Addresses of this host's interfaces, discovered at start when the
+        # listener is reachable from elsewhere; empty for loopback binds.
+        self._own_addresses: set[IPAddress] = set()
 
     # -- state file -------------------------------------------------------
 
@@ -403,6 +591,11 @@ class USProxyServer:
                 timespec="seconds"
             ),
         }
+        # The OS's own start time for this PID lets ``us-proxy stop`` tell a
+        # recycled PID from the proxy that wrote the file.
+        proc_start = process_start_time(os.getpid())
+        if proc_start:
+            payload["proc_start"] = proc_start
         country = self.country
         if country != "US":
             payload["country"] = country
@@ -472,31 +665,87 @@ class USProxyServer:
                 self._server = None
                 raise
         self._started_at = time.time()
+        bound = _ip(self.bound_address[0])
+        if bound is None or not bound.is_loopback:
+            self._own_addresses = await self._discover_own_addresses()
         self._attach_pool_cache()
         self.write_state()
         return self
 
+    async def _discover_own_addresses(self) -> set[IPAddress]:
+        """Best-effort list of this host's interface addresses (stdlib only).
+
+        Combines the bound address, what the host name resolves to and the
+        source address of the default route (a connected UDP socket sends no
+        packet).  Used to keep remote clients from tunnelling back into the
+        proxy host and to recognise clients that connect from this host.
+        """
+        found: set[IPAddress] = set()
+        bound = _ip(self.bound_address[0])
+        if bound is not None and not bound.is_unspecified:
+            found.add(bound)
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(socket.gethostname(), None), self.upstream_timeout
+            )
+        except (OSError, UnicodeError, asyncio.TimeoutError):
+            infos = []
+        for info in infos:
+            address = _ip(str(info[4][0]))
+            if address is not None:
+                found.add(address)
+        for family, probe in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
+            try:
+                with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                    sock.connect((probe, 9))
+                    address = _ip(str(sock.getsockname()[0]))
+            except OSError:
+                continue
+            if address is not None and not address.is_unspecified:
+                found.add(address)
+        return found
+
     async def serve_forever(self) -> None:
+        """Block until :meth:`close` or cancellation; ``start`` already serves.
+
+        ``Server.serve_forever`` is deliberately not used: on cancellation it
+        awaits ``wait_closed`` before returning, which (3.12+) waits for every
+        client handler and lets one idle client stall shutdown for the whole
+        head timeout.  ``close`` cancels the handlers first.
+        """
         if self._server is None:
             raise ProxyServerError("Server is not started")
-        async with self._server:
-            await self._server.serve_forever()
+        self._stopped = asyncio.Event()
+        await self._stopped.wait()
 
     async def close(self) -> None:
+        if self._stopped is not None:
+            self._stopped.set()
         for task in self._background:
             task.cancel()
         if self._background:
             await asyncio.gather(*self._background, return_exceptions=True)
         self._background = []
+        servers = []
         for attr in ("_server", "_socks_server"):
             server = getattr(self, attr)
             setattr(self, attr, None)
             if server is not None:
                 server.close()
-                try:
-                    await server.wait_closed()
-                except (OSError, asyncio.TimeoutError):
-                    pass
+                servers.append(server)
+        # ``wait_closed`` (3.12+) waits for every client handler; an idle
+        # client could otherwise hold shutdown for the whole head timeout.
+        clients = [task for task in self._clients if not task.done()]
+        for task in clients:
+            task.cancel()
+        if clients:
+            await asyncio.gather(*clients, return_exceptions=True)
+        for server in servers:
+            try:
+                await server.wait_closed()
+            except (OSError, asyncio.TimeoutError):
+                pass
         save = getattr(self.pool, "save_cache", None)
         if callable(save) and getattr(self.pool, "cache_path", None) is not None:
             try:
@@ -520,6 +769,7 @@ class USProxyServer:
         socks = self.socks_address if self._socks_server is not None else None
         payload.update(
             {
+                "pid": os.getpid(),
                 "mode": self.mode,
                 "country": self.country,
                 "listen": {"host": host, "port": port},
@@ -575,12 +825,77 @@ class USProxyServer:
             address.is_private or address.is_link_local
         )
 
+    # -- destination policy -----------------------------------------------
+
+    def _destination_policy(self, host: str, writer: asyncio.StreamWriter) -> Optional[str]:
+        """Reason to refuse ``host`` for this client, or None.
+
+        Clients on this host keep full access (their own LAN included).  Any
+        other client may not use the proxy as a pivot into the proxy host,
+        link-local / cloud-metadata ranges or, unless ``allow_lan_destinations``
+        is set, private networks.  Host names are vetted once resolved
+        (``_open_direct``) or left to the upstream, which never resolves them
+        on this host.
+        """
+        if self._peer_is_local(writer):
+            return None
+        address = _ip(host)
+        if address is None:
+            return None
+        return _forbidden_reason(address, self.allow_lan_destinations, self._own_addresses)
+
     # -- connection handling ----------------------------------------------
+
+    def _peer_host(self, writer: asyncio.StreamWriter) -> str:
+        get_extra_info = getattr(writer, "get_extra_info", None)
+        peer = get_extra_info("peername") if callable(get_extra_info) else None
+        return str(peer[0]) if peer else ""
+
+    def _over_capacity(self, peer: str) -> bool:
+        return (
+            self._connections >= self.max_connections
+            or self._peer_connections.get(peer, 0) >= self.max_connections_per_peer
+        )
+
+    async def _refuse_overloaded(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """Answer in the client's own protocol, briefly, then close."""
+        self.stats.overloaded += 1
+        try:
+            first = await asyncio.wait_for(reader.readexactly(1), OVERLOAD_PEEK_TIMEOUT)
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError, OSError):
+            first = b""
+        try:
+            if first == b"\x05":
+                writer.write(b"\x05\xff")  # no acceptable authentication method
+                await writer.drain()
+            else:
+                await self._send_error(
+                    writer, 503, "Service Unavailable", "Too many connections; retry later."
+                )
+        except (ConnectionError, OSError):
+            pass
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        peer = self._peer_host(writer)
+        if self._over_capacity(peer):
+            try:
+                await self._refuse_overloaded(reader, writer)
+            finally:
+                try:
+                    writer.close()
+                except (OSError, RuntimeError):
+                    pass
+            return
+        self._connections += 1
+        self._peer_connections[peer] = self._peer_connections.get(peer, 0) + 1
         self.stats.connection_opened()
+        task = asyncio.current_task()
+        if task is not None:
+            self._clients.add(task)
         try:
             try:
                 first = await asyncio.wait_for(reader.readexactly(1), HEAD_TIMEOUT)
@@ -643,6 +958,14 @@ class USProxyServer:
         except (ConnectionError, asyncio.CancelledError, OSError):
             pass
         finally:
+            if task is not None:
+                self._clients.discard(task)
+            self._connections = max(0, self._connections - 1)
+            remaining = self._peer_connections.get(peer, 0) - 1
+            if remaining > 0:
+                self._peer_connections[peer] = remaining
+            else:
+                self._peer_connections.pop(peer, None)
             self.stats.connection_closed()
             try:
                 writer.close()
@@ -652,6 +975,8 @@ class USProxyServer:
     # -- authentication ---------------------------------------------------
 
     def _check_basic(self, header: Optional[str]) -> bool:
+        if self.auth is None:
+            return False
         scheme, _, token = (header or "").strip().partition(" ")
         if scheme.lower() != "basic" or not token:
             return False
@@ -681,20 +1006,50 @@ class USProxyServer:
             _, port = _split_host_port(host_header, 80)
             return target if port in self._listen_ports() else None
         if target.startswith("http://"):
-            parsed = urllib.parse.urlsplit(target)
-            if parsed.hostname and self._is_self(parsed.hostname, parsed.port or 80):
+            try:
+                parsed = urllib.parse.urlsplit(target)
+                hostname = normalize_destination(parsed.hostname or "")
+                port = parsed.port or 80
+            except ValueError:
+                return None  # _handle_http reports the malformed target
+            if self._is_self(hostname, port):
                 return urllib.parse.urlunsplit(
                     ("", "", parsed.path or "/", parsed.query, "")
                 )
         return None
 
     def _peer_is_loopback(self, writer: asyncio.StreamWriter) -> bool:
-        get_extra_info = getattr(writer, "get_extra_info", None)
-        peer = get_extra_info("peername") if callable(get_extra_info) else None
-        if not peer:
-            return False
-        address = _ip(str(peer[0]))
+        address = _ip(self._peer_host(writer))
         return bool(address is not None and address.is_loopback)
+
+    def _peer_is_local(self, writer: asyncio.StreamWriter) -> bool:
+        """True for clients connecting from this host (loopback or own address)."""
+        if self._peer_is_loopback(writer):
+            return True
+        address = _ip(self._peer_host(writer))
+        return address is not None and address in self._own_addresses
+
+    def _local_credentials_ok(self, request: _Request) -> bool:
+        return self._check_basic(request.headers.get("proxy-authorization")) or self._check_basic(
+            request.headers.get("authorization")
+        )
+
+    async def _refuse_local(self, writer: asyncio.StreamWriter, what: str) -> None:
+        """401 when credentials could help, 403 when nothing remote is allowed."""
+        if self.auth is not None:
+            self.stats.auth_failures += 1
+            await self._send_error(
+                writer,
+                401,
+                "Unauthorized",
+                "Credentials required.",
+                extra_headers=[("WWW-Authenticate", f'Basic realm="{AUTH_REALM}"')],
+            )
+            return
+        self.stats.policy_rejections += 1
+        await self._send_error(
+            writer, 403, "Forbidden", f"{what} is only served to clients on the proxy host."
+        )
 
     def _pac_host(self, request: _Request) -> str:
         """``host`` for the PAC's PROXY line: the name the client used for us."""
@@ -719,27 +1074,24 @@ class USProxyServer:
             await self._send_error(writer, 405, "Method Not Allowed", "Use GET.")
             return True
         head_only = request.method == "HEAD"
+        remote = not self._peer_is_local(writer)
         if path in PAC_PATHS:
-            pac = self.rules.to_pac(self._pac_host(request), self.bound_address[1])
+            # The PAC is an exact map of the (often private) rule set: remote
+            # clients get it with credentials or when the operator opted in,
+            # and never with the rule-origin comments.
+            if remote and not self.public_pac and not self._local_credentials_ok(request):
+                await self._refuse_local(writer, "The PAC file")
+                return True
+            pac = self.rules.to_pac(
+                self._pac_host(request), self.bound_address[1], comments=not remote
+            )
             await self._send_response(
                 writer, 200, "OK", pac.encode("utf-8"), PAC_CONTENT_TYPE, head_only=head_only
             )
             return True
         if path.startswith(LOCAL_PREFIX):
-            if (
-                self.auth is not None
-                and not self._peer_is_loopback(writer)
-                and not self._check_basic(request.headers.get("proxy-authorization"))
-                and not self._check_basic(request.headers.get("authorization"))
-            ):
-                self.stats.auth_failures += 1
-                await self._send_error(
-                    writer,
-                    401,
-                    "Unauthorized",
-                    "Credentials required.",
-                    extra_headers=[("WWW-Authenticate", f'Basic realm="{AUTH_REALM}"')],
-                )
+            if remote and not self._local_credentials_ok(request):
+                await self._refuse_local(writer, "This endpoint")
                 return True
             name = path[len(LOCAL_PREFIX):].strip("/")
             query = urllib.parse.parse_qs(parsed.query)
@@ -863,9 +1215,21 @@ class USProxyServer:
         if command != 1:
             await self._socks_reply(writer, 7)
             return
+        try:
+            # An empty ATYP 3 name would resolve to loopback; reject it here
+            # like the HTTP path does.
+            host = normalize_destination(host)
+            _check_port(port)
+        except ValueError:
+            await self._socks_reply(writer, 1)
+            return
         decision = self._route(host, port)
         self.stats.routed(decision.action)
         if decision.action == "block" or self._is_self(host, port):
+            await self._socks_reply(writer, 2)
+            return
+        if self._destination_policy(host, writer) is not None:
+            self.stats.policy_rejections += 1
             await self._socks_reply(writer, 2)
             return
         candidates = await self._candidates(host, port, decision.action)
@@ -873,7 +1237,9 @@ class USProxyServer:
             self.stats.errors += 1
             await self._socks_reply(writer, 1)
             return
-        opened, _, last_error = await self._open_with_failover(candidates, host, port)
+        opened, _, last_error = await self._open_with_failover(
+            candidates, host, port, restricted=not self._peer_is_local(writer)
+        )
         if opened is None:
             self.stats.errors += 1
             code = 5 if isinstance(last_error, ConnectionRefusedError) else 4
@@ -900,6 +1266,12 @@ class USProxyServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         self.stats.request("connect")
+        try:
+            host = normalize_destination(host)
+            port = _check_port(port)
+        except ValueError as exc:
+            await self._send_error(writer, 400, "Bad Request", str(exc))
+            return
         decision = self._route(host, port)
         self.stats.routed(decision.action)
         if decision.action == "block":
@@ -912,6 +1284,13 @@ class USProxyServer:
                 writer, 508, "Loop Detected", "Refusing to tunnel to the proxy itself."
             )
             return
+        refused = self._destination_policy(host, writer)
+        if refused is not None:
+            self.stats.policy_rejections += 1
+            await self._send_error(
+                writer, 403, "Forbidden", f"Destination {host} is not allowed for remote clients ({refused})."
+            )
+            return
         candidates = await self._candidates(host, port, decision.action)
         if not candidates:
             self.stats.errors += 1
@@ -920,7 +1299,9 @@ class USProxyServer:
             )
             return
 
-        opened, failures, _ = await self._open_with_failover(candidates, host, port)
+        opened, failures, _ = await self._open_with_failover(
+            candidates, host, port, restricted=not self._peer_is_local(writer)
+        )
         if opened is None:
             self.stats.errors += 1
             await self._send_error(
@@ -947,7 +1328,7 @@ class USProxyServer:
         await self._relay_tunnel(reader, writer, up_reader, up_writer)
 
     async def _open_with_failover(
-        self, candidates: Sequence[Upstream], host: str, port: int
+        self, candidates: Sequence[Upstream], host: str, port: int, restricted: bool = False
     ) -> Tuple[
         Optional[Tuple[asyncio.StreamReader, asyncio.StreamWriter, Upstream]],
         List[str],
@@ -958,7 +1339,7 @@ class USProxyServer:
         last_error: Optional[BaseException] = None
         for index, upstream in enumerate(candidates):
             try:
-                up_reader, up_writer = await self._open_upstream(upstream, host, port)
+                up_reader, up_writer = await self._open_upstream(upstream, host, port, restricted)
             except Exception as exc:  # noqa: BLE001 - report and try the next one
                 failures.append(f"{upstream.label}: {exc}")
                 last_error = exc
@@ -977,14 +1358,27 @@ class USProxyServer:
         up_reader: asyncio.StreamReader,
         up_writer: asyncio.StreamWriter,
     ) -> None:
+        # ``activity`` is the time of the last byte in either direction; a
+        # tunnel idle for ``idle_timeout`` is torn down (a one-way transfer
+        # keeps it alive).
+        activity = [time.monotonic()]
         tasks = (
-            asyncio.create_task(self._pipe(reader, up_writer, self.stats.add_up)),
-            asyncio.create_task(self._pipe(up_reader, writer, self.stats.add_down)),
+            asyncio.create_task(self._pipe(reader, up_writer, self.stats.add_up, activity)),
+            asyncio.create_task(self._pipe(up_reader, writer, self.stats.add_down, activity)),
         )
         try:
-            _, pending = await asyncio.wait(
-                tasks, return_when=asyncio.FIRST_EXCEPTION
-            )
+            pending = set(tasks)
+            while pending:
+                timeout = None
+                if self.idle_timeout:
+                    timeout = self.idle_timeout - (time.monotonic() - activity[0])
+                    if timeout <= 0:
+                        break
+                done, pending = await asyncio.wait(
+                    pending, timeout=timeout, return_when=asyncio.FIRST_EXCEPTION
+                )
+                if any(not task.cancelled() and task.exception() is not None for task in done):
+                    break
             for task in pending:
                 task.cancel()
             if pending:
@@ -1004,10 +1398,13 @@ class USProxyServer:
         source: asyncio.StreamReader,
         destination: asyncio.StreamWriter,
         counter: Optional[Any] = None,
+        activity: Optional[List[float]] = None,
     ) -> None:
         try:
             while True:
                 chunk = await source.read(RELAY_CHUNK)
+                if activity is not None:
+                    activity[0] = time.monotonic()
                 if not chunk:
                     can_write_eof = getattr(destination, "can_write_eof", None)
                     if callable(can_write_eof) and can_write_eof():
@@ -1043,8 +1440,38 @@ class USProxyServer:
             return
 
         body = b""
+        chunked = False
         length_header = request.headers.get("content-length")
-        if length_header:
+        encoding = request.headers.get("transfer-encoding")
+        if encoding is not None:
+            # RFC 7230 3.3.3: both headers at once is a smuggling vector.
+            if length_header is not None:
+                await self._send_error(
+                    writer, 400, "Bad Request", "Transfer-Encoding and Content-Length together"
+                )
+                return
+            if encoding.strip().lower() != "chunked":
+                await self._send_error(
+                    writer, 501, "Not Implemented", f"Transfer-Encoding {encoding!r} is not supported."
+                )
+                return
+            chunked = True
+            try:
+                body = await self._read_chunked_body(reader)
+            except ValueError as exc:
+                await self._send_error(writer, 400, "Bad Request", str(exc))
+                return
+            except _BodyTooLarge:
+                await self._send_error(
+                    writer,
+                    413,
+                    "Payload Too Large",
+                    f"Request bodies above {MAX_BODY_BYTES} bytes are not supported.",
+                )
+                return
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
+                return
+        elif length_header:
             try:
                 length = int(length_header)
             except ValueError:
@@ -1076,16 +1503,24 @@ class USProxyServer:
                 writer, 508, "Loop Detected", "Refusing to forward to the proxy itself."
             )
             return
+        refused = self._destination_policy(host, writer)
+        if refused is not None:
+            self.stats.policy_rejections += 1
+            await self._send_error(
+                writer, 403, "Forbidden", f"Destination {host} is not allowed for remote clients ({refused})."
+            )
+            return
         candidates = await self._candidates(host, port, decision.action)
         if not candidates:
             self.stats.errors += 1
             await self._send_error(writer, 502, "Bad Gateway", self._unavailable_hint())
             return
 
+        restricted = not self._peer_is_local(writer)
         failures: List[str] = []
         for index, upstream in enumerate(candidates):
             try:
-                up_reader, up_writer = await self._open_upstream(upstream, host, port)
+                up_reader, up_writer = await self._open_upstream(upstream, host, port, restricted)
             except Exception as exc:  # noqa: BLE001
                 failures.append(f"{upstream.label}: {exc}")
                 self._mark_upstream_failed(upstream, exc)
@@ -1095,7 +1530,9 @@ class USProxyServer:
 
             delivered = False
             try:
-                request_head = self._build_http_head(request, upstream, host, port, path)
+                request_head = self._build_http_head(
+                    request, upstream, host, port, path, body_length=len(body) if chunked else None
+                )
                 up_writer.write(request_head)
                 if body:
                     up_writer.write(body)
@@ -1125,6 +1562,34 @@ class USProxyServer:
             "Upstream request failed: " + " | ".join(failures),
         )
 
+    @staticmethod
+    async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
+        """Decode a chunked request body (RFC 7230 4.1), capped at MAX_BODY_BYTES.
+
+        Raises ``ValueError`` on malformed framing and ``_BodyTooLarge`` past
+        the cap; trailers are read and dropped.
+        """
+        body = bytearray()
+        while True:
+            line = await asyncio.wait_for(reader.readline(), BODY_TIMEOUT)
+            size_text = line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_text, 16)
+            except ValueError:
+                raise ValueError("Malformed chunk size") from None
+            if size == 0:
+                break
+            if len(body) + size > MAX_BODY_BYTES:
+                raise _BodyTooLarge()
+            body += await asyncio.wait_for(reader.readexactly(size), BODY_TIMEOUT)
+            if await asyncio.wait_for(reader.readexactly(2), BODY_TIMEOUT) != b"\r\n":
+                raise ValueError("Malformed chunk terminator")
+        while True:
+            line = await asyncio.wait_for(reader.readline(), BODY_TIMEOUT)
+            if line in (b"\r\n", b"\n", b""):
+                break
+        return bytes(body)
+
     def _http_target(self, request: _Request) -> Tuple[str, int, str]:
         target = request.target
         if target.startswith(("http://", "https://")):
@@ -1133,18 +1598,18 @@ class USProxyServer:
                 raise ValueError("HTTPS URLs must use CONNECT")
             if not parsed.hostname:
                 raise ValueError("Absolute URL without a host")
-            port = parsed.port or 80
+            port = parsed.port or 80  # ValueError for a port out of range
             path = urllib.parse.urlunsplit(
                 ("", "", parsed.path or "/", parsed.query, "")
             )
-            return parsed.hostname, port, path
+            return normalize_destination(parsed.hostname), _check_port(port), path
         host_header = request.headers.get("host")
         if not host_header:
             raise ValueError("Request is missing a Host header")
         host, port = _split_host_port(host_header, 80)
         if not host:
             raise ValueError("Host header has no host name")
-        return host, port, target or "/"
+        return normalize_destination(host), _check_port(port), target or "/"
 
     def _build_http_head(
         self,
@@ -1153,6 +1618,7 @@ class USProxyServer:
         host: str,
         port: int,
         path: str,
+        body_length: Optional[int] = None,
     ) -> bytes:
         # ``_open_upstream`` already established a CONNECT tunnel for HTTP
         # upstreams, so the peer socket talks directly to the origin server and
@@ -1163,6 +1629,15 @@ class USProxyServer:
             for name, value in request.headers.items()
             if name.lower() not in HOP_BY_HOP
         ]
+        if body_length is not None:
+            # A chunked request body was decoded in full: forward it framed
+            # by Content-Length instead.
+            header_items = [
+                (name, value)
+                for name, value in header_items
+                if name.lower() not in {"transfer-encoding", "content-length"}
+            ]
+            header_items.append(("Content-Length", str(body_length)))
         if not any(name.lower() == "host" for name, _ in header_items):
             formatted_host = (
                 f"[{host}]" if ":" in host and not host.startswith("[") else host
@@ -1270,11 +1745,11 @@ class USProxyServer:
         return "The proxy pool is empty. Refresh the pool and retry."
 
     async def _open_upstream(
-        self, upstream: Upstream, host: str, port: int
+        self, upstream: Upstream, host: str, port: int, restricted: bool = False
     ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if upstream.kind == "direct":
             return await asyncio.wait_for(
-                asyncio.open_connection(host, port), self.upstream_timeout
+                self._open_direct(host, port, restricted), self.upstream_timeout
             )
         if upstream.kind == "socks":
             return await socks5_connect(
@@ -1285,6 +1760,54 @@ class USProxyServer:
                 timeout=self.upstream_timeout,
             )
         return await self._http_tunnel(upstream.host, upstream.port, host, port)
+
+    async def _open_direct(
+        self, host: str, port: int, restricted: bool
+    ) -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        """Resolve ``host`` here, vet every address, then connect to one of them.
+
+        ``restricted`` (a client not on this host) applies the destination
+        policy to the resolved addresses, so a public name pointing at
+        127.0.0.1 or 169.254.169.254 (DNS rebinding, ``*.nip.io``) is refused.
+        The socket is connected to the vetted address itself; the name is not
+        resolved a second time.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise UpstreamError(f"cannot resolve {host}: {exc}") from exc
+        if not infos:
+            raise UpstreamError(f"{host} has no addresses")
+        listen_ports = self._listen_ports()
+        for info in infos:
+            address = _ip(str(info[4][0]))
+            if address is None:
+                raise UpstreamError(f"{host} resolved to an unusable address {info[4][0]!r}")
+            if restricted:
+                reason = _forbidden_reason(address, self.allow_lan_destinations, self._own_addresses)
+                if reason is not None:
+                    self.stats.policy_rejections += 1
+                    raise UpstreamError(f"{host} resolves to {address} ({reason}); refused")
+            if port in listen_ports and (
+                address.is_loopback or address.is_unspecified or address in self._own_addresses
+            ):
+                raise UpstreamError(f"{host} resolves to the proxy itself; refused")
+        last_error: Optional[OSError] = None
+        for family, kind, proto, _, sockaddr in infos:
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.setblocking(False)
+                await loop.sock_connect(sock, sockaddr)
+            except OSError as exc:
+                sock.close()
+                last_error = exc
+                continue
+            except BaseException:
+                sock.close()
+                raise
+            return await asyncio.open_connection(sock=sock)
+        raise last_error if last_error is not None else UpstreamError(f"cannot connect to {host}")
 
     async def _http_tunnel(
         self, proxy_host: str, proxy_port: int, host: str, port: int
@@ -1298,6 +1821,7 @@ class USProxyServer:
                 f"cannot reach proxy {proxy_host}:{proxy_port}: {exc}"
             ) from exc
         try:
+            _assert_clean_host(host, port)
             authority = _format_host_port(host, port)
             request = (
                 f"CONNECT {authority} HTTP/1.1\r\n"
@@ -1410,6 +1934,12 @@ def clear_state(state_file: str | Path = STATE_FILE) -> None:
         pass
 
 
+def _clear_own_state(state_file: str | Path) -> None:
+    """Remove the state file only if this process wrote it (atexit hook)."""
+    if read_state(state_file).get("pid") == os.getpid():
+        clear_state(state_file)
+
+
 def fetch_stats(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
@@ -1443,21 +1973,40 @@ def run_server(
     socks_port: Optional[int] = None,
     rules: Optional[RuleSet | str | Path] = None,
     auth: Optional[str | Tuple[str, str]] = None,
+    allow_lan_destinations: bool = False,
+    public_pac: bool = False,
+    max_connections: int = MAX_CONNECTIONS,
+    idle_timeout: Optional[float] = IDLE_TIMEOUT,
 ) -> None:
     """Blocking entry point used by the CLI."""
+    server = USProxyServer(
+        host=host,
+        port=port,
+        mode=mode,
+        pool=pool,
+        tor=tor,
+        socks_port=socks_port,
+        rules=rules,
+        auth=auth,
+        allow_lan_destinations=allow_lan_destinations,
+        public_pac=public_pac,
+        max_connections=max_connections,
+        idle_timeout=idle_timeout,
+    )
+    # A crash or an unhandled signal must not leave a state file behind that
+    # points ``us-proxy stop`` at whatever process inherits our PID.
+    atexit.register(_clear_own_state, server.state_file)
 
     async def main() -> None:
-        server = USProxyServer(
-            host=host,
-            port=port,
-            mode=mode,
-            pool=pool,
-            tor=tor,
-            socks_port=socks_port,
-            rules=rules,
-            auth=auth,
-        )
         await server.start()
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        assert task is not None  # always set inside a running coroutine
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, task.cancel)
+            except (NotImplementedError, RuntimeError, ValueError, AttributeError):
+                pass  # Windows, or not the main thread
         try:
             await server.serve_forever()
         except asyncio.CancelledError:

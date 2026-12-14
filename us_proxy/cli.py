@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -40,10 +41,14 @@ from .pool import ProxyPool
 from .server import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    IDLE_TIMEOUT,
+    MAX_CONNECTIONS,
     MODES,
     PortInUseError,
     ProxyServerError,
     clear_state,
+    fetch_stats,
+    process_start_time,
     read_state,
     run_server,
 )
@@ -75,12 +80,13 @@ from .vpn_providers import (
 from .vpngate import (
     OpenVpnNotFoundError,
     VpnGateError,
-    embed_credentials,
     export_ovpn,
     get_servers,
     get_us_servers,
     list_available_countries,
     openvpn_available,
+    render_export,
+    write_private,
 )
 from .share import serve_profile
 
@@ -109,6 +115,58 @@ def _pid_is_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+    return True
+
+
+def _process_command(pid: int) -> Optional[str]:
+    """Command line of ``pid`` (``ps -o command=``), or None when unavailable."""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "command=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    command = result.stdout.strip()
+    return command or None
+
+
+def _stats_pid(state: Dict[str, Any]) -> Optional[int]:
+    """PID reported by the proxy listening on the recorded port, or None."""
+    try:
+        data = fetch_stats(str(state.get("host") or DEFAULT_HOST), int(state.get("port") or 0))
+    except Exception:  # noqa: BLE001 - unreachable, refused or not a us-proxy
+        return None
+    pid = data.get("pid")
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+
+
+def _state_is_proxy(state: Dict[str, Any]) -> bool:
+    """True when the state file's PID is the proxy that wrote it.
+
+    The state file can outlive the daemon (SIGKILL, power loss) and PIDs are
+    recycled, so a PID alone is never enough to signal.  A proxy answering on
+    the recorded port with the same PID settles it; otherwise the process's
+    command line must name us_proxy and, when recorded, its start time must
+    match what the daemon saw for itself.
+    """
+    pid = _state_pid(state)
+    if not pid:
+        return False
+    reported = _stats_pid(state)
+    if reported is not None:
+        return reported == pid
+    command = _process_command(pid)
+    if command is None or not any(tag in command for tag in ("us_proxy", "us-proxy")):
+        return False
+    recorded = state.get("proc_start")
+    if recorded:
+        actual = process_start_time(pid)
+        if actual is not None and actual != str(recorded):
+            return False
     return True
 
 
@@ -261,11 +319,16 @@ def _pool_table(proxies: Sequence[Any], country: str = "US") -> None:
 def _start_daemon(args: argparse.Namespace, country: str = "US") -> int:
     state = read_state()
     if _state_running(state):
-        print(
-            f"Proxy is already running on {state.get('host')}:{state.get('port')} "
-            f"(pid {state.get('pid')})."
-        )
-        return 1
+        if _state_is_proxy(state):
+            print(
+                f"Proxy is already running on {state.get('host')}:{state.get('port')} "
+                f"(pid {state.get('pid')})."
+            )
+            return 1
+        # A recycled PID: the daemon that wrote the file is gone.
+        clear_state()
+    elif state:
+        clear_state()
 
     command = [
         sys.executable,
@@ -289,6 +352,19 @@ def _start_daemon(args: argparse.Namespace, country: str = "US") -> int:
     rules = getattr(args, "rules", None)
     if rules:
         command += ["--rules", str(rules)]
+    auth_file = getattr(args, "auth_file", None)
+    if auth_file:
+        command += ["--auth-file", str(auth_file)]
+    if getattr(args, "allow_lan_destinations", False):
+        command.append("--allow-lan-destinations")
+    if getattr(args, "public_pac", False):
+        command.append("--public-pac")
+    max_connections = getattr(args, "max_connections", None)
+    if max_connections is not None and int(max_connections) != MAX_CONNECTIONS:
+        command += ["--max-connections", str(int(max_connections))]
+    idle_timeout = getattr(args, "idle_timeout", None)
+    if idle_timeout is not None and float(idle_timeout) != IDLE_TIMEOUT:
+        command += ["--idle-timeout", str(idle_timeout)]
     env = dict(os.environ)
     auth = getattr(args, "auth", None)
     if auth:
@@ -334,10 +410,67 @@ def _start_daemon(args: argparse.Namespace, country: str = "US") -> int:
     return 0
 
 
+def _read_auth_file(path: str) -> str:
+    """``USER:PASS`` from the first non-comment line of ``path`` (0600 advised)."""
+    target = Path(path).expanduser()
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+        text = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"cannot read auth file {target}: {exc}") from exc
+    if mode & 0o077:
+        print(
+            f"Warning: {target} is readable by other users (mode {mode:04o}); "
+            "chmod 600 it.",
+            file=sys.stderr,
+        )
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            if ":" not in line:
+                raise ValueError(f"auth file {target} must contain USER:PASS")
+            return line
+    raise ValueError(f"auth file {target} is empty")
+
+
+def _resolve_auth(args: argparse.Namespace) -> Optional[str]:
+    """Credentials from --auth-file, --auth or US_PROXY_AUTH, warning about argv."""
+    auth_file = getattr(args, "auth_file", None)
+    if auth_file:
+        return _read_auth_file(auth_file)
+    auth = getattr(args, "auth", None)
+    if auth:
+        print(
+            "Warning: --auth puts the password in the process list (ps); "
+            "prefer --auth-file or the US_PROXY_AUTH environment variable.",
+            file=sys.stderr,
+        )
+        return str(auth)
+    return os.environ.get("US_PROXY_AUTH") or None
+
+
+def _warn_if_exposed(host: str, auth: Optional[str]) -> None:
+    text = str(host or "").strip().strip("[]")
+    if text.lower() in {"localhost", "127.0.0.1", "::1"} or text.startswith("127."):
+        return
+    if not auth:
+        print(
+            f"Warning: listening on {host} without authentication; anyone who can "
+            "reach this port can use the proxy. Add --auth-file or --auth.",
+            file=sys.stderr,
+        )
+
+
 def _cmd_start(args: argparse.Namespace) -> int:
     country = _resolve_country(getattr(args, "country", None), "US")
     if country is None:
         return 1
+    try:
+        auth = _resolve_auth(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    _warn_if_exposed(args.host, auth)
     if args.daemon:
         return _start_daemon(args, country)
 
@@ -354,7 +487,6 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     socks_port = getattr(args, "socks_port", None)
     rules = getattr(args, "rules", None)
-    auth = getattr(args, "auth", None) or os.environ.get("US_PROXY_AUTH") or None
 
     print(
         f"Starting {country} proxy on http://{args.host}:{args.port} (mode={args.mode})."
@@ -372,6 +504,16 @@ def _cmd_start(args: argparse.Namespace) -> int:
             extra_kwargs["rules"] = rules
         if auth:
             extra_kwargs["auth"] = auth
+        if getattr(args, "allow_lan_destinations", False):
+            extra_kwargs["allow_lan_destinations"] = True
+        if getattr(args, "public_pac", False):
+            extra_kwargs["public_pac"] = True
+        max_connections = getattr(args, "max_connections", None)
+        if max_connections is not None and int(max_connections) != MAX_CONNECTIONS:
+            extra_kwargs["max_connections"] = int(max_connections)
+        idle_timeout = getattr(args, "idle_timeout", None)
+        if idle_timeout is not None and float(idle_timeout) != IDLE_TIMEOUT:
+            extra_kwargs["idle_timeout"] = float(idle_timeout) or None
         run_server(
             host=args.host,
             port=args.port,
@@ -403,6 +545,15 @@ def _cmd_stop(args: argparse.Namespace) -> int:
         clear_state()
         print("Proxy is not running.", file=stream)
         return 0
+    if not _state_is_proxy(state):
+        # Never signal a PID we cannot tie to the proxy that wrote the file.
+        clear_state()
+        print(
+            f"Stale state file: pid {pid} is not a us-proxy process (or cannot be "
+            "verified); removed it without stopping anything.",
+            file=sys.stderr,
+        )
+        return 1
 
     print(f"Stopping proxy (pid {pid})...", file=stream)
     try:
@@ -672,12 +823,11 @@ def _cmd_vpngate_export(args: argparse.Namespace) -> int:
 
     server = servers[args.index]
     try:
-        target = export_ovpn(server, args.output)
+        # Sanitised (no up/down/script-security from the provider) and 0600.
         if args.embed_credentials:
-            target.write_text(
-                embed_credentials(target.read_text(encoding="utf-8")),
-                encoding="utf-8",
-            )
+            target = export_ovpn(server, args.output, with_credentials=True)
+        else:
+            target = export_ovpn(server, args.output)
     except (VpnGateError, OSError) as exc:
         print(f"Could not write {args.output}: {exc}", file=sys.stderr)
         return 1
@@ -728,7 +878,16 @@ def _cmd_vpngate_share(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    config = embed_credentials(server.config)
+    try:
+        # The phone imports this verbatim: strip anything the provider could
+        # use to run a script there, then add the shared login.
+        config = render_export(server.config, with_credentials=True)
+    except VpnGateError as exc:
+        print(
+            f"Server {server.hostname or server.ip}: {exc}.",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.output:
         target = Path(args.output).expanduser()
@@ -737,8 +896,7 @@ def _cmd_vpngate_share(args: argparse.Namespace) -> int:
             Path.home() / ".us-proxy" / "share" / f"{country.lower()}-vpn.ovpn"
         )
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(config, encoding="utf-8")
+        write_private(target, config)
     except OSError as exc:
         print(f"Could not write {target}: {exc}", file=sys.stderr)
         return 1
@@ -1943,7 +2101,39 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--auth",
         default=None,
-        help="require HTTP Basic / SOCKS5 auth as USER:PASS (or US_PROXY_AUTH env)",
+        help="require HTTP Basic / SOCKS5 auth as USER:PASS (or US_PROXY_AUTH env; "
+        "visible in ps, prefer --auth-file)",
+    )
+    start.add_argument(
+        "--auth-file",
+        default=None,
+        metavar="PATH",
+        help="read USER:PASS from a file (mode 0600 recommended)",
+    )
+    start.add_argument(
+        "--allow-lan-destinations",
+        action="store_true",
+        help="let clients on other hosts reach private (RFC 1918 / CGNAT) destinations "
+        "and this host's own addresses through the proxy; loopback and link-local "
+        "destinations stay refused for them",
+    )
+    start.add_argument(
+        "--public-pac",
+        action="store_true",
+        help="serve /proxy.pac to clients on other hosts without credentials",
+    )
+    start.add_argument(
+        "--max-connections",
+        type=int,
+        default=MAX_CONNECTIONS,
+        help="concurrent client connections before new ones get a 503 (default: %(default)s)",
+    )
+    start.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=IDLE_TIMEOUT,
+        help="close tunnels idle in both directions for this many seconds; 0 disables "
+        "(default: %(default)s)",
     )
     _add_country_argument(start)
     start.set_defaults(func=_cmd_start)
@@ -2054,8 +2244,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vpngate_share.add_argument(
         "--host",
-        default="0.0.0.0",
-        help="interface to bind (default: all interfaces)",
+        default=None,
+        help="interface to bind (default: the detected LAN address; 0.0.0.0 for all interfaces)",
     )
     vpngate_share.add_argument(
         "--port",

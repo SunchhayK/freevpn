@@ -510,6 +510,9 @@ func newServer(rl *relay, certs *certLoader) *http.Server {
 		Handler:           rl,
 		Protocols:         &protocols,
 		ReadHeaderTimeout: 15 * time.Second,
+		// Idle keep-alive connections (not hijacked tunnels) are closed so an
+		// authenticated client cannot pin unbounded sockets by going quiet.
+		IdleTimeout: 2 * time.Minute,
 		ErrorLog:          log.New(io.Discard, "", 0), // TLS scanner noise
 		TLSConfig: &tls.Config{
 			MinVersion:     tls.VersionTLS12,

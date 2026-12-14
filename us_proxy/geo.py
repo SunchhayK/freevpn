@@ -24,6 +24,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import netio
+
 __all__ = [
     "GeoInfo",
     "GeoLookupError",
@@ -574,10 +576,12 @@ def _http_get(url: str, opener: urllib.request.OpenerDirector, timeout: float) -
     )
     try:
         with opener.open(request, timeout=timeout) as response:
-            return response.read()
+            # A geolocation answer is a few hundred bytes; cap what an
+            # intercepted (ip-api.com is plain HTTP) or broken endpoint can push.
+            return netio.read_capped(response, netio.MAX_GEO_BYTES)
     except urllib.error.HTTPError as exc:
         raise GeoLookupError(f"{url} returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
         raise GeoLookupError(f"{url} unreachable: {exc}") from exc
 
 
@@ -683,9 +687,12 @@ def get_geo(
 
     opener = _build_opener(proxy)
     failures = []
+    # The answer feeds country verification of an untrusted relay or Tor exit,
+    # so the TLS provider is asked first; ip-api.com's free tier is plain HTTP
+    # and an on-path relay could forge it, so it is only a fallback.
     for name, lookup in (
-        ("ip-api.com", _lookup_ip_api),
         ("ipinfo.io", _lookup_ipinfo),
+        ("ip-api.com", _lookup_ip_api),
         ("httpbin.org", _lookup_httpbin),
     ):
         try:
@@ -1083,10 +1090,10 @@ def _fetch_location_batch(ips: Sequence[str], timeout: float) -> List[Dict[str, 
     )
     try:
         with urllib.request.build_opener().open(request, timeout=timeout) as response:
-            payload = response.read()
+            payload = netio.read_capped(response, netio.MAX_GEO_BYTES)
     except urllib.error.HTTPError as exc:
         raise GeoLookupError(f"ip-api.com batch returned HTTP {exc.code}") from exc
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
         raise GeoLookupError(f"ip-api.com batch unreachable: {exc}") from exc
     try:
         data = json.loads(payload.decode("utf-8", "replace"))

@@ -1,7 +1,7 @@
 """Multi-provider free, ungated, no-account OpenVPN server discovery & config builders.
 
 Providers:
-* ``vpngate`` — VPNGate live CSV (``http://www.vpngate.net/api/iphone/``), ``vpn``/``vpn`` auth.
+* ``vpngate`` — VPNGate live CSV (``https://www.vpngate.net/api/iphone/``), ``vpn``/``vpn`` auth.
 * ``vpngate-mirror`` — VPNGate hourly mirror pool (``servers.json`` + lazy per-server config JSON).
 * ``riseup`` — RiseupVPN LEAP v3 public anonymous cert-only OpenVPN API.
 * ``coopvpn`` — CoopVPN LEAP v5 public anonymous cert-only OpenVPN API.
@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import geo
 from . import latency
+from . import netio
 from . import provider_cache
 from . import vpngate
 
@@ -117,11 +118,16 @@ class VpnProviderError(RuntimeError):
     """Raised when a provider cannot be resolved, fetched, or parsed."""
 
 
-def _default_fetch(url: str, timeout: float = DEFAULT_TIMEOUT) -> str:
+def _default_fetch(
+    url: str,
+    timeout: float = DEFAULT_TIMEOUT,
+    max_bytes: int = netio.MAX_DOCUMENT_BYTES,
+) -> str:
+    """GET ``url`` as text, refusing a body larger than ``max_bytes``."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read().decode("utf-8", "replace")
+            return netio.read_capped(response, max_bytes).decode("utf-8", "replace")
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
         raise VpnProviderError(f"Could not fetch {url}: {exc}") from exc
 
@@ -414,14 +420,16 @@ class VpnProvider:
         validate: Optional[Callable[[str], None]] = None,
         mode: Optional[int] = None,
         mirrors: Sequence[str] = (),
+        max_bytes: int = netio.MAX_DOCUMENT_BYTES,
     ) -> str:
         """Serve ``url`` through :func:`provider_cache.fetch_cached`.
 
         Fresh copies come from disk, stale ones are served while a background
         refresh runs, and when the provider is down the last good snapshot is
         returned.  ``mirrors`` are tried after ``url`` on every attempt.  The
-        built-in fetcher sends ETag / Last-Modified conditional requests; an
-        injected ``fetcher`` is called plainly as ``fetcher(url, timeout)``.
+        built-in fetcher sends ETag / Last-Modified conditional requests and
+        refuses a body over ``max_bytes``; an injected ``fetcher`` is called
+        plainly as ``fetcher(url, timeout)``.
         """
         urls = [url] + [m for m in mirrors if m and m != url]
         builtin = self._fetcher is _default_fetch
@@ -437,6 +445,7 @@ class VpnProvider:
                 validate=validate,
                 mode=mode,
                 breaker=getattr(self, "circuit", None),
+                max_bytes=max_bytes,
             )
         except VpnProviderError:
             raise
@@ -444,6 +453,12 @@ class VpnProvider:
             raise VpnProviderError(str(exc)) from exc
         self.last_fetch = result
         return result.text
+
+    def _fetch_limited(self, url: str, timeout: float, max_bytes: int) -> str:
+        """One uncached GET; the built-in fetcher is capped at ``max_bytes``."""
+        if self._fetcher is _default_fetch:
+            return _default_fetch(url, timeout, max_bytes=max_bytes)
+        return self._fetcher(url, timeout)
 
 
 class VpnGateProvider(VpnProvider):
@@ -481,6 +496,7 @@ class VpnGateProvider(VpnProvider):
             use_cache,
             validate=_validate_csv,
             mirrors=csv_urls[1:],
+            max_bytes=netio.MAX_CSV_BYTES,
         )
         raw_servers = vpngate.sort_servers(
             vpngate.parse_csv(text, country=wanted), by="score"
@@ -650,7 +666,7 @@ class VpnGateMirrorProvider(VpnProvider):
     def _make_resolver(self, cfg_path: str) -> Callable[[float], str]:
         def resolve(timeout: float = DEFAULT_TIMEOUT) -> str:
             url = vpngate.VPNGATE_MIRROR_CONFIG_URL.format(path=cfg_path)
-            raw = self._fetcher(url, timeout)
+            raw = self._fetch_limited(url, timeout, netio.MAX_OVPN_BYTES)
             try:
                 payload = json.loads(raw)
             except ValueError as exc:
@@ -821,8 +837,8 @@ class RiseupProvider(VpnProvider):
                 except ValueError:
                     pass
 
-        cert_bundle = self._fetcher(RISEUP_CERT_URL, timeout)
-        ca_bundle = self._fetcher(RISEUP_CA_URL, timeout)
+        cert_bundle = self._fetch_limited(RISEUP_CERT_URL, timeout, netio.MAX_OVPN_BYTES)
+        ca_bundle = self._fetch_limited(RISEUP_CA_URL, timeout, netio.MAX_OVPN_BYTES)
         key_pem = _extract_pem_block(cert_bundle, r"[A-Z0-9 ]*PRIVATE KEY")
         cert_pem = _extract_pem_block(cert_bundle, r"CERTIFICATE")
         ca_pem = _extract_pem_block(ca_bundle, r"CERTIFICATE")
@@ -1045,7 +1061,7 @@ class CoopVpnProvider(VpnProvider):
                 except ValueError:
                     pass
 
-        bundle = self._fetcher(COOPVPN_CERT_URL, timeout)
+        bundle = self._fetch_limited(COOPVPN_CERT_URL, timeout, netio.MAX_OVPN_BYTES)
         ca_pem = _extract_inline_tag(bundle, "ca") or _extract_pem_block(
             bundle, r"CERTIFICATE"
         )
@@ -1369,6 +1385,7 @@ class VpnBookProvider(VpnProvider):
                     validate=_validate,
                     # The profile embeds VPNBook's (shared) client key.
                     mode=0o600,
+                    max_bytes=netio.MAX_OVPN_BYTES,
                 )
             except VpnProviderError:
                 raise

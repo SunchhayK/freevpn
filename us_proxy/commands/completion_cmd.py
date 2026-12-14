@@ -15,7 +15,7 @@ import argparse
 import re
 import sys
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from .. import config as cfg
 

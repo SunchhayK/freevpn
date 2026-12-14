@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import http.client
+import http.server
 import io
 import json
 import os
@@ -41,7 +42,11 @@ class _Server:
     def __init__(self, tmp: str, token: str = TOKEN) -> None:
         self.gw, self.runner = make_gateway(tmp)
         self.gw.bootstrap()
-        self.srv = web_app.create_server(self.gw, host="127.0.0.1", port=0, auth_token=token)
+        # vpn.example.com plays the operator's public name: ``Host`` and
+        # ``origin`` values outside the allowlist are refused (DNS rebinding).
+        self.srv = web_app.create_server(
+            self.gw, host="127.0.0.1", port=0, auth_token=token, allowed_hosts=("vpn.example.com",)
+        )
         self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
         self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
         self.thread.start()
@@ -117,10 +122,24 @@ class TestAuth(GatewayApiTestCase):
         # Nothing was created by the rejected POSTs.
         self.assertEqual(len(self.gw.list_devices()["devices"]), 1)
 
-    def test_query_token_is_accepted(self):
-        status, data = self.server.json("/api/devices", query={"token": TOKEN}, token=None)
-        self.assertEqual(status, 200)
-        self.assertTrue(data["ok"])
+    def test_query_token_is_rejected(self):
+        # The admin token only travels in the Authorization header: URLs end up
+        # in proxy logs, browser history and QR photos.
+        for path in ("/api/devices", "/api/devices/config", "/metrics"):
+            with self.subTest(path=path):
+                status, data = self.server.json(path, query={"token": TOKEN}, token=None)
+                self.assertEqual(status, 401)
+                self.assertEqual(data, {"ok": False, "error": "Unauthorized"})
+
+    def test_non_ascii_bearer_is_a_plain_401(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.srv.server_address[1], timeout=5)
+        try:
+            conn.request("GET", "/api/devices", headers={"Authorization": "Bearer caf\xe9"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 401)
+            self.assertEqual(json.loads(resp.read()), {"ok": False, "error": "Unauthorized"})
+        finally:
+            conn.close()
 
 
 class TestDeviceRoutes(GatewayApiTestCase):
@@ -471,6 +490,11 @@ class AdminTestCase(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"FREEVPN_URL": "http://gw.test:8787", "FREEVPN_TOKEN": "tok"})
         env.start()
         self.addCleanup(env.stop)
+        # gw.test over plain http would print the once-per-process warning;
+        # TestAdminPlainHttpWarning covers it, everything else keeps stderr clean.
+        warned = mock.patch.object(gateway_admin, "_warned_plain_http", True)
+        warned.start()
+        self.addCleanup(warned.stop)
         parser = argparse.ArgumentParser(prog="us-proxy")
         gateway_admin.register(parser.add_subparsers(dest="command"))
         self.parser = parser
@@ -479,7 +503,8 @@ class AdminTestCase(unittest.TestCase):
         fake = _FakeGateway(responses)
         args = self.parser.parse_args(["gateway-admin", *argv])
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(urllib.request, "urlopen", fake), \
+        # api_request goes through its own opener (no redirects with credentials).
+        with mock.patch.object(gateway_admin._OPENER, "open", fake), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = args.func(args)
         return code, out.getvalue(), err.getvalue(), fake
@@ -742,11 +767,94 @@ class TestAdminErrors(AdminTestCase):
 
     def test_api_request_raw_and_query_filtering(self):
         fake = _FakeGateway({("GET", "/api/x"): b"raw-bytes"})
-        with mock.patch.object(urllib.request, "urlopen", fake):
+        with mock.patch.object(gateway_admin._OPENER, "open", fake):
             out = gateway_admin.api_request("http://h/", "/api/x", query={"a": 1, "b": None}, raw=True, timeout=3)
         self.assertEqual(out, b"raw-bytes")
         self.assertEqual(fake.requests[0]["url"], "http://h/api/x?a=1")
         self.assertEqual(fake.requests[0]["timeout"], 3)
+
+
+class _RedirectPair:
+    """Server A answers 302 to server B; B records the headers it receives."""
+
+    def __init__(self, status: int = 302) -> None:
+        self.seen: List[Dict[str, str]] = []
+        pair = self
+
+        class B(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                pair.seen.append({k: v for k, v in self.headers.items()})
+                body = b'{"ok": true, "leaked": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.b = http.server.HTTPServer(("127.0.0.1", 0), B)
+        b_url = f"http://127.0.0.1:{self.b.server_address[1]}/api/devices"
+
+        class A(B):
+            def do_GET(self):
+                self.send_response(status)
+                self.send_header("Location", b_url)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self.a = http.server.HTTPServer(("127.0.0.1", 0), A)
+        self.url = f"http://127.0.0.1:{self.a.server_address[1]}"
+        for srv in (self.a, self.b):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        for srv in (self.a, self.b):
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestAdminRedirects(unittest.TestCase):
+    """The bearer token must never follow a redirect (audit: https->http downgrade)."""
+
+    def setUp(self) -> None:
+        self.pair = _RedirectPair()
+        self.addCleanup(self.pair.close)
+
+    def test_redirect_with_token_is_refused(self):
+        with self.assertRaises(gateway_admin.GatewayAdminError) as ctx:
+            gateway_admin.api_request(self.pair.url, "/api/devices", token="s3cret", timeout=5)
+        self.assertIn("refusing to follow", str(ctx.exception))
+        self.assertEqual(self.pair.seen, [])
+
+    def test_redirect_without_token_still_follows(self):
+        with mock.patch.object(gateway_admin, "_warned_plain_http", True):
+            out = gateway_admin.api_request(self.pair.url, "/api/devices", timeout=5)
+        self.assertEqual(out["leaked"], True)
+        self.assertEqual(len(self.pair.seen), 1)
+        self.assertNotIn("Authorization", self.pair.seen[0])
+
+
+class TestAdminPlainHttpWarning(unittest.TestCase):
+    def _warning(self, url: str, token: str = "tok") -> str:
+        err = io.StringIO()
+        with mock.patch.object(gateway_admin, "_warned_plain_http", False), contextlib.redirect_stderr(err):
+            gateway_admin._warn_plain_http(url, token)
+            gateway_admin._warn_plain_http(url, token)  # once per process
+        return err.getvalue()
+
+    def test_warns_once_for_plain_http_off_loopback(self):
+        text = self._warning("http://nas.lan:8787")
+        self.assertEqual(text.count("gateway-admin: warning"), 1)
+        self.assertIn("plain http", text)
+        self.assertTrue(text.startswith("gateway-admin: "))
+
+    def test_silent_for_https_loopback_or_no_token(self):
+        self.assertEqual(self._warning("https://vpn.example.com"), "")
+        self.assertEqual(self._warning("http://127.0.0.1:8787"), "")
+        self.assertEqual(self._warning("http://localhost:8787"), "")
+        self.assertEqual(self._warning("http://nas.lan:8787", token=""), "")
 
 
 HOME_EXIT = {"enabled": True, "available": True, "provider": "home", "provider_name": "Home Server",

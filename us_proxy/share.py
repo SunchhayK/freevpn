@@ -6,13 +6,18 @@ single-purpose HTTP server so a phone can fetch it from a URL (or a scanned QR
 code) without a cable, AirDrop or cloud drive.
 
 The server only ever answers with the one profile it was started with; it is
-not a general file server. It is unauthenticated, so it is meant for a trusted
-local network and for as long as the import takes.
+not a general file server. It is meant for a trusted local network and for as
+long as the import takes: by default it binds the LAN address it advertises
+rather than every interface, and the profile lives under a random path segment
+(``http://<lan-ip>:<port>/<token>/us-vpn.ovpn``) that only the printed URL and
+QR code carry, so a neighbour cannot fetch it by guessing ``/``.
 """
 
 from __future__ import annotations
 
+import hmac
 import http.server
+import secrets
 import socket
 import sys
 import threading
@@ -27,8 +32,8 @@ __all__ = [
 ]
 
 PROFILE_CONTENT_TYPE = "application/x-openvpn-profile"
-#: Paths that return the profile; everything else is a 404.
-PROFILE_PATHS = ("/", "/profile.ovpn")
+#: ``secrets.token_urlsafe`` bytes in the per-server URL path segment.
+TOKEN_BYTES = 16
 
 
 def local_ip() -> str:
@@ -51,13 +56,16 @@ def local_ip() -> str:
         return "127.0.0.1"
 
 
-def profile_url(advertise_host: str, port: int, filename: str = "us-vpn.ovpn") -> str:
+def profile_url(
+    advertise_host: str, port: int, filename: str = "us-vpn.ovpn", token: str = ""
+) -> str:
     host = (
         f"[{advertise_host}]"
         if ":" in advertise_host and not advertise_host.startswith("[")
         else advertise_host
     )
-    return f"http://{host}:{port}/{quote(filename)}"
+    prefix = f"/{quote(token)}" if token else ""
+    return f"http://{host}:{port}{prefix}/{quote(filename)}"
 
 
 def _handler_for(
@@ -65,11 +73,22 @@ def _handler_for(
     filename: str,
     stats: dict,
     served_event: Optional[threading.Event] = None,
+    token: str = "",
 ) -> type:
+    prefix = f"/{token}" if token else ""
+    #: Paths that return the profile; everything else is a 404.
+    allowed_paths = (
+        f"{prefix}/{filename}",
+        f"{prefix}/profile.ovpn",
+        f"{prefix}/",
+    ) + ((prefix,) if prefix else ())
+
     class ProfileHandler(http.server.BaseHTTPRequestHandler):
         def _allowed(self) -> bool:
             path = unquote(urlsplit(self.path).path)
-            return path in PROFILE_PATHS or path == f"/{filename}"
+            # Constant-time per candidate: the token is the only thing
+            # standing between the LAN and the profile.
+            return any(hmac.compare_digest(path, allowed) for allowed in allowed_paths)
 
         def _send(self, include_body: bool) -> None:
             if not self._allowed():
@@ -107,28 +126,43 @@ class ProfileServer:
     def __init__(
         self,
         path: str | Path,
-        host: str = "0.0.0.0",
+        host: Optional[str] = None,
         port: int = 0,
         advertise_host: Optional[str] = None,
+        token: Optional[str] = None,
     ) -> None:
+        """Bind ``host`` (default: the LAN address from :func:`local_ip`).
+
+        ``token`` is the random URL path segment; leave it ``None`` for a fresh
+        ``secrets.token_urlsafe`` value, which is what every caller but a test
+        should do.
+        """
         target = Path(path).expanduser()
         self.path = target
         self.filename = target.name
         self.payload = target.read_bytes()
+        self.token = token if token is not None else secrets.token_urlsafe(TOKEN_BYTES)
         self._stats = {"served": 0}
         self._served_event = threading.Event()
+        if host is None:
+            host = local_ip()
         self._httpd = http.server.ThreadingHTTPServer(
             (host, port),
             _handler_for(
-                self.payload, self.filename, self._stats, self._served_event
+                self.payload,
+                self.filename,
+                self._stats,
+                self._served_event,
+                token=self.token,
             ),
         )
         self._httpd.daemon_threads = True
+        self.host = host
         self.port = int(self._httpd.server_address[1])
         if advertise_host is None:
             advertise_host = host if host not in ("0.0.0.0", "::") else local_ip()
         self.advertise_host = advertise_host
-        self.url = profile_url(advertise_host, self.port, self.filename)
+        self.url = profile_url(advertise_host, self.port, self.filename, self.token)
 
     def serve_forever(self) -> None:
         self._httpd.serve_forever()
@@ -181,7 +215,7 @@ def _print_qr(url: str, out: Callable[[str], None]) -> None:
 
 def serve_profile(
     path: str | Path,
-    host: str = "0.0.0.0",
+    host: Optional[str] = None,
     port: int = 0,
     *,
     once: bool = False,
@@ -191,8 +225,10 @@ def serve_profile(
 ) -> int:
     """Serve ``path`` until interrupted, for one download, or for ``timeout``.
 
-    Returns a process-style exit code: 0 after a clean serve or a Ctrl-C, 1 if
-    the server could not start or a ``--once`` wait timed out.
+    ``host`` ``None`` binds the detected LAN address (see
+    :class:`ProfileServer`).  Returns a process-style exit code: 0 after a
+    clean serve or a Ctrl-C, 1 if the server could not start or a ``--once``
+    wait timed out.
     """
     import threading
 

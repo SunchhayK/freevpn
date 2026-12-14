@@ -15,13 +15,12 @@ import os
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from us_proxy import cli, gateway_store, geo, latency, linux_gateway, session_log, vpn_backend, vpn_providers
+from us_proxy import cli, gateway_store, geo, linux_gateway, session_log, vpn_backend, vpn_providers
 from us_proxy.commands import vpn_ext
 
 from tests.test_linux_gateway import SAMPLE_OVPN, make_gateway

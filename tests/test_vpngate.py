@@ -16,21 +16,39 @@ class TestCsvUrls(unittest.TestCase):
         "https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html",
     ]
 
-    def test_default_order_includes_github_mirrors_after_vpngate(self):
-        with mock.patch.dict(os.environ, {vpngate.ENV_CSV_URLS: ""}):
+    def test_default_order_is_https_primary_then_github_mirrors(self):
+        with mock.patch.dict(
+            os.environ, {vpngate.ENV_CSV_URLS: "", vpngate.ENV_ALLOW_HTTP: ""}
+        ):
             urls = vpngate.csv_urls()
-        self.assertEqual(
-            urls,
-            [vpngate.VPNGATE_CSV_URL, vpngate.VPNGATE_CSV_HTTPS_URL, *self.MIRRORS],
-        )
+        self.assertEqual(urls, [vpngate.VPNGATE_CSV_URL, *self.MIRRORS])
+        self.assertTrue(vpngate.VPNGATE_CSV_URL.startswith("https://"))
+        self.assertEqual(vpngate.VPNGATE_CSV_HTTPS_URL, vpngate.VPNGATE_CSV_URL)
+        self.assertTrue(all(url.startswith("https://") for url in urls))
+        self.assertNotIn(vpngate.VPNGATE_CSV_HTTP_URL, urls)
+
+    def test_plain_http_copy_is_last_and_opt_in(self):
+        with mock.patch.dict(
+            os.environ, {vpngate.ENV_CSV_URLS: "", vpngate.ENV_ALLOW_HTTP: "1"}
+        ):
+            urls = vpngate.csv_urls()
+        self.assertEqual(urls[-1], vpngate.VPNGATE_CSV_HTTP_URL)
+        self.assertEqual(urls[:-1], [vpngate.VPNGATE_CSV_URL, *self.MIRRORS])
+        for value in ("0", "no", "false", ""):
+            with mock.patch.dict(
+                os.environ, {vpngate.ENV_CSV_URLS: "", vpngate.ENV_ALLOW_HTTP: value}
+            ):
+                self.assertNotIn(vpngate.VPNGATE_CSV_HTTP_URL, vpngate.csv_urls(), value)
 
     def test_env_urls_first_and_duplicates_dropped(self):
         extra = "https://example.test/vpngate.csv, " + self.MIRRORS[1]
-        with mock.patch.dict(os.environ, {vpngate.ENV_CSV_URLS: extra}):
+        with mock.patch.dict(
+            os.environ, {vpngate.ENV_CSV_URLS: extra, vpngate.ENV_ALLOW_HTTP: ""}
+        ):
             urls = vpngate.csv_urls()
         self.assertEqual(urls[:2], ["https://example.test/vpngate.csv", self.MIRRORS[1]])
         self.assertEqual(len(urls), len(set(urls)))
-        self.assertEqual(len(urls), 6)
+        self.assertEqual(len(urls), 5)
 
     def test_provider_tries_mirrors_when_primary_fails(self):
         import tempfile
@@ -46,10 +64,13 @@ class TestCsvUrls(unittest.TestCase):
                 return header + "*\n"
             raise vpn_providers.VpnProviderError(f"down: {url}")
 
-        with mock.patch.dict(os.environ, {vpngate.ENV_CSV_URLS: ""}), tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.dict(
+            os.environ, {vpngate.ENV_CSV_URLS: "", vpngate.ENV_ALLOW_HTTP: ""}
+        ), tempfile.TemporaryDirectory() as tmp:
             prov = vpn_providers.VpnGateProvider(cache_dir=tmp, fetcher=fetcher)
             self.assertEqual(prov.fetch_servers(), [])
-        self.assertEqual(calls[:3], [vpngate.VPNGATE_CSV_URL, vpngate.VPNGATE_CSV_HTTPS_URL, self.MIRRORS[0]])
+        self.assertEqual(calls[:2], [vpngate.VPNGATE_CSV_URL, self.MIRRORS[0]])
+        self.assertNotIn(vpngate.VPNGATE_CSV_HTTP_URL, calls)
 
 
 if __name__ == "__main__":

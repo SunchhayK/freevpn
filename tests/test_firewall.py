@@ -187,7 +187,7 @@ class InstallCommandsTests(unittest.TestCase):
         script = self.scripts[0]
         self.assertIn("/usr/bin/grep -q", script)
         self.assertIn(f'/usr/bin/grep -q \'anchor "{ANCHOR}"\' {PF_CONF}', script)
-        self.assertIn(f"test -d /etc/pf.anchors || /bin/mkdir -p /etc/pf.anchors", script)
+        self.assertIn("test -d /etc/pf.anchors || /bin/mkdir -p /etc/pf.anchors", script)
         self.assertIn("/tmp/anchor.conf", script)
         self.assertIn(ANCHOR_PATH, script)
         self.assertIn(f'load anchor "{ANCHOR}" from "{ANCHOR_PATH}"', script)

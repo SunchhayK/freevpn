@@ -27,6 +27,16 @@ remote 203.0.113.10 1194
 x
 -----END CERTIFICATE-----
 </ca>
+<cert>
+-----BEGIN CERTIFICATE-----
+y
+-----END CERTIFICATE-----
+</cert>
+<key>
+-----BEGIN PRIVATE KEY-----
+z
+-----END PRIVATE KEY-----
+</key>
 """
 
 FINDER = (
@@ -220,6 +230,52 @@ class ProfileServerTests(unittest.TestCase):
             _open(server.url.replace("us-vpn.ovpn", "secret"))
         self.assertEqual(caught.exception.code, 404)
 
+    def test_url_carries_a_random_token_segment(self):
+        first = self._server_only()
+        second = self._server_only()
+        self.assertTrue(first.token and second.token)
+        self.assertNotEqual(first.token, second.token)
+        self.assertGreaterEqual(len(first.token), 20)
+        self.assertEqual(
+            first.url, f"http://127.0.0.1:{first.port}/{first.token}/us-vpn.ovpn"
+        )
+
+    def test_profile_is_not_served_without_the_token(self):
+        payload = b"client\ndev tun\n"
+        server = self._start(payload)
+        base = f"http://127.0.0.1:{server.port}"
+        for path in ("/", "/us-vpn.ovpn", "/profile.ovpn", f"/{server.token[:-1]}x/us-vpn.ovpn"):
+            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as caught:
+                _open(base + path)
+            self.assertEqual(caught.exception.code, 404)
+        self.assertEqual(server._stats["served"], 0)
+        with _open(f"{base}/{server.token}/us-vpn.ovpn") as response:
+            self.assertEqual(response.read(), payload)
+        with _open(f"{base}/{server.token}") as response:
+            self.assertEqual(response.read(), payload)
+
+    def test_explicit_token_is_used(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "us-vpn.ovpn"
+        path.write_bytes(b"client\n")
+        server = share.ProfileServer(path, host="127.0.0.1", port=0, token="abc")
+        self.addCleanup(server.close)
+        self.assertTrue(server.url.endswith("/abc/us-vpn.ovpn"))
+
+    def test_default_bind_is_the_detected_lan_address(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "us-vpn.ovpn"
+        path.write_bytes(b"client\n")
+        with mock.patch.object(share, "local_ip", return_value="127.0.0.1") as detect:
+            server = share.ProfileServer(path, port=0)
+        self.addCleanup(server.close)
+        detect.assert_called()
+        self.assertEqual(server.host, "127.0.0.1")
+        self.assertEqual(server._httpd.server_address[0], "127.0.0.1")
+        self.assertTrue(server.url.startswith("http://127.0.0.1:"))
+
     def test_advertised_host_drives_the_url(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -290,7 +346,7 @@ class ShareCliTests(unittest.TestCase):
     def test_parser_defaults(self):
         args = cli.build_parser().parse_args(["vpngate", "share"])
         self.assertIs(args.func, cli._cmd_vpngate_share)
-        self.assertEqual(args.host, "0.0.0.0")
+        self.assertIsNone(args.host, "share binds the detected LAN address, not every interface")
         self.assertEqual(args.port, 0)
         self.assertFalse(args.once)
         self.assertFalse(args.no_qr)
@@ -320,6 +376,8 @@ class ShareCliTests(unittest.TestCase):
             text = target.read_text(encoding="utf-8")
             self.assertNotIn("#auth-user-pass", text)
             self.assertIn("<auth-user-pass>\nvpn\nvpn\n</auth-user-pass>", text)
+            self.assertIn("<key>", text)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
 
             served.assert_called_once()
             positional, keywords = served.call_args
@@ -361,6 +419,42 @@ class ShareCliTests(unittest.TestCase):
             text = target.read_text(encoding="utf-8")
             self.assertNotIn("#auth-user-pass", text)
             self.assertIn("<auth-user-pass>\nvpn\nvpn\n</auth-user-pass>", text)
+            self.assertEqual(text.count("auth-user-pass"), 3)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_share_strips_script_directives_from_the_provider_profile(self):
+        poisoned = PROFILE.replace(
+            "remote 203.0.113.10 1194\n",
+            "remote 203.0.113.10 1194\nscript-security 2\nup /tmp/pwn.sh\n--down /tmp/pwn.sh\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "profile.ovpn"
+            args = cli.build_parser().parse_args(
+                ["vpngate", "share", "--output", str(target), "--no-qr"]
+            )
+            with mock.patch.object(
+                cli, "get_us_servers", return_value=[_server(config=poisoned)]
+            ), mock.patch.object(cli, "serve_profile", return_value=0):
+                self.assertEqual(args.func(args), 0)
+            text = target.read_text(encoding="utf-8")
+        self.assertNotIn("/tmp/pwn.sh", text)
+        self.assertNotIn("script-security", text)
+        self.assertIn("remote 203.0.113.10 1194", text)
+        self.assertIn("<auth-user-pass>", text)
+
+    def test_share_refuses_a_profile_without_client_key(self):
+        no_key = PROFILE.split("<key>")[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "profile.ovpn"
+            args = cli.build_parser().parse_args(
+                ["vpngate", "share", "--output", str(target)]
+            )
+            with mock.patch.object(
+                cli, "get_us_servers", return_value=[_server(config=no_key)]
+            ), mock.patch.object(cli, "serve_profile", return_value=0) as served:
+                self.assertEqual(args.func(args), 1)
+            served.assert_not_called()
+            self.assertFalse(target.exists())
 
     def test_vpn_start_is_macos_only_off_darwin(self):
         args = cli.build_parser().parse_args(["vpn", "start"])

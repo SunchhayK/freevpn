@@ -173,9 +173,8 @@ class TestHealthAndMetrics(unittest.TestCase):
             status, headers, body = s.get("/healthz")
         self.assertEqual(status, 200)
         self.assertTrue(headers["content-type"].startswith("application/json"))
-        self.assertEqual(
-            json.loads(body), {"ok": True, "service": "freevpn-gateway", "version": __version__}
-        )
+        # No version for anonymous callers: /api/version has it behind the token.
+        self.assertEqual(json.loads(body), {"ok": True, "service": "freevpn-gateway"})
 
     def test_api_version_requires_token(self):
         with _Server(token="secret") as s:
@@ -194,7 +193,7 @@ class TestHealthAndMetrics(unittest.TestCase):
             status, headers, body = s.get("/metrics", {"Authorization": "Bearer secret"})
             self.assertEqual(status, 200)
             status_q, _, _ = s.get("/metrics?token=secret")
-            self.assertEqual(status_q, 200)
+            self.assertEqual(status_q, 401)  # the token never rides in a URL
         self.assertEqual(headers["content-type"], "text/plain; version=0.0.4; charset=utf-8")
         text = body.decode("utf-8")
         self.assertIn("# TYPE usproxy_gateway_up gauge", text)
@@ -213,6 +212,55 @@ class TestHealthAndMetrics(unittest.TestCase):
             status, _, body = s.get("/metrics")
         self.assertEqual(status, 200)
         self.assertIn(b"usproxy_gateway_up 0", body)
+
+
+class TestSecurityHeaders(unittest.TestCase):
+    EXPECTED = {
+        "x-content-type-options": "nosniff",
+        "referrer-policy": "no-referrer",
+        "x-frame-options": "DENY",
+        "permissions-policy": "camera=(), microphone=(), geolocation=()",
+    }
+
+    def test_every_response_path_carries_the_headers(self):
+        with _Server(token="secret") as s:
+            for path, want in (("/", 200), ("/app.js", 200), ("/static/sheets.js", 200), ("/sw.js", 200),
+                               ("/healthz", 200), ("/api/status", 401), ("/nope", 404), ("/metrics", 401)):
+                status, headers, _ = s.get(path)
+                self.assertEqual(status, want, path)
+                for name, value in self.EXPECTED.items():
+                    self.assertEqual(headers.get(name), value, (path, name))
+                csp = headers.get("content-security-policy", "")
+                self.assertIn("default-src 'self'", csp, path)
+                self.assertIn("script-src 'self'", csp, path)
+                self.assertIn("frame-ancestors 'none'", csp, path)
+                self.assertIn("base-uri 'none'", csp, path)
+                self.assertNotIn("unsafe-inline", csp, path)
+                self.assertNotIn("unsafe-eval", csp, path)
+                self.assertEqual(headers.get("server"), "freevpn-gateway", path)
+                self.assertNotIn("Python", headers.get("server", ""), path)
+
+    def test_csp_connect_src_matches_verify_js(self):
+        with _Server() as s:
+            _, headers, _ = s.get("/")
+        csp = headers["content-security-policy"]
+        connect = [d for d in csp.split(";") if d.strip().startswith("connect-src")][0]
+        verify = (STATIC / "verify.js").read_text(encoding="utf-8")
+        for host in re.findall(r'url: "(https://[^/?"]+)', verify):
+            self.assertIn(host, connect, host)
+        self.assertIn("frame-src 'self'", csp)  # install.html's hidden profile iframe
+
+    def test_pwa_has_no_inline_script_or_style_for_csp(self):
+        for page in ("index.html", "install.html"):
+            html = (WEB_UI / page).read_text(encoding="utf-8")
+            self.assertNotRegex(html, r"<script(?![^>]*\bsrc=)[^>]*>", page)
+            self.assertNotIn("<style", html, page)
+            self.assertNotRegex(html, r'\sstyle="', page)
+            self.assertNotRegex(html, r'\son[a-z]+="', page)
+        for js in JS_FILES + [STATIC / "install.js", STATIC / "verify.js", STATIC / "places.js"]:
+            src = js.read_text(encoding="utf-8")
+            self.assertNotIn('style="', src, js.name)
+            self.assertNotIn("eval(", src, js.name)
 
 
 class TestIndexIntegrity(unittest.TestCase):

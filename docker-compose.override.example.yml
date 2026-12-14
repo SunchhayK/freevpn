@@ -33,6 +33,19 @@ services:
       # FREEVPN_HOME_COUNTRY: "KH"
       # FREEVPN_HOME_CITY: "Phnom Penh"
       # FREEVPN_HOME_REGION: "Phnom Penh"
+    # Read-only root filesystem. Left off on purpose: Docker mounts
+    # /etc/resolv.conf read-only in a read-only container, and the gateway
+    # must rewrite it at boot. With the rewrite blocked, the relay's and the
+    # gateway's own DNS lookups go to Docker's 127.0.0.11 stub (resolved by
+    # the host, outside tun0), and the relay's marked lookups to loopback are
+    # rejected by FREEVPN_OUT. Only enable this if you also point the
+    # container at public resolvers another way (e.g. a host-managed
+    # resolv.conf bind mount) and verify DNS after boot.
+    # read_only: true
+    # tmpfs:
+    #   - /tmp
+    #   - /run                 # iptables xtables.lock, tailscaled socket dir
+    #   - /var/run/tailscale
     # Publish the web UI on loopback only, e.g. behind a reverse proxy.
     # ports: !override
     #   - "51820:51820/udp"

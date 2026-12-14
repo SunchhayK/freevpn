@@ -60,8 +60,8 @@ class _FakeResponse:
         self.headers = headers
         self.status = status
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size: int = -1) -> bytes:
+        return self._body if size is None or size < 0 else self._body[:size]
 
     def __enter__(self) -> "_FakeResponse":
         return self

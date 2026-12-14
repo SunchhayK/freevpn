@@ -193,13 +193,35 @@
     return Math.round(val) + " B/s";
   }
 
-  // Download links cannot send headers, so they carry the token in the query.
-  function withToken(path) {
+  class UnauthorizedError extends Error {}
+
+  // Download links cannot send headers and must never carry the admin token
+  // (browser history, proxy logs). Each click mints a 5-minute ticket bound to
+  // that one path, then navigates to it so the browser downloads as usual.
+  async function ticketUrl(path) {
     if (!state.token) return path;
-    return path + (path.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(state.token);
+    const res = await api("/api/download/ticket", { method: "POST", body: JSON.stringify({ path }) });
+    if (!res.ok || !res.url) throw new Error(res.error || "Download unavailable");
+    return res.url;
   }
 
-  class UnauthorizedError extends Error {}
+  function bindDownload(anchor, path) {
+    anchor.href = path;
+    anchor.onclick = async (e) => {
+      e.preventDefault();
+      try {
+        const link = document.createElement("a");
+        link.href = await ticketUrl(path);
+        link.download = anchor.getAttribute("download") || "";
+        link.rel = "noopener";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      } catch (err) {
+        if (!(err instanceof UnauthorizedError)) showError(err.message);
+      }
+    };
+  }
 
   async function api(path, options = {}) {
     const headers = { "Content-Type": "application/json" };
@@ -1547,7 +1569,7 @@
       state.wgConfigText = res.config || "";
       state.wgEndpoint = res.endpoint || "";
       $("customEndpointInput").value = res.endpoint || "";
-      $("downloadConfBtn").href = withToken("/api/wireguard/config?download=1" +
+      bindDownload($("downloadConfBtn"), "/api/wireguard/config?download=1" +
         (endpointHost ? "&endpoint=" + encodeURIComponent(endpointHost) : ""));
 
       const presets = $("endpointPresets");
@@ -1765,8 +1787,7 @@
     banner.textContent = "Preparing profile...";
     banner.className = "wg-live-banner";
     $("ovpnQrBox").innerHTML = '<div class="empty-msg">Generating QR code...</div>';
-    const dl = "/api/ovpn/profile?country=" + encodeURIComponent(country) + "&download=1";
-    $("downloadOvpnBtn").href = withToken(dl);
+    bindDownload($("downloadOvpnBtn"), "/api/ovpn/profile?country=" + encodeURIComponent(country) + "&download=1");
     try {
       const res = await api("/api/ovpn/profile?country=" + encodeURIComponent(country));
       if (!res.ok) {
@@ -2272,6 +2293,20 @@
     try { history.replaceState(null, "", "/" + window.location.hash); } catch (_) {}
   }
 
+  // A state-changing launch URL runs unasked only when it came from our own
+  // Home Screen icon / Shortcut: no referrer and running as an installed app.
+  // Any other site can open /?action=disconnect in a tab, so ask first.
+  function launchIsFirstParty() {
+    if (document.referrer !== "") return false;
+    const standalone = window.matchMedia && window.matchMedia("(display-mode: standalone)").matches;
+    return Boolean(standalone || navigator.standalone === true);
+  }
+
+  function confirmLaunch(launch) {
+    const label = launch.action + (launch.action === "connect" && launch.country ? " " + launch.country : "");
+    return window.confirm(t("launch.confirm", { action: label }));
+  }
+
   function runLaunch(launch) {
     if (!launch) return;
     if (!state.loaded) {
@@ -2285,6 +2320,11 @@
       return;
     }
     if (state.action) return;
+    if (!["toggle", "connect", "disconnect", "rotate"].includes(launch.action)) return;
+    if (!launchIsFirstParty() && !confirmLaunch(launch)) {
+      announce(t("launch.cancelled"));
+      return;
+    }
     if (launch.action === "toggle") {
       window.FreeVPNApp.toggleConnection();
     } else if (launch.action === "connect") {
@@ -2318,7 +2358,7 @@
     api,
     apiOptional,
     UnauthorizedError,
-    withToken,
+    bindDownload,
     escapeHtml,
     fmtBytes,
     flagOf,

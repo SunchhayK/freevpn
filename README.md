@@ -115,11 +115,19 @@ Private, loopback, and link-local destinations bypass the proxy automatically un
 ./us-proxy route pac --rules rules.txt --output proxy.pac
 ```
 
-When the proxy is running, loopback clients can also fetch the live PAC file at `http://127.0.0.1:8080/pac` and JSON counters at `http://127.0.0.1:8080/stats` (or via `./us-proxy proxy-stats`).
+When the proxy is running, clients on the proxy host can also fetch the live PAC file at `http://127.0.0.1:8080/proxy.pac` and JSON counters at `http://127.0.0.1:8080/__us-proxy/stats` (or via `./us-proxy proxy-stats`). Clients on other machines need credentials (`--auth`) for these endpoints; `--public-pac` serves the PAC to them without credentials, with the rule-origin comments stripped.
+
+### Exposing the proxy to other machines
+
+The default bind is `127.0.0.1`. With `--host 0.0.0.0` (or a LAN address) the proxy warns when no authentication is configured, and clients that are not on the proxy host are kept from using it as a pivot: destinations that are loopback, unspecified, link-local (`169.254.0.0/16`, cloud metadata, `fe80::/10`), multicast or reserved are refused with `403` / SOCKS5 reply `0x02`, as are RFC 1918, CGNAT (`100.64.0.0/10`) and the proxy host's own addresses unless `--allow-lan-destinations` is passed. `direct` connections re-check every resolved address, so a public name that points at an internal address is refused too. Destinations are canonicalised first (`127.1`, `0x7f000001` and `2130706433` are `127.0.0.1`) and must be valid DNS names or IP literals. Clients on the proxy host itself keep full access to their own LAN.
+
+Resource caps: `--max-connections` (default 512 concurrent client connections, 64 per peer; excess connections get a `503` or SOCKS5 `no acceptable methods`) and `--idle-timeout` (default 600 s with no traffic in either direction; `0` disables). Requests carrying both `Transfer-Encoding` and `Content-Length` are rejected; chunked request bodies are decoded (up to 4 MiB) and forwarded with `Content-Length`.
+
+`us-proxy stop` only signals a PID it can tie to the proxy that wrote `~/.us-proxy/proxy.state` (the proxy answering on the recorded port, or a `us_proxy` command line with a matching process start time); a stale state file is removed without stopping anything.
 
 ### Authentication & routing clients
 
-- Pass `--auth USER:PASS` (or set `US_PROXY_AUTH=USER:PASS`) to require HTTP `Proxy-Authorization` Basic auth and SOCKS5 username/password auth.
+- Pass `--auth-file PATH` (a file containing `USER:PASS`, ideally mode `0600`), `--auth USER:PASS` (visible in `ps`, so the proxy warns) or set `US_PROXY_AUTH=USER:PASS` to require HTTP `Proxy-Authorization` Basic auth and SOCKS5 username/password auth.
 - **macOS system proxy:** `./us-proxy mac on`, `./us-proxy mac status`, `./us-proxy mac off`.
 - **Shell / CLI:** Export `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` pointing at `http://127.0.0.1:8080` (or `socks5h://127.0.0.1:1080`).
 
@@ -215,12 +223,23 @@ On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**, 
 
 Configure in `docker-compose.yml` or `docker-compose.override.yml` (see [docker-compose.override.example.yml](docker-compose.override.example.yml)):
 
-- `FREEVPN_PUBLIC_URL`: Public `https://` origin used for phone deep links and QR codes.
-- `FREEVPN_TOKEN`: Bearer token protecting `/api/*` and `/metrics` (the PWA prompts once; `/healthz` stays unauthenticated for container probes).
-- `FREEVPN_WG_LAN` / `FREEVPN_WG_PUBLIC`: WireGuard endpoint presets shown in the setup sheet.
+- `FREEVPN_PUBLIC_URL`: Public `https://` origin used for phone deep links and QR codes. Default empty (not configured): links use whatever address the phone opened the PWA with.
+- `FREEVPN_TOKEN`: Bearer token protecting `/api/*` and `/metrics` (the PWA prompts once; `/healthz` stays unauthenticated for container probes). When it is empty and the gateway listens on a non-loopback address, a random token is generated at first start, stored 0600 at `/data/web_token`, and reused on later starts; read it with `docker compose exec freevpn-gateway cat /data/web_token` or pair a phone from the PWA. Set `FREEVPN_INSECURE_NO_TOKEN=1` only to run deliberately open on a trusted network.
+- `FREEVPN_ALLOWED_HOSTS`: Comma list of extra host names the gateway answers for. Requests whose `Host` is not an IP literal, `localhost`, a LAN-style name (`.local`, `.lan`, `.home.arpa`, `.internal`, `.ts.net`), the `FREEVPN_PUBLIC_URL` host, a WireGuard preset host, or in this list get `421` (defeats DNS rebinding).
+- `FREEVPN_TRUSTED_PROXIES`: Comma list of CIDRs whose `X-Forwarded-Host` / `X-Forwarded-Proto` / `CF-Visitor` headers are honoured; loopback peers always are. Other peers' forwarding headers are ignored.
+- `FREEVPN_WG_LAN` / `FREEVPN_WG_PUBLIC`: WireGuard endpoint presets shown in the setup sheet. Default empty (not configured): the sheet offers no LAN/public preset and a generated `.conf` carries a `127.0.0.1` placeholder endpoint until one is set or typed in.
+
+`docker-compose.yml` ships no host names or addresses of its own; every deployment-specific value comes from `.env` or `docker-compose.override.yml`.
+
 - `FREEVPN_ENABLE_TAILSCALE=1`: Start `tailscaled` at boot.
 - `FREEVPN_HOME_ENABLE` (default `1`), `FREEVPN_HOME_COUNTRY`, `FREEVPN_HOME_CITY`, `FREEVPN_HOME_REGION`: The Home Server exit and its location (detected at boot when unset). See [Home Server exit](#home-server-exit-your-own-country).
 - `FREEVPN_RELAY_HOST`: Public TLS hostname of the Apple Network Relay (empty disables it). `FREEVPN_RELAY_PORT` (default `443`) is the port in the profile, `FREEVPN_RELAY_LISTEN_PORT` (default `8443`) the container listen port, and `FREEVPN_RELAY_CERT` / `FREEVPN_RELAY_KEY` (default `/certs/relay.crt`, `/certs/relay.key`) the certificate.
+
+### Container hardening
+
+`docker-compose.yml` runs the gateway with `cap_drop: [ALL]` plus `NET_ADMIN` only (wg0, tun0, policy routing and iptables-nft; nothing needs `NET_RAW`), `no-new-privileges`, and `pids_limit: 512`. `read_only: true` is left as a commented example in [docker-compose.override.example.yml](docker-compose.override.example.yml) because the gateway must rewrite `/etc/resolv.conf` at boot to keep DNS off Docker's host-side stub.
+
+Inside the container the firewall also filters INPUT on every refresh (`FREEVPN_IN`/`FREEVPN_IN6`): nothing new may reach the gateway from `tun0` (the relay side), and WireGuard/Tailscale peers only reach TCP `8787`; `eth0` and `lo` are untouched. Quick Tunnel and Apple Network Relay traffic is refused to loopback, the WireGuard subnet, RFC1918, link-local and CGNAT destinations both in sing-box's route rules and in the `FREEVPN_OUT` kill-switch chain, and the OpenVPN profile ignores pushed `dhcp-option`, IPv6, `setenv`, `block-outside-dns` and private-range `route` options. An armed kill switch survives a container restart: the gateway comes back closed and re-dials the last country instead of falling open.
 
 ### Remote administration (`gateway-admin`)
 
@@ -245,11 +264,11 @@ export FREEVPN_TOKEN=your-secret-token
 
 ### Gateway HTTP API
 
-All `/api/*` endpoints (except `/api/pair/claim` and the loopback-only `/api/relay/event`) and `/metrics` enforce `FREEVPN_TOKEN` when configured. `/healthz` is always unauthenticated.
+All `/api/*` endpoints (except `/api/pair/claim`, which is rate limited per client, and the loopback-only `/api/relay/event`) and `/metrics` require `Authorization: Bearer <FREEVPN_TOKEN>`. The token is never accepted in a query string; `.conf`/`.ovpn`/profile downloads that need a plain URL (QR codes, phone imports) use a short-lived ticket minted by `POST /api/download/ticket {"path": ...}` (5 minutes, bound to that path). `POST` requests must carry `Content-Type: application/json`, and a mismatching `Origin` header is refused. `/healthz` is always unauthenticated and reports only `ok` and `service`.
 
 | Endpoint | Methods | Purpose |
 | --- | --- | --- |
-| `/healthz` | `GET` | Liveness check (`{"ok": true, "service": "freevpn-gateway", "version": "..."}`) |
+| `/healthz` | `GET` | Liveness check (`{"ok": true, "service": "freevpn-gateway"}`) |
 | `/metrics` | `GET` | Prometheus `0.0.4` text exposition format |
 | `/sw.js` | `GET` | Root-scoped PWA service worker |
 | `/ws` | `GET` | Quick Tunnel VLESS WebSocket upgrade |
@@ -323,6 +342,10 @@ For quick one-off sharing to an iPhone or Windows PC on the same Wi-Fi without r
 ./us-proxy vpngate export -c SG --embed-credentials -o sg.ovpn
 ```
 
+Both commands run the provider's profile through the same OpenVPN sanitiser the tunnel uses (no `up`/`down`/`script-security`/`plugin` from the relay list reaches your client) and write the file owner-only (`0600`). `share` serves it at `http://<lan-ip>:<port>/<random-token>/<country>-vpn.ovpn`; only the printed URL and QR code carry the token, and every other path is a 404.
+
+The VPNGate relay list itself is fetched over HTTPS (`https://www.vpngate.net/api/iphone/`, then the GitHub mirrors). The plain-HTTP copy is tried last and only when `US_PROXY_VPNGATE_ALLOW_HTTP=1` is set; `US_PROXY_VPNGATE_CSV_URLS` (comma-separated) still prepends your own mirrors.
+
 ## CLI command reference
 
 | Command | Description |
@@ -371,7 +394,8 @@ State locations:
 - **TLS stays end-to-end.** The forward proxy opens raw `CONNECT` tunnels without TLS interception.
 - **Public proxies and volunteer relays are untrusted.** Do not send unencrypted credentials over `pool` or volunteer VPNGate relays, and do not treat free public relays as strong anonymity.
 - **Hardened root execution.** On macOS, OpenVPN runs through `us-proxy-helper` (`v4`) with strict config sanitization and path/symlink validation, guarded by the `pf` outbound kill switch. On Linux, WireGuard `.conf` endpoint overrides are validated against injection and remote CLI exports use mode `0600`.
-- **Local-only by default.** `us-proxy start` binds `127.0.0.1`. If binding `0.0.0.0`, pair it with `--auth USER:PASS` (`US_PROXY_AUTH`). On the gateway, set `FREEVPN_TOKEN` whenever exposing port `8787` beyond a trusted LAN.
+- **Local-only by default.** `us-proxy start` binds `127.0.0.1`. If binding `0.0.0.0`, pair it with `--auth USER:PASS` (`US_PROXY_AUTH`, or `--auth-file` to keep the secret out of `ps`); non-loopback clients cannot reach loopback, link-local or (without `--allow-lan-destinations`) private destinations through the proxy. The gateway generates a bearer token on first start when `FREEVPN_TOKEN` is unset and never accepts it in URLs; every response carries a strict `Content-Security-Policy`, `frame-ancestors 'none'` and `nosniff`.
+- **One OpenVPN sanitizer.** Every path that hands a provider profile to OpenVPN (macOS launcher, root helper, Linux gateway, `vpngate export`/`share`) runs it through `us_proxy/ovpn_sanitize.py`, which drops script, plugin, file and `--`-prefixed directives and overlong lines, and OpenVPN is always launched with `--script-security 1`. Relay lists are fetched over HTTPS; the plaintext VPNGate mirror is opt-in (`US_PROXY_VPNGATE_ALLOW_HTTP=1`).
 - **No accounts, no telemetry.** Traffic goes only to the free relay/geo endpoints required for operation.
 
 ## Development

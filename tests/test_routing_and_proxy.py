@@ -610,24 +610,48 @@ class LocalEndpointUnitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(denied.status, 401)
 
-    async def test_stats_open_without_auth(self) -> None:
+    async def test_stats_without_auth_are_loopback_only(self) -> None:
+        # Without credentials to ask for, remote peers get a 403, never the
+        # pool IPs, rule set or counters.
         proxy = self.make()
-        writer = await self.serve(
-            proxy, "GET /__us-proxy/stats HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n",
-            ("192.0.2.10", 4000),
-        )
-        self.assertEqual(writer.status, 200)
+        raw = "GET /__us-proxy/stats HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"
+        remote = await self.serve(proxy, raw, ("192.0.2.10", 4000))
+        self.assertEqual(remote.status, 403)
+        self.assertEqual(proxy.stats.policy_rejections, 1)
+        local = await self.serve(proxy, raw, ("127.0.0.1", 4000))
+        self.assertEqual(local.status, 200)
 
-    async def test_pac_is_served_to_anyone_with_client_host(self) -> None:
+    async def test_pac_for_remote_peers_needs_credentials_or_public_pac(self) -> None:
         proxy = self.make(auth="u:p", rules=RuleSet.parse("direct corp.test"))
+        raw = "GET /proxy.pac HTTP/1.1\r\nHost: 192.168.1.5:8080\r\n\r\n"
+        denied = await self.serve(proxy, raw, ("192.168.1.9", 4000))
+        self.assertEqual(denied.status, 401)
+        self.assertEqual(proxy.stats.auth_failures, 1)
+
+        token = base64.b64encode(b"u:p").decode()
         writer = await self.serve(
-            proxy, "GET /proxy.pac HTTP/1.1\r\nHost: 192.168.1.5:8080\r\n\r\n",
+            proxy,
+            raw.replace("\r\n\r\n", f"\r\nProxy-Authorization: Basic {token}\r\n\r\n"),
             ("192.168.1.9", 4000),
         )
         self.assertEqual(writer.status, 200)
         self.assertIn(b"application/x-ns-proxy-autoconfig", bytes(writer.data))
         self.assertIn(b'"PROXY 192.168.1.5:8080"', writer.body)
         self.assertIn(b'suffix("corp.test")', writer.body)
+        # Remote copies carry no rule-origin comments.
+        self.assertNotIn(b"// direct", writer.body)
+        self.assertNotIn(b"(line ", writer.body)
+        local = await self.serve(proxy, raw, ("127.0.0.1", 4000))
+        self.assertIn(b"// direct .corp.test (line 1)", local.body)
+
+        no_auth = self.make(rules=RuleSet.parse("direct corp.test"))
+        forbidden = await self.serve(no_auth, raw, ("192.168.1.9", 4000))
+        self.assertEqual(forbidden.status, 403)
+        open_pac = self.make(public_pac=True, rules=RuleSet.parse("direct corp.test"))
+        served = await self.serve(open_pac, raw, ("192.168.1.9", 4000))
+        self.assertEqual(served.status, 200)
+        self.assertIn(b'suffix("corp.test")', served.body)
+        self.assertNotIn(b"(line 1)", served.body)
 
     async def test_pac_rejects_unsafe_host_header(self) -> None:
         proxy = self.make()
@@ -1114,42 +1138,42 @@ class PoolCacheTests(unittest.TestCase):
         self.assertFalse(pool.save_cache())  # nothing attached
         self.assertEqual(pool.load_cache(), 0)
         self.assertEqual(pool.attach_cache(self.path), 0)  # file does not exist yet
-        pool._proxies = [Proxy("10.0.0.1", 80, latency=0.2, successes=3), Proxy("10.0.0.2", 81)]
-        pool.mark_failed(("10.0.0.2", 81))  # evicted -> penalty
+        pool._proxies = [Proxy("11.0.0.1", 80, latency=0.2, successes=3), Proxy("11.0.0.2", 81)]
+        pool.mark_failed(("11.0.0.2", 81))  # evicted -> penalty
         self.assertTrue(pool.save_cache())
         data = pool_mod.read_cache(self.path)
         self.assertEqual(data["country"], "US")
-        self.assertEqual([row["host"] for row in data["proxies"]], ["10.0.0.1"])
-        self.assertIn("10.0.0.2:81", data["penalties"])
+        self.assertEqual([row["host"] for row in data["proxies"]], ["11.0.0.1"])
+        self.assertIn("11.0.0.2:81", data["penalties"])
         self.assertFalse(self.path.with_name(self.path.name + ".tmp").exists())
 
         fresh = ProxyPool(sources=[], cache_path=self.path)
         self.assertEqual(fresh.size(), 1)
         loaded = fresh.list_proxies()[0]
         self.assertEqual((loaded.host, loaded.port, loaded.latency, loaded.successes, loaded.source),
-                         ("10.0.0.1", 80, 0.2, 3, "cache"))
-        self.assertTrue(fresh.penalized("10.0.0.2:81"))
+                         ("11.0.0.1", 80, 0.2, 3, "cache"))
+        self.assertTrue(fresh.penalized("11.0.0.2:81"))
 
     def test_load_skips_penalized_and_respects_existing_pool(self) -> None:
         payload = {
             "version": pool_mod.CACHE_VERSION,
             "country": "US",
             "saved_at": time.time(),
-            "proxies": [{"host": "10.0.0.1", "port": 80}, {"host": "10.0.0.2", "port": 80},
+            "proxies": [{"host": "11.0.0.1", "port": 80}, {"host": "11.0.0.2", "port": 80},
                         "junk", {"host": "", "port": 1}],
-            "penalties": {"10.0.0.2:80": {"until": time.time() + 600, "strikes": 2},
-                          "10.0.0.3:80": {"until": time.time() - 1, "strikes": 1},
-                          "10.0.0.4:80": {"until": "soon"}},
+            "penalties": {"11.0.0.2:80": {"until": time.time() + 600, "strikes": 2},
+                          "11.0.0.3:80": {"until": time.time() - 1, "strikes": 1},
+                          "11.0.0.4:80": {"until": "soon"}},
         }
         self.path.parent.mkdir(parents=True)
         self.path.write_text(json.dumps(payload), encoding="utf-8")
         pool = ProxyPool(sources=[])
         self.assertEqual(pool.attach_cache(self.path), 1)
-        self.assertEqual(pool.list_proxies()[0].host, "10.0.0.1")
-        self.assertEqual(set(pool._penalties), {("10.0.0.2", 80)})
+        self.assertEqual(pool.list_proxies()[0].host, "11.0.0.1")
+        self.assertEqual(set(pool._penalties), {("11.0.0.2", 80)})
 
         busy = ProxyPool(sources=[])
-        busy._proxies = [Proxy("10.9.9.9", 80)]
+        busy._proxies = [Proxy("11.9.9.9", 80)]
         self.assertEqual(busy.attach_cache(self.path), 0)
         self.assertEqual(busy.size(), 1)
         self.assertEqual(ProxyPool(sources=[]).attach_cache(self.path, load=False), 0)
@@ -1157,7 +1181,7 @@ class PoolCacheTests(unittest.TestCase):
     def test_load_rejects_stale_wrong_country_and_bad_version(self) -> None:
         self.path.parent.mkdir(parents=True)
         base = {"version": pool_mod.CACHE_VERSION, "country": "US", "saved_at": time.time(),
-                "proxies": [{"host": "10.0.0.1", "port": 80}]}
+                "proxies": [{"host": "11.0.0.1", "port": 80}]}
         variants = [
             {**base, "saved_at": time.time() - pool_mod.CACHE_MAX_AGE - 10},
             {**base, "country": "DE"},
@@ -1174,7 +1198,7 @@ class PoolCacheTests(unittest.TestCase):
     def test_server_attaches_and_saves_cache(self) -> None:
         async def scenario() -> Path:
             pool = ProxyPool(sources=[])
-            pool._proxies = [Proxy("10.0.0.1", 80, successes=1)]
+            pool._proxies = [Proxy("11.0.0.1", 80, successes=1)]
             proxy = USProxyServer(host="127.0.0.1", port=0, mode="pool", pool=pool,
                                   state_dir=self._tmp.name)
             await proxy.start()
@@ -1183,7 +1207,7 @@ class PoolCacheTests(unittest.TestCase):
             return pool.cache_path
 
         path = asyncio.run(scenario())
-        self.assertEqual(pool_mod.read_cache(path)["proxies"][0]["host"], "10.0.0.1")
+        self.assertEqual(pool_mod.read_cache(path)["proxies"][0]["host"], "11.0.0.1")
 
 
 # ---------------------------------------------------------------------------

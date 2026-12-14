@@ -1,0 +1,461 @@
+"""Regression tests for the provider-ingestion hardening.
+
+Covers the audited findings: sanitised 0600 exports, the HTTPS-first VPNGate
+CSV order, bounded reads of every provider response, and the tokenised LAN
+share URL.  Nothing here touches the network.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, Optional
+from unittest import mock
+
+from us_proxy import geo, netio, provider_cache, share, vpn_providers, vpngate
+
+#: Shaped like a decoded VPNGate row (CRLF, commented auth-user-pass), with
+#: the directives an attacker would add.
+POISONED_PROFILE = "\r\n".join(
+    [
+        "###############################################################################",
+        "# OpenVPN 2.0 Sample Configuration File",
+        "client",
+        "dev tun",
+        "proto udp",
+        "remote 203.0.113.10 1194",
+        "cipher AES-128-CBC",
+        "auth SHA1",
+        "resolv-retry infinite",
+        "nobind",
+        "persist-key",
+        "persist-tun",
+        "verb 3",
+        ";auth-user-pass",
+        "script-security 2",
+        "up /tmp/pwn.sh",
+        "--down /tmp/pwn.sh",
+        "route-up /tmp/pwn.sh",
+        "tls-verify /tmp/pwn.sh",
+        "plugin /tmp/evil.so",
+        "dhcp-option DNS 203.0.113.53",
+        "<auth-user-pass>",
+        "attacker",
+        "secret",
+        "</auth-user-pass>",
+        "<ca>",
+        "-----BEGIN CERTIFICATE-----",
+        "AAAA",
+        "-----END CERTIFICATE-----",
+        "</ca>",
+        "<cert>",
+        "-----BEGIN CERTIFICATE-----",
+        "BBBB",
+        "-----END CERTIFICATE-----",
+        "</cert>",
+        "<key>",
+        "-----BEGIN PRIVATE KEY-----",
+        "CCCC",
+        "-----END PRIVATE KEY-----",
+        "</key>",
+        "",
+    ]
+)
+
+
+def _server(config: str = POISONED_PROFILE) -> vpngate.VpnGateServer:
+    return vpngate.VpnGateServer(
+        hostname="relay.example",
+        ip="203.0.113.10",
+        country_short="US",
+        config_base64=base64.b64encode(config.encode()).decode(),
+    )
+
+
+class _FakeResponse:
+    """The slice of ``http.client.HTTPResponse`` the fetchers use."""
+
+    def __init__(
+        self,
+        body: bytes,
+        headers: Optional[Dict[str, str]] = None,
+        status: int = 200,
+    ) -> None:
+        self._stream = io.BytesIO(body)
+        self.headers = {} if headers is None else headers
+        self.status = status
+        self.reads: list = []
+
+    def read(self, size: int = -1) -> bytes:
+        self.reads.append(size)
+        return self._stream.read(None if size is None or size < 0 else size)
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# #1 / #5: exported and shared profiles
+# ---------------------------------------------------------------------------
+
+
+class ExportSanitisationTests(unittest.TestCase):
+    def test_render_export_strips_dangerous_directives_and_keeps_the_essentials(self):
+        out = vpngate.render_export(POISONED_PROFILE)
+        for needle in (
+            "/tmp/pwn.sh",
+            "/tmp/evil.so",
+            "script-security",
+            "route-up",
+            "tls-verify",
+            "plugin",
+            "dhcp-option",
+            "attacker",
+            "<auth-user-pass>",
+            "\r",
+        ):
+            self.assertNotIn(needle, out, needle)
+        self.assertNotIn("auth-user-pass", out)
+        for needle in (
+            "client\n",
+            "dev tun\n",
+            "proto udp\n",
+            "remote 203.0.113.10 1194\n",
+            "cipher AES-128-CBC\n",
+            "<ca>\n-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n</ca>\n",
+            "<cert>\n",
+            "<key>\n-----BEGIN PRIVATE KEY-----\nCCCC\n-----END PRIVATE KEY-----\n</key>\n",
+        ):
+            self.assertIn(needle, out, needle)
+
+    def test_render_export_with_credentials_appends_the_inline_login_once(self):
+        out = vpngate.render_export(POISONED_PROFILE, with_credentials=True)
+        self.assertNotIn("attacker", out)
+        self.assertTrue(
+            out.endswith("auth-user-pass\n<auth-user-pass>\nvpn\nvpn\n</auth-user-pass>\n")
+        )
+        self.assertEqual(out.count("<auth-user-pass>"), 1)
+        self.assertNotIn("/tmp/pwn.sh", out)
+        self.assertIn("<key>", out)
+
+    def test_render_export_rejects_profiles_missing_required_pieces(self):
+        for broken, message in (
+            (POISONED_PROFILE.replace("<key>", "<nokey>").replace("</key>", "</nokey>"), "<key>"),
+            (POISONED_PROFILE.replace("remote 203.0.113.10 1194\r\n", ""), "remote"),
+            ("", "no OpenVPN config"),
+            ("up /tmp/pwn.sh\n", "<ca>"),
+        ):
+            with self.subTest(message=message), self.assertRaises(vpngate.VpnGateError) as ctx:
+                vpngate.render_export(broken)
+            self.assertIn(message, str(ctx.exception))
+
+    def test_export_ovpn_writes_a_sanitised_0600_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "nested" / "us-vpn.ovpn"
+            written = vpngate.export_ovpn(_server(), target)
+            self.assertEqual(written, target)
+            mode = stat.S_IMODE(target.stat().st_mode)
+            self.assertEqual(mode, 0o600)
+            text = target.read_text(encoding="utf-8")
+        self.assertNotIn("/tmp/pwn.sh", text)
+        self.assertNotIn("script-security", text)
+        self.assertIn("remote 203.0.113.10 1194", text)
+        self.assertIn("<ca>", text)
+        self.assertNotIn("auth-user-pass", text)
+
+    def test_export_ovpn_with_credentials_is_a_single_0600_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "us-vpn.ovpn"
+            # A pre-existing world-readable file must end up 0600 too.
+            target.write_text("stale", encoding="utf-8")
+            os.chmod(target, 0o644)
+            vpngate.export_ovpn(_server(), target, with_credentials=True)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            text = target.read_text(encoding="utf-8")
+        self.assertNotIn("stale", text)
+        self.assertIn("<auth-user-pass>\nvpn\nvpn\n</auth-user-pass>", text)
+        self.assertNotIn("attacker", text)
+
+    def test_export_ovpn_refuses_a_poisoned_profile_without_key_material(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "us-vpn.ovpn"
+            with self.assertRaises(vpngate.VpnGateError) as ctx:
+                vpngate.export_ovpn(_server("client\nup /tmp/pwn.sh\n"), target)
+            self.assertIn("203.0.113.10", str(ctx.exception))
+            self.assertFalse(target.exists())
+
+    def test_write_private_replaces_mode_of_existing_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "p.ovpn"
+            target.write_text("x", encoding="utf-8")
+            os.chmod(target, 0o644)
+            vpngate.write_private(target, "client\n")
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            self.assertEqual(target.read_text(encoding="utf-8"), "client\n")
+
+
+# ---------------------------------------------------------------------------
+# #2: CSV source order
+# ---------------------------------------------------------------------------
+
+
+class CsvOrderTests(unittest.TestCase):
+    def test_default_sources_are_all_https(self):
+        with mock.patch.dict(
+            os.environ, {vpngate.ENV_CSV_URLS: "", vpngate.ENV_ALLOW_HTTP: ""}
+        ):
+            urls = vpngate.csv_urls()
+        self.assertTrue(urls)
+        self.assertTrue(all(url.startswith("https://") for url in urls), urls)
+        self.assertEqual(urls[0], "https://www.vpngate.net/api/iphone/")
+
+    def test_fetch_csv_any_never_touches_plain_http_by_default(self):
+        calls = []
+
+        def fetcher(url, timeout):
+            calls.append(url)
+            raise vpngate.VpnGateError("down")
+
+        with mock.patch.dict(
+            os.environ, {vpngate.ENV_CSV_URLS: "", vpngate.ENV_ALLOW_HTTP: ""}
+        ), mock.patch.object(vpngate, "fetch_csv", side_effect=lambda **kw: fetcher(kw["url"], kw["timeout"])):
+            with self.assertRaises(vpngate.VpnGateError):
+                vpngate._fetch_csv_any(5.0, vpngate.VPNGATE_CSV_URL, None)
+        self.assertEqual(calls, vpngate.csv_urls())
+        self.assertNotIn(vpngate.VPNGATE_CSV_HTTP_URL, calls)
+
+    def test_opt_in_puts_plain_http_after_every_tls_source(self):
+        with mock.patch.dict(
+            os.environ, {vpngate.ENV_CSV_URLS: "https://mine.test/v.csv", vpngate.ENV_ALLOW_HTTP: "yes"}
+        ):
+            urls = vpngate.csv_urls()
+        self.assertEqual(urls[0], "https://mine.test/v.csv")
+        self.assertEqual(urls[-1], vpngate.VPNGATE_CSV_HTTP_URL)
+        self.assertTrue(all(url.startswith("https://") for url in urls[:-1]))
+
+
+# ---------------------------------------------------------------------------
+# #3: bounded reads
+# ---------------------------------------------------------------------------
+
+
+class ReadCappedTests(unittest.TestCase):
+    def test_returns_body_within_limit(self):
+        resp = _FakeResponse(b"abc", {"Content-Length": "3"})
+        self.assertEqual(netio.read_capped(resp, 3), b"abc")
+        self.assertEqual(resp.reads, [4])
+
+    def test_rejects_declared_oversize_before_reading(self):
+        resp = _FakeResponse(b"x", {"Content-Length": str(10 * 1024)})
+        with self.assertRaises(netio.ResponseTooLarge):
+            netio.read_capped(resp, 1024)
+        self.assertEqual(resp.reads, [])
+
+    def test_rejects_undeclared_oversize_without_buffering_it_all(self):
+        resp = _FakeResponse(b"x" * 5000)
+        with self.assertRaises(netio.ResponseTooLarge):
+            netio.read_capped(resp, 1024)
+        self.assertEqual(resp.reads, [1025])
+
+    def test_garbage_content_length_is_ignored(self):
+        resp = _FakeResponse(b"ok", {"Content-Length": "many"})
+        self.assertEqual(netio.read_capped(resp, 10), b"ok")
+
+    def test_works_without_headers_attribute(self):
+        class Bare:
+            def read(self, n):
+                return b"y" * min(n, 2)
+
+        self.assertEqual(netio.read_capped(Bare(), 8), b"yy")
+
+    def test_is_a_value_error(self):
+        self.assertTrue(issubclass(netio.ResponseTooLarge, ValueError))
+        with self.assertRaises(ValueError):
+            netio.read_capped(_FakeResponse(b"", {}), 0)
+
+
+class CappedFetchersTests(unittest.TestCase):
+    def test_provider_cache_conditional_fetch_caps_the_body(self):
+        big = _FakeResponse(b"z" * 2048, {"Content-Length": "2048"})
+        with mock.patch("urllib.request.urlopen", return_value=big):
+            with self.assertRaises(provider_cache.TransientFetchError) as ctx:
+                provider_cache.http_conditional_fetch("https://x.test/list", 1.0, max_bytes=1024)
+        self.assertIn("limit", str(ctx.exception))
+        small = _FakeResponse(b"hello", {})
+        with mock.patch("urllib.request.urlopen", return_value=small):
+            result = provider_cache.http_conditional_fetch("https://x.test/list", 1.0, max_bytes=1024)
+        self.assertEqual(result.text, "hello")
+        self.assertEqual(small.reads, [1025])
+
+    def test_provider_cache_default_cap_is_the_csv_cap(self):
+        resp = _FakeResponse(b"hi", {})
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            provider_cache.http_conditional_fetch("https://x.test/list", 1.0)
+        self.assertEqual(resp.reads, [netio.MAX_CSV_BYTES + 1])
+
+    def test_fetch_cached_threads_max_bytes_to_the_conditional_fetcher(self):
+        resp = _FakeResponse(b"body", {})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "urllib.request.urlopen", return_value=resp
+        ):
+            result = provider_cache.fetch_cached(
+                cache_dir=tmp,
+                name="t.txt",
+                urls=["https://x.test/t"],
+                ttl=60.0,
+                timeout=1.0,
+                use_cache=False,
+                max_bytes=99,
+            )
+        self.assertEqual(result.text, "body")
+        self.assertEqual(resp.reads, [100])
+
+    def test_vpn_providers_default_fetch_caps_the_body(self):
+        big = _FakeResponse(b"z" * 300, {})
+        with mock.patch("urllib.request.urlopen", return_value=big):
+            with self.assertRaises(vpn_providers.VpnProviderError) as ctx:
+                vpn_providers._default_fetch("https://x.test/doc", 1.0, max_bytes=256)
+        self.assertIn("limit", str(ctx.exception))
+        default = _FakeResponse(b"ok", {})
+        with mock.patch("urllib.request.urlopen", return_value=default):
+            self.assertEqual(vpn_providers._default_fetch("https://x.test/doc", 1.0), "ok")
+        self.assertEqual(default.reads, [netio.MAX_DOCUMENT_BYTES + 1])
+
+    def test_vpngate_provider_uses_the_csv_cap(self):
+        seen = {}
+
+        def fake_fetch_cached(**kwargs):
+            seen.update(kwargs)
+            return provider_cache.CachedFetch(
+                "*vpn_servers\n#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,"
+                "NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,"
+                "OpenVPN_ConfigData_Base64\n*\n",
+                "network",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            vpn_providers.provider_cache, "fetch_cached", side_effect=fake_fetch_cached
+        ):
+            prov = vpn_providers.VpnGateProvider(cache_dir=tmp)
+            self.assertEqual(prov.fetch_servers(), [])
+        self.assertEqual(seen["max_bytes"], netio.MAX_CSV_BYTES)
+        self.assertTrue(seen["urls"][0].startswith("https://"))
+
+    def test_lazy_profile_fetches_use_the_ovpn_cap(self):
+        resp = _FakeResponse(json.dumps({"openvpn_config_base64": ""}).encode(), {})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch(
+            "urllib.request.urlopen", return_value=resp
+        ):
+            prov = vpn_providers.VpnGateMirrorProvider(cache_dir=tmp)
+            resolver = prov._make_resolver("configs/x.json")
+            with self.assertRaises(vpn_providers.VpnProviderError):
+                resolver(1.0)
+        self.assertEqual(resp.reads, [netio.MAX_OVPN_BYTES + 1])
+
+    def test_injected_fetcher_is_called_plainly(self):
+        calls = []
+
+        def fetcher(url, timeout):
+            calls.append((url, timeout))
+            return "x"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.RiseupProvider(cache_dir=tmp, fetcher=fetcher)
+            self.assertEqual(prov._fetch_limited("https://x.test/a", 2.0, 10), "x")
+        self.assertEqual(calls, [("https://x.test/a", 2.0)])
+
+    def test_vpngate_default_fetch_caps_at_csv_size(self):
+        resp = _FakeResponse(b"HostName", {})
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            self.assertEqual(vpngate._default_fetch("https://x.test/csv", 1.0), "HostName")
+        self.assertEqual(resp.reads, [netio.MAX_CSV_BYTES + 1])
+        oversized = _FakeResponse(b"x", {"Content-Length": str(netio.MAX_CSV_BYTES + 1)})
+        with mock.patch("urllib.request.urlopen", return_value=oversized):
+            with self.assertRaises(vpngate.VpnGateError):
+                vpngate.fetch_csv(timeout=1.0, url="https://x.test/csv")
+
+    def test_mirror_pool_fetch_uses_the_document_cap(self):
+        resp = _FakeResponse(b"{}", {})
+        with mock.patch("urllib.request.urlopen", return_value=resp):
+            self.assertEqual(vpngate.fetch_mirror_pool_servers("US", timeout=1.0), [])
+        self.assertEqual(resp.reads, [netio.MAX_DOCUMENT_BYTES + 1])
+
+
+class GeoCapTests(unittest.TestCase):
+    def test_http_get_caps_and_maps_to_geo_error(self):
+        class Opener:
+            def __init__(self, resp):
+                self.resp = resp
+
+            def open(self, request, timeout):
+                return self.resp
+
+        ok = _FakeResponse(b'{"status":"success"}', {})
+        self.assertEqual(geo._http_get("http://ip-api.com/json/", Opener(ok), 1.0), b'{"status":"success"}')
+        self.assertEqual(ok.reads, [netio.MAX_GEO_BYTES + 1])
+        big = _FakeResponse(b"x" * (netio.MAX_GEO_BYTES + 5), {})
+        with self.assertRaises(geo.GeoLookupError) as ctx:
+            geo._http_get("http://ip-api.com/json/", Opener(big), 1.0)
+        self.assertIn("limit", str(ctx.exception))
+
+    def test_location_batch_caps_the_body(self):
+        rows = json.dumps([{"query": "1.1.1.1", "status": "success", "city": "X"}]).encode()
+        ok = _FakeResponse(rows, {})
+        opener = mock.Mock()
+        opener.open.return_value = ok
+        with mock.patch.object(geo.urllib.request, "build_opener", return_value=opener):
+            self.assertEqual(geo._fetch_location_batch(["1.1.1.1"], 1.0)[0]["city"], "X")
+        self.assertEqual(ok.reads, [netio.MAX_GEO_BYTES + 1])
+        big = _FakeResponse(b"[", {"Content-Length": str(netio.MAX_GEO_BYTES * 4)})
+        opener.open.return_value = big
+        with mock.patch.object(geo.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaises(geo.GeoLookupError):
+                geo._fetch_location_batch(["1.1.1.1"], 1.0)
+        self.assertEqual(big.reads, [])
+
+
+# ---------------------------------------------------------------------------
+# #5: share URL token
+# ---------------------------------------------------------------------------
+
+
+class ShareTokenTests(unittest.TestCase):
+    def test_profile_url_includes_token_segment(self):
+        self.assertEqual(
+            share.profile_url("10.0.0.2", 8099, "us-vpn.ovpn", "t0k en"),
+            "http://10.0.0.2:8099/t0k%20en/us-vpn.ovpn",
+        )
+        self.assertEqual(
+            share.profile_url("fe80::1", 8099, "us-vpn.ovpn"),
+            "http://[fe80::1]:8099/us-vpn.ovpn",
+        )
+
+    def test_handler_only_accepts_tokenised_paths(self):
+        handler = share._handler_for(b"x", "us-vpn.ovpn", {"served": 0}, token="abc")
+        probe = handler.__new__(handler)
+        for path, expected in (
+            ("/abc/us-vpn.ovpn", True),
+            ("/abc", True),
+            ("/abc/", True),
+            ("/abc/profile.ovpn", True),
+            ("/us-vpn.ovpn", False),
+            ("/", False),
+            ("/abd/us-vpn.ovpn", False),
+            ("/abc/other.ovpn", False),
+            ("/abc/us-vpn.ovpn?x=1", True),
+        ):
+            probe.path = path
+            self.assertIs(probe._allowed(), expected, path)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,7 +7,6 @@ final class CLIPathLocatorTests: XCTestCase {
             environment: ["US_PROXY_CLI": "/custom/bin/us-proxy"],
             bundleURL: URL(fileURLWithPath: "/Applications/FreeVPN.app"),
             executablePath: "/Applications/FreeVPN.app/Contents/MacOS/FreeVPNMenu",
-            currentDirectory: "/tmp",
             isExecutable: { _ in false }
         )
         XCTAssertEqual(resolved, "/custom/bin/us-proxy")
@@ -18,7 +17,6 @@ final class CLIPathLocatorTests: XCTestCase {
             environment: [:],
             bundleURL: URL(fileURLWithPath: "/repo/macos/build/FreeVPN.app"),
             executablePath: "/repo/macos/build/FreeVPN.app/Contents/MacOS/FreeVPNMenu",
-            currentDirectory: "/tmp",
             isExecutable: { path in path == "/repo/us-proxy" }
         )
         XCTAssertEqual(resolved, "/repo/us-proxy")
@@ -29,9 +27,19 @@ final class CLIPathLocatorTests: XCTestCase {
             environment: [:],
             bundleURL: URL(fileURLWithPath: "/opt/FreeVPN.app"),
             executablePath: nil,
-            currentDirectory: "/tmp",
             isExecutable: { _ in false }
         )
-        XCTAssertEqual(resolved, CLIPathLocator.fallbackPath)
+        XCTAssertEqual(resolved, "/opt/FreeVPN.app/Contents/Resources/us-proxy")
+    }
+
+    func testCurrentDirectoryIsNotSearched() {
+        // A planted `us-proxy` in the shell's working directory must never win.
+        let resolved = CLIPathLocator.resolveCLIPath(
+            environment: [:],
+            bundleURL: URL(fileURLWithPath: "/opt/FreeVPN.app"),
+            executablePath: "/opt/FreeVPN.app/Contents/MacOS/FreeVPNMenu",
+            isExecutable: { path in path.hasPrefix(FileManager.default.currentDirectoryPath) }
+        )
+        XCTAssertEqual(resolved, "/opt/FreeVPN.app/Contents/Resources/us-proxy")
     }
 }

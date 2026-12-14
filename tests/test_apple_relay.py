@@ -471,12 +471,15 @@ class TestMobileconfigRoute(RelayHttpTestCase):
         )
         self.assertIn("freevpn.labyrinth.buzz", payload["ExcludedDomains"])
 
-    def test_download_with_bearer_and_query_token(self):
+    def test_download_with_bearer_but_not_query_token(self):
         self._check_download(*self.server.request("GET", self.PATH, headers=self.bearer()))
-        self._check_download(*self.server.request("GET", f"{self.PATH}?token={TOKEN}"))
+        status, _h, _b = self.server.request("GET", f"{self.PATH}?token={TOKEN}")
+        self.assertEqual(status, 401)  # the admin token never rides in a URL
 
     def test_excludes_pwa_hosts(self):
         key = self.server.profile_key()
+        # ?origin= is honoured only for hosts the gateway is configured to serve.
+        self.server.srv.allowed_hosts.add("phone.example.org")
         payload = self._check_download(
             *self.server.request(
                 "GET",
@@ -487,12 +490,12 @@ class TestMobileconfigRoute(RelayHttpTestCase):
         for host in ("phone.example.org", "gateway.lan", "freevpn.labyrinth.buzz", RELAY_HOST, "localhost", "local"):
             self.assertIn(host, payload["ExcludedDomains"])
 
-    def test_bad_host_header_is_ignored(self):
+    def test_bad_host_header_is_refused(self):
         key = self.server.profile_key()
-        payload = self._check_download(
-            *self.server.request("GET", f"{self.PATH}?key={key}", headers={"Host": "evil.com/x"})
-        )
-        self.assertNotIn("evil.com", " ".join(payload["ExcludedDomains"]))
+        for host in ("evil.com/x", "evil.example"):
+            status, _h, raw = self.server.request("GET", f"{self.PATH}?key={key}", headers={"Host": host})
+            self.assertEqual(status, 421, host)
+            self.assertIn("FREEVPN_ALLOWED_HOSTS", json.loads(raw)["error"])
 
 
 class TestMobileconfigRouteDisabled(unittest.TestCase):

@@ -39,6 +39,43 @@ class GatewayAdminError(RuntimeError):
     """Raised when the gateway API is unreachable or answers with an error."""
 
 
+class _NoRedirectWithCredentials(urllib.request.HTTPRedirectHandler):
+    """urllib re-sends ``Authorization`` to a redirect target, even https->http.
+
+    A gateway never redirects, so a 3xx means a wrong URL or a hostile hop:
+    stop rather than hand the bearer token to whoever answered.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        if req.has_header("Authorization"):
+            raise GatewayAdminError(
+                f"Gateway redirected to {newurl}; refusing to follow with credentials "
+                "(check --url / FREEVPN_URL)"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectWithCredentials())
+_warned_plain_http = False
+
+
+def _warn_plain_http(base_url: str, token: str) -> None:
+    """Once per process: the token is about to cross the network unencrypted."""
+    global _warned_plain_http
+    if _warned_plain_http or not token:
+        return
+    parsed = urllib.parse.urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "http" or host in ("localhost", "127.0.0.1", "::1"):
+        return
+    _warned_plain_http = True
+    print(
+        f"gateway-admin: warning: sending the token to {host} over plain http; "
+        "use https:// (e.g. a Cloudflare Tunnel) outside your LAN",
+        file=sys.stderr,
+    )
+
+
 def api_request(
     base_url: str,
     path: str,
@@ -64,8 +101,9 @@ def api_request(
         req.add_header("Content-Type", "application/json")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+        _warn_plain_http(base_url, token)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             payload = resp.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")

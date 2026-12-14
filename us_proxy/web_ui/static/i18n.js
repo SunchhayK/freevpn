@@ -242,6 +242,8 @@
       "sc.rotate": "Rotate server",
       "sc.disconnect": "Disconnect",
       "sc.setup": "Phone setup",
+      "launch.confirm": "Run \"{action}\" on your VPN? This link was opened from another site or tab.",
+      "launch.cancelled": "Shortcut cancelled",
       "relay.title": "No app needed",
       "relay.badge": "Recommended",
       "relay.step1": "Install the FreeVPN profile",

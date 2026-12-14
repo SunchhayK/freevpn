@@ -1,7 +1,17 @@
 """VPNGate CSV client: fetch, filter for US exits, export OpenVPN profiles.
 
-The CSV endpoint is plain HTTP and occasionally slow or unavailable, so the
-last successful download is cached on disk and reused as a fallback.
+The CSV is fetched over HTTPS first (``www.vpngate.net`` itself, then the
+GitHub mirrors).  VPNGate also publishes it over plain HTTP; an on-path
+attacker answering that request chooses which relays and certificates the
+user tunnels through, so the ``http://`` copy is tried last and only when
+``US_PROXY_VPNGATE_ALLOW_HTTP=1`` is set.  The endpoint is occasionally slow
+or unavailable, so the last successful download is cached on disk and reused
+as a fallback.
+
+Exported and shared profiles pass through :func:`ovpn_sanitize.sanitize_ovpn_config`
+and are written owner-only: the CSV is untrusted input and a desktop OpenVPN
+importing the file would otherwise run any ``up``/``script-security`` the
+provider (or a MITM) slipped in.
 """
 
 from __future__ import annotations
@@ -20,14 +30,23 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from . import netio
 from .geo import country_name, normalize_country
+from .ovpn_sanitize import (
+    REQUIRED_INLINE_BLOCKS,
+    extract_inline_block,
+    sanitize_ovpn_config,
+)
 
 __all__ = [
     "VPNGATE_CSV_URL",
     "VPNGATE_MIRROR_POOL_URL",
     "VPNGATE_MIRROR_CONFIG_URL",
     "VPNGATE_CSV_HTTPS_URL",
+    "VPNGATE_CSV_HTTP_URL",
     "VPNGATE_CSV_MIRRORS",
+    "ENV_CSV_URLS",
+    "ENV_ALLOW_HTTP",
     "csv_urls",
     "DEFAULT_CACHE_PATH",
     "VpnGateServer",
@@ -43,6 +62,8 @@ __all__ = [
     "list_available_countries",
     "decode_config",
     "embed_credentials",
+    "render_export",
+    "write_private",
     "export_ovpn",
     "openvpn_available",
     "openvpn_path",
@@ -51,24 +72,27 @@ __all__ = [
     "VPNGATE_PASSWORD",
 ]
 
-VPNGATE_CSV_URL = "http://www.vpngate.net/api/iphone/"
+#: Primary CSV endpoint: www.vpngate.net over TLS.
+VPNGATE_CSV_URL = "https://www.vpngate.net/api/iphone/"
+#: Same URL under the name older callers used for the TLS copy.
+VPNGATE_CSV_HTTPS_URL = VPNGATE_CSV_URL
+#: The same CSV over plain HTTP.  Only tried last, and only when
+#: :data:`ENV_ALLOW_HTTP` is set: a network that intercepts it picks the relays.
+VPNGATE_CSV_HTTP_URL = "http://www.vpngate.net/api/iphone/"
 VPNGATE_MIRROR_POOL_URL = "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/servers.json"
 VPNGATE_MIRROR_CONFIG_URL = (
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/{path}"
 )
-#: The same CSV over HTTPS on the same host (www.vpngate.net serves its site
-#: over TLS).  Tried after the plain-HTTP primary, which some networks
-#: intercept or block.
-VPNGATE_CSV_HTTPS_URL = "https://www.vpngate.net/api/iphone/"
 #: Community GitHub copies of the same CSV, tried after vpngate.net itself.
 VPNGATE_CSV_MIRRORS = (
-    VPNGATE_CSV_HTTPS_URL,
     "https://raw.githubusercontent.com/AbolDev/vpngate-mirror/main/vpngate.csv",
     "https://raw.githubusercontent.com/hadi3146/vpngate-mirrors/main/servers.csv",
     "https://raw.githubusercontent.com/rainsstory/vpngate-mirror/main/api/iphone/index.html",
 )
 #: Comma-separated extra CSV URLs (e.g. a self-hosted copy), tried first.
 ENV_CSV_URLS = "US_PROXY_VPNGATE_CSV_URLS"
+#: Set to ``1`` to append the plain-HTTP vpngate.net copy as the last resort.
+ENV_ALLOW_HTTP = "US_PROXY_VPNGATE_ALLOW_HTTP"
 DEFAULT_CACHE_PATH = Path.home() / ".us-proxy" / "vpngate.csv"
 USER_AGENT = "us-proxy/1.0 (VPNGate CSV client)"
 
@@ -268,10 +292,18 @@ def sort_servers(
     return sorted(servers, key=lambda server: (-server.score, -server.speed))
 
 
-def _default_fetch(url: str, timeout: float) -> str:
+def _default_fetch(
+    url: str, timeout: float, max_bytes: int = netio.MAX_CSV_BYTES
+) -> str:
+    """GET ``url`` as text, refusing a body larger than ``max_bytes``."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read().decode("utf-8", "replace")
+        return netio.read_capped(response, max_bytes).decode("utf-8", "replace")
+
+
+def _document_fetch(url: str, timeout: float) -> str:
+    """:func:`_default_fetch` with the cap for JSON documents (mirror pool)."""
+    return _default_fetch(url, timeout, max_bytes=netio.MAX_DOCUMENT_BYTES)
 
 
 def fetch_mirror_pool_servers(
@@ -292,7 +324,7 @@ def fetch_mirror_pool_servers(
     skipped.
     """
     wanted = normalize_country(country)
-    fetch = fetcher or _default_fetch
+    fetch = fetcher or _document_fetch
 
     try:
         data = json.loads(fetch(VPNGATE_MIRROR_POOL_URL, timeout))
@@ -383,15 +415,30 @@ def fetch_csv(
     return text
 
 
+def plain_http_allowed() -> bool:
+    """Whether ``$US_PROXY_VPNGATE_ALLOW_HTTP`` opts in to the ``http://`` copy."""
+    value = os.environ.get(ENV_ALLOW_HTTP, "").strip().lower()
+    return value in ("1", "true", "yes", "on")
+
+
 def csv_urls(primary: str = VPNGATE_CSV_URL) -> List[str]:
-    """CSV URLs in the order to try: ``$US_PROXY_VPNGATE_CSV_URLS``, primary, mirrors."""
+    """CSV URLs in the order to try.
+
+    ``$US_PROXY_VPNGATE_CSV_URLS`` first, then ``primary`` (HTTPS), then the
+    GitHub mirrors; the plain-HTTP vpngate.net copy comes last and only when
+    :func:`plain_http_allowed`, so a network that answers cleartext requests
+    never gets to pick the relay list ahead of a TLS source.
+    """
     extra = [
         part.strip()
         for part in os.environ.get(ENV_CSV_URLS, "").split(",")
         if part.strip().lower().startswith(("http://", "https://"))
     ]
+    candidates = extra + [primary, *VPNGATE_CSV_MIRRORS]
+    if plain_http_allowed():
+        candidates.append(VPNGATE_CSV_HTTP_URL)
     ordered: List[str] = []
-    for url in extra + [primary, *VPNGATE_CSV_MIRRORS]:
+    for url in candidates:
         if url and url not in ordered:
             ordered.append(url)
     return ordered
@@ -553,10 +600,60 @@ def list_available_countries(
     ]
 
 
+VPNGATE_USERNAME = "vpn"
+VPNGATE_PASSWORD = "vpn"
+
+
+def render_export(
+    config: str,
+    with_credentials: bool = False,
+    username: str = VPNGATE_USERNAME,
+    password: str = VPNGATE_PASSWORD,
+) -> str:
+    """Profile text safe to hand to another OpenVPN client.
+
+    The provider's text goes through :func:`sanitize_ovpn_config` (which drops
+    ``up``/``down``/``script-security``/``plugin`` and every other directive
+    that runs code or names a file, together with the runtime-managed
+    ``auth-user-pass``) and must still carry the ``<ca>``/``<cert>``/``<key>``
+    blocks and a ``remote``, or :class:`VpnGateError` is raised.  With
+    ``with_credentials`` the shared VPNGate login is appended afterwards as an
+    inline ``<auth-user-pass>`` block, the only runtime directive an exported
+    file needs.
+    """
+    if not (config or "").strip():
+        raise VpnGateError("Server has no OpenVPN config")
+    cleaned = sanitize_ovpn_config(config)
+    for tag in REQUIRED_INLINE_BLOCKS:
+        if not extract_inline_block(cleaned, tag):
+            raise VpnGateError(f"OpenVPN config has no <{tag}> block")
+    if not any(line.split()[:1] == ["remote"] for line in cleaned.splitlines()):
+        raise VpnGateError("OpenVPN config names no remote")
+    if with_credentials:
+        cleaned = embed_credentials(cleaned, username, password)
+    return cleaned
+
+
+def write_private(path: str | Path, text: str) -> Path:
+    """Write ``text`` to ``path`` created owner-only (0600), like a key file."""
+    target = Path(path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(descriptor, text.encode("utf-8"))
+    finally:
+        os.close(descriptor)
+    os.chmod(str(target), 0o600)
+    return target
+
+
 def export_ovpn(
-    server: VpnGateServer, path: str | Path, check_binary: bool = False
+    server: VpnGateServer,
+    path: str | Path,
+    check_binary: bool = False,
+    with_credentials: bool = False,
 ) -> Path:
-    """Write the decoded OpenVPN profile to ``path``."""
+    """Write the sanitised OpenVPN profile to ``path`` (mode 0600)."""
     if check_binary:
         require_openvpn()
     config = server.config
@@ -564,14 +661,11 @@ def export_ovpn(
         raise VpnGateError(
             f"Server {server.ip or server.hostname} has no OpenVPN config"
         )
-    target = Path(path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(config, encoding="utf-8")
-    return target
-
-
-VPNGATE_USERNAME = "vpn"
-VPNGATE_PASSWORD = "vpn"
+    try:
+        text = render_export(config, with_credentials=with_credentials)
+    except VpnGateError as exc:
+        raise VpnGateError(f"Server {server.ip or server.hostname}: {exc}") from exc
+    return write_private(path, text)
 
 
 def embed_credentials(

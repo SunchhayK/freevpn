@@ -45,13 +45,21 @@ public enum CLIError: Error, LocalizedError, Equatable {
 }
 
 public enum CLIPathLocator {
-    public static let fallbackPath = "/Users/ruined/Home/Projects/us-vpn-free/us-proxy"
+    /// The CLI shipped inside the app bundle; used when nothing else matches.
+    /// (No developer-machine absolute path: that would make the app run a
+    /// stranger's file on any Mac that happened to have it.)
+    public static func fallbackPath(bundleURL: URL) -> String {
+        bundleURL.appendingPathComponent("Contents/Resources/us-proxy").path
+    }
 
+    /// Resolve the CLI. `US_PROXY_CLI` (set by `us-proxy-menu`) wins, then the
+    /// repo checkout is found by walking up from the bundle or executable.
+    /// The current directory is deliberately not searched: a shell launched
+    /// from a shared folder must not pick up a planted `us-proxy`.
     public static func resolveCLIPath(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         bundleURL: URL = Bundle.main.bundleURL,
         executablePath: String? = CommandLine.arguments.first,
-        currentDirectory: String = FileManager.default.currentDirectoryPath,
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> String {
         if let envPath = environment["US_PROXY_CLI"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -59,10 +67,7 @@ public enum CLIPathLocator {
             return envPath
         }
 
-        var searchRoots: [URL] = [
-            bundleURL,
-            URL(fileURLWithPath: currentDirectory, isDirectory: true),
-        ]
+        var searchRoots: [URL] = [bundleURL]
         if let executablePath, !executablePath.isEmpty {
             let resolved = URL(fileURLWithPath: executablePath).resolvingSymlinksInPath()
             searchRoots.append(resolved.deletingLastPathComponent())
@@ -83,7 +88,7 @@ public enum CLIPathLocator {
             }
         }
 
-        return fallbackPath
+        return fallbackPath(bundleURL: bundleURL)
     }
 }
 

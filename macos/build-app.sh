@@ -24,6 +24,14 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp -f "${BIN_PATH}" "${MACOS_DIR}/FreeVPNMenu"
 chmod +x "${MACOS_DIR}/FreeVPNMenu"
 
+# Ship the CLI inside the bundle so the app has a trusted fallback
+# (Contents/Resources/us-proxy) instead of searching the filesystem for one.
+REPO_ROOT="${SCRIPT_DIR}/.."
+rm -rf "${RESOURCES_DIR}/us_proxy"
+cp -f "${REPO_ROOT}/us-proxy" "${RESOURCES_DIR}/us-proxy"
+chmod +x "${RESOURCES_DIR}/us-proxy"
+rsync -a --exclude '__pycache__' --exclude '*.pyc' "${REPO_ROOT}/us_proxy" "${RESOURCES_DIR}/"
+
 APP_VERSION="$(python3 -c 'import re, pathlib; m = re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("../us_proxy/__init__.py").read_text()); print(m.group(1) if m else "3.4.1")' 2>/dev/null || echo "3.4.1")"
 BUILD_NUMBER="$(git -C "${SCRIPT_DIR}/.." rev-list --count HEAD 2>/dev/null || echo "1")"
 

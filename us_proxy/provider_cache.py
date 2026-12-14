@@ -32,8 +32,11 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
+
+from . import netio
 
 __all__ = [
     "DEFAULT_SWR_FACTOR",
@@ -42,6 +45,7 @@ __all__ = [
     "TransientFetchError",
     "CircuitOpenError",
     "FetchResult",
+    "DEFAULT_MAX_BYTES",
     "RetryPolicy",
     "DEFAULT_RETRY",
     "CircuitBreaker",
@@ -56,6 +60,9 @@ __all__ = [
 ]
 
 USER_AGENT = "us-proxy/1.0 (OpenVPN provider client)"
+#: Body cap when a caller names none: the largest feed served through this
+#: module is the VPNGate CSV.  Callers pass a tighter ``max_bytes`` per feed.
+DEFAULT_MAX_BYTES = netio.MAX_CSV_BYTES
 
 #: The stale-while-revalidate window as a multiple of the TTL: a copy up to
 #: ``ttl * (1 + DEFAULT_SWR_FACTOR)`` old is served while it is refreshed.
@@ -105,8 +112,14 @@ def http_conditional_fetch(
     etag: str = "",
     last_modified: str = "",
     user_agent: str = USER_AGENT,
+    max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> FetchResult:
-    """GET ``url`` with ``If-None-Match`` / ``If-Modified-Since`` when known."""
+    """GET ``url`` with ``If-None-Match`` / ``If-Modified-Since`` when known.
+
+    The body is read through :func:`netio.read_capped`; one larger than
+    ``max_bytes`` raises :class:`TransientFetchError` like any other failed
+    download, so the cached snapshot (if any) is served instead.
+    """
     headers = {"User-Agent": user_agent}
     if etag:
         headers["If-None-Match"] = etag
@@ -115,7 +128,7 @@ def http_conditional_fetch(
     request = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            text = response.read().decode("utf-8", "replace")
+            text = netio.read_capped(response, max_bytes).decode("utf-8", "replace")
             hdrs = getattr(response, "headers", None)
             return FetchResult(
                 status=int(getattr(response, "status", 200) or 200),
@@ -618,17 +631,22 @@ def fetch_cached(
     breaker: Optional[CircuitBreaker] = None,
     retry: Optional[RetryPolicy] = None,
     background: bool = True,
+    max_bytes: Optional[int] = None,
 ) -> CachedFetch:
     """Return a provider document, preferring disk, then network, then snapshot.
 
     ``fetcher`` is a plain ``(url, timeout) -> str`` callable (no conditional
     requests); leave it ``None`` to use ``conditional`` (default
     :func:`http_conditional_fetch`) with ETag / Last-Modified validators.
+    ``max_bytes`` caps the body the default conditional fetcher accepts (see
+    :mod:`netio`); it is ignored for an injected ``fetcher``/``conditional``.
     ``swr`` is the stale-while-revalidate window in seconds past ``ttl``
     (default ``ttl * DEFAULT_SWR_FACTOR``; ``0`` disables it).
     ``use_cache=False`` bypasses the disk entirely, as before.
     """
     url_list = [u for u in urls if u]
+    if conditional is None and max_bytes is not None:
+        conditional = partial(http_conditional_fetch, max_bytes=int(max_bytes))
     cache = ProviderCache(cache_dir)
     policy = retry or DEFAULT_RETRY
     path = cache.path(name)

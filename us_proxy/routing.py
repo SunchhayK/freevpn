@@ -327,12 +327,14 @@ class RuleSet:
 
     # -- PAC --------------------------------------------------------------
 
-    def to_pac(self, proxy_host: str, proxy_port: int) -> str:
+    def to_pac(self, proxy_host: str, proxy_port: int, comments: bool = True) -> str:
         """Render a PAC file mirroring these rules.
 
         ``block`` destinations are sent to the proxy too, which refuses them
         with a 403, so a PAC client and a direct proxy client see the same
         outcome.  The PAC never falls back to ``DIRECT`` for proxied traffic.
+        ``comments=False`` drops the per-rule ``describe()`` comments (rule
+        origin and line numbers) for copies handed to remote clients.
         """
         authority = (
             f"[{proxy_host}]:{proxy_port}"
@@ -358,11 +360,11 @@ class RuleSet:
         for rule in self.all_rules():
             condition = _pac_condition(rule)
             if condition is None:
-                lines.append(f"  // skipped (not expressible in PAC): {rule.describe()}")
+                if comments:
+                    lines.append(f"  // skipped (not expressible in PAC): {rule.describe()}")
                 continue
-            lines.append(
-                f"  if ({condition}) return {json.dumps(returns[rule.action])}; // {rule.describe()}"
-            )
+            line = f"  if ({condition}) return {json.dumps(returns[rule.action])};"
+            lines.append(f"{line} // {rule.describe()}" if comments else line)
         lines.append(f"  return {json.dumps(returns[self.default])};")
         lines.append("}")
         return "\n".join(lines) + "\n"

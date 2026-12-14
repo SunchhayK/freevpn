@@ -28,6 +28,10 @@ class ProxyStats:
         self.failovers = 0
         self.errors = 0
         self.auth_failures = 0
+        # Destinations refused by the remote-client policy (loopback, LAN,
+        # link-local ...) and connections turned away by the caps.
+        self.policy_rejections = 0
+        self.overloaded = 0
         self.requests: Dict[str, int] = {"http": 0, "connect": 0, "socks": 0, "local": 0}
         self.routes: Dict[str, int] = {"proxy": 0, "direct": 0, "block": 0}
         self.upstreams: Dict[str, Dict[str, Any]] = {}
@@ -95,5 +99,7 @@ class ProxyStats:
             "failovers": self.failovers,
             "errors": self.errors,
             "auth_failures": self.auth_failures,
+            "policy_rejections": self.policy_rejections,
+            "overloaded": self.overloaded,
             "upstreams": {name: dict(entry) for name, entry in self.upstreams.items()},
         }

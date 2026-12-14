@@ -469,13 +469,12 @@ class TestQuickTunnelGateway(unittest.TestCase):
             self.assertIn(
                 ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "tun0", "-j", "ACCEPT"], out4
             )
-            self.assertIn(
-                ["iptables", "-A", "FREEVPN_OUT", "-m", "mark", "--mark", "0x100/0x100", "-o", "lo", "-j", "ACCEPT"], out4
-            )
+            # Marked traffic never gets a loopback pass; private destinations
+            # are rejected ahead of every ACCEPT (see test_gateway_hardening).
+            self.assertFalse([c for c in out4 if "lo" in c])
             self.assertEqual(
                 chain_rules(runner.commands, "FREEVPN_OUT6"),
                 [
-                    ["ip6tables", "-A", "FREEVPN_OUT6", "-m", "mark", "--mark", "0x100/0x100", "-o", "lo", "-j", "ACCEPT"],
                     [
                         "ip6tables", "-A", "FREEVPN_OUT6", "-m", "mark", "--mark", "0x100/0x100",
                         "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited",
@@ -483,7 +482,7 @@ class TestQuickTunnelGateway(unittest.TestCase):
                 ],
             )
 
-            # Connected: marked traffic may only use lo/tun0.
+            # Connected: marked traffic may only use tun0.
             runner.commands.clear()
             with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([make_server("riseup", "198.51.100.10")], {})):
                 with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
@@ -1093,7 +1092,11 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         self.fake_sb = FakeSingBox()
         self.gw, self.runner = make_gateway(self._tmp.name, wg_lan_host="192.168.18.57", tunnel_ws_port=self.fake_sb.port)
         self.gw.bootstrap()
-        self.srv = web_app.create_server(self.gw, host="127.0.0.1", port=0, auth_token="secret123")
+        # vpn.example.com stands for the operator's public name; other Host
+        # values are refused (DNS-rebinding guard), so it must be allowlisted.
+        self.srv = web_app.create_server(
+            self.gw, host="127.0.0.1", port=0, auth_token="secret123", allowed_hosts=("vpn.example.com",)
+        )
         self.port = self.srv.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -1213,7 +1216,9 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         self.assertNotIn("auth-user-pass", body)
         self.assertFalse(meta["requires_login"])
         self.assertTrue(meta["download_url"].startswith("https://vpn.example.com/api/ovpn/profile?country=US&download=1"))
-        self.assertIn("token=secret123", meta["download_url"])
+        # A short-lived download ticket replaces the admin token in the QR URL.
+        self.assertNotIn("secret123", meta["download_url"])
+        self.assertIn("&ticket=", meta["download_url"])
         self.assertTrue(meta["qr_svg"].startswith("<svg "))
 
     def test_connect_and_rotate_async_flag(self):

@@ -84,6 +84,41 @@ def _port_open(port: int, host: str = "127.0.0.1", timeout: float = 1.0) -> bool
         return False
 
 
+def _process_name(pid: int) -> Optional[str]:
+    """Executable name of ``pid`` (``ps -o comm=``), or None when unknown."""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "comm=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    name = result.stdout.strip()
+    return name or None
+
+
+def _pid_is_tor(pid: int) -> bool:
+    """True when ``pid`` is alive and runs a ``tor`` executable.
+
+    A stale pid file may point at a recycled PID; without this check any live
+    process would count as "our Tor" and traffic would be sent to whatever
+    listens on the SOCKS port.
+    """
+    if not _pid_alive(pid):
+        return False
+    name = _process_name(pid)
+    if name is None:
+        return False
+    return "tor" in os.path.basename(name).lower()
+
+# ``is_running`` is consulted on every request in ``auto``/``tor`` mode; cache
+# the (ps + connect) answer briefly.
+_RUNNING_CACHE_TTL = 2.0
+
+
 class TorBackend:
     """Start, stop and inspect a US-only Tor daemon."""
 
@@ -106,6 +141,7 @@ class TorBackend:
         self._popen = popen
         self._which = which
         self._geo_check = geo_check
+        self._running_cache: tuple[Optional[int], float, bool] = (None, 0.0, False)
 
     # -- paths ------------------------------------------------------------
 
@@ -157,12 +193,21 @@ class TorBackend:
             return None
 
     def is_running(self) -> bool:
+        """True when the pid file names a live ``tor`` and its SOCKS port answers."""
         pid = self.read_pid()
-        return bool(pid and _pid_alive(pid))
+        if not pid:
+            return False
+        now = time.monotonic()
+        cached_pid, cached_until, cached = self._running_cache
+        if cached_pid == pid and now < cached_until:
+            return cached
+        running = _pid_is_tor(pid) and _port_open(self.socks_port)
+        self._running_cache = (pid, now + _RUNNING_CACHE_TTL, running)
+        return running
 
     def status(self) -> TorStatus:
         pid = self.read_pid()
-        running = bool(pid and _pid_alive(pid))
+        running = self.is_running()
         return TorStatus(
             running=running,
             pid=pid if running else None,
@@ -224,8 +269,9 @@ class TorBackend:
         except OSError as exc:
             raise TorError(f"Could not create Tor data directory {self.data_dir}: {exc}") from exc
 
-        # A stale pid file from a dead instance would confuse the readiness wait.
-        if self.pid_file.exists() and not self.is_running():
+        # A stale pid file from a dead (or recycled) PID would confuse the
+        # readiness wait; a live Tor whose port is not up yet is left alone.
+        if self.pid_file.exists() and not _pid_is_tor(self.read_pid() or 0):
             try:
                 self.pid_file.unlink()
             except OSError:
@@ -270,7 +316,7 @@ class TorBackend:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             pid = self.read_pid()
-            if pid and _pid_alive(pid) and _port_open(self.socks_port):
+            if pid and _pid_is_tor(pid) and _port_open(self.socks_port):
                 return pid
             time.sleep(0.5)
         raise TorError(
@@ -321,7 +367,12 @@ class TorBackend:
         if not pid:
             self._remove_pid_file()
             return False
-        if _pid_alive(pid):
+        alive = _pid_alive(pid)
+        if alive and not _pid_is_tor(pid):
+            # The PID was recycled by an unrelated process: never signal it.
+            self._remove_pid_file()
+            return False
+        if alive:
             try:
                 os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:

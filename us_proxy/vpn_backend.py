@@ -34,6 +34,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from . import firewall
 from . import geo
 from . import latency
+from . import ovpn_sanitize
 from . import privileged_helper
 from . import session_log
 from . import system_dns
@@ -308,62 +309,14 @@ def _process_comm(pid: int) -> str:
     return (completed.stdout or "").strip()
 
 
-def extract_inline_block(config: str, tag: str) -> str:
-    """Return the ``<tag>...</tag>`` block of a decoded OpenVPN profile ('' if absent).
-
-    VPNGate's decoded profiles use CRLF line endings, so the input is
-    normalised to bare LF before matching: the pattern anchors ``<tag>`` to a
-    line end, and a stray carriage return would otherwise defeat every match.
-    The returned block keeps LF endings and carries no trailing newline.
-    """
-    normalized = config.replace("\r\n", "\n").replace("\r", "\n")
-    pattern = re.compile(
-        rf"^[ \t]*<{re.escape(tag)}>[ \t]*\n.*?^[ \t]*</{re.escape(tag)}>[ \t]*$",
-        re.MULTILINE | re.DOTALL,
-    )
-    match = pattern.search(normalized)
-    return match.group(0).strip("\n") if match else ""
-
-
-#: Inline blocks every usable OpenVPN profile must carry.
-REQUIRED_INLINE_BLOCKS = ("ca", "cert", "key")
-#: Optional inline crypto blocks preserved when present and identical across merged remotes.
-OPTIONAL_INLINE_BLOCKS = ("tls-auth", "tls-crypt", "tls-crypt-v2")
-ALL_INLINE_BLOCKS = REQUIRED_INLINE_BLOCKS + OPTIONAL_INLINE_BLOCKS
-
-#: Dangerous or runtime-managed OpenVPN directives stripped from untrusted configs.
-DANGEROUS_OVPN_DIRECTIVES = frozenset(
-    {
-        "script-security",
-        "up",
-        "down",
-        "route-up",
-        "route-pre-down",
-        "ipchange",
-        "client-connect",
-        "client-disconnect",
-        "learn-address",
-        "auth-user-pass-verify",
-        "tls-verify",
-        "plugin",
-        "setenv",
-        "setenv-safe",
-        "management",
-        "management-client",
-        "daemon",
-        "log",
-        "log-append",
-        "writepid",
-        "status",
-        "cd",
-        "chroot",
-        "user",
-        "group",
-        "dhcp-option",
-        "dns",
-        "auth-user-pass",
-    }
-)
+# OpenVPN profile sanitisation is shared with the root helper and the Linux
+# gateway; see ``ovpn_sanitize`` for the single implementation.
+REQUIRED_INLINE_BLOCKS = ovpn_sanitize.REQUIRED_INLINE_BLOCKS
+OPTIONAL_INLINE_BLOCKS = ovpn_sanitize.OPTIONAL_INLINE_BLOCKS
+ALL_INLINE_BLOCKS = ovpn_sanitize.ALL_INLINE_BLOCKS
+DANGEROUS_OVPN_DIRECTIVES = ovpn_sanitize.DANGEROUS_OVPN_DIRECTIVES
+extract_inline_block = ovpn_sanitize.extract_inline_block
+sanitize_ovpn_config = ovpn_sanitize.sanitize_ovpn_config
 
 #: Valid provider-level directives preserved when building non-VPNGate profiles.
 PRESERVED_PROVIDER_DIRECTIVES = frozenset(
@@ -388,54 +341,6 @@ PRESERVED_PROVIDER_DIRECTIVES = frozenset(
         "sndbuf",
     }
 )
-
-
-def sanitize_ovpn_config(config: str) -> str:
-    """Strip dangerous/runtime-managed directives from an OpenVPN config.
-
-    Also drops bare ``key-direction`` directives when no ``<tls-auth>`` inline
-    block is present (OpenVPN 2.7.9 rejects ``key-direction`` without
-    ``tls-auth``).
-    """
-    normalized = (config or "").replace("\r\n", "\n").replace("\r", "\n")
-    has_tls_auth = bool(extract_inline_block(normalized, "tls-auth"))
-    allowed_inline = set(ALL_INLINE_BLOCKS)
-    cleaned: List[str] = []
-    in_inline: Optional[str] = None
-    skip_inline: Optional[str] = None
-
-    for raw in normalized.splitlines():
-        stripped = raw.strip()
-        if skip_inline is not None:
-            if stripped.lower() == f"</{skip_inline}>":
-                skip_inline = None
-            continue
-        if in_inline is not None:
-            cleaned.append(raw)
-            if stripped.lower() == f"</{in_inline}>":
-                in_inline = None
-            continue
-
-        if stripped.startswith("<") and stripped.endswith(">") and not stripped.startswith("</"):
-            tag = stripped[1:-1].strip().lower()
-            if tag in DANGEROUS_OVPN_DIRECTIVES or tag not in allowed_inline:
-                skip_inline = tag
-                continue
-            in_inline = tag
-            cleaned.append(raw)
-            continue
-
-        if not stripped or stripped.startswith("#") or stripped.startswith(";"):
-            continue
-
-        directive = stripped.split()[0].lower()
-        if directive in DANGEROUS_OVPN_DIRECTIVES:
-            continue
-        if directive == "key-direction" and not has_tls_auth:
-            continue
-        cleaned.append(stripped)
-
-    return ("\n".join(cleaned) + "\n") if cleaned else ""
 
 
 def _server_config(server: Any, *, resolve: bool = False) -> str:
@@ -1348,7 +1253,13 @@ class VpnBackend:
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("\n".join(lines), encoding="utf-8")
+            # The profile embeds the client <key>: owner-only like the creds file.
+            descriptor = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(descriptor, "\n".join(lines).encode("utf-8"))
+            finally:
+                os.close(descriptor)
+            os.chmod(str(target), 0o600)
         except OSError as exc:
             raise VpnBackendError(f"Could not write {target}: {exc}") from exc
         return target
@@ -1821,6 +1732,10 @@ class VpnBackend:
             "/dev/null",
             "--",
             binary,
+            # Defence in depth: even if a dangerous directive slipped past the
+            # sanitizer, root OpenVPN must never run scripts or plugins.
+            "--script-security",
+            "1",
             "--config",
             str(self.profile_file),
         ]
