@@ -25,7 +25,7 @@ private struct PreviewSilentCLI: CLIExecuting {
 
 @MainActor
 enum PreviewRenderer {
-    private static let popoverSize = NSSize(width: FreeVPNPopoverView.size.width, height: FreeVPNPopoverView.size.height)
+    private static let popoverSize = NSSize(width: 360, height: 540)
     /// `SettingsView` is 560x500 plus 16 pt padding on each side.
     private static let settingsSize = NSSize(width: 592, height: 532)
 
@@ -35,26 +35,33 @@ enum PreviewRenderer {
 
         let offline = VPNStore.previewDisconnected()
         offline.handleNetworkChange(online: false)
+        let tunnelUpOffline = VPNStore.previewConnected()
+        tunnelUpOffline.handleNetworkChange(online: false)
+        let tunnelUpOfflineLight = VPNStore.previewConnected()
+        tunnelUpOfflineLight.handleNetworkChange(online: false)
 
-        let specs: [(filename: String, scheme: ColorScheme, store: VPNStore, telemetryExpanded: Bool)] = [
-            ("connected-dark.png", .dark, VPNStore.previewConnected(), false),
-            ("telemetry-expanded-dark.png", .dark, VPNStore.previewConnected(), true),
-            ("regions-dark.png", .dark, VPNStore.previewRegions(), false),
-            ("disconnected-dark.png", .dark, VPNStore.previewDisconnected(), false),
-            ("connected-light.png", .light, VPNStore.previewConnected(), false),
-            ("disconnected-light.png", .light, VPNStore.previewDisconnected(), false),
-            ("offline-banner-dark.png", .dark, offline, false),
+        let specs: [(filename: String, scheme: ColorScheme, store: VPNStore)] = [
+            ("connected-dark.png", .dark, VPNStore.previewConnected()),
+            ("regions-dark.png", .dark, VPNStore.previewRegions()),
+            ("disconnected-dark.png", .dark, VPNStore.previewDisconnected()),
+            ("connecting-dark.png", .dark, VPNStore.previewConnecting()),
+            ("disconnected-light.png", .light, VPNStore.previewDisconnected()),
+            ("connected-light.png", .light, VPNStore.previewConnected()),
+            ("offline-dark.png", .dark, offline),
+            ("offline-connected-dark.png", .dark, tunnelUpOffline),
+            ("offline-connected-light.png", .light, tunnelUpOfflineLight),
+            ("switching-dark.png", .dark, VPNStore.previewSwitching()),
+            ("switching-light.png", .light, VPNStore.previewSwitching()),
+            ("switching-exposed-dark.png", .dark, VPNStore.previewSwitching(killSwitch: false)),
+            ("switching-stuck-dark.png", .dark, VPNStore.previewSwitching(stuckForSeconds: 42)),
         ]
 
         var writtenPaths: [String] = []
         for spec in specs {
             let fileURL = dirURL.appendingPathComponent(spec.filename)
-            try renderOne(
-                view: FreeVPNPopoverView(
-                    store: spec.store,
-                    forcedColorScheme: spec.scheme,
-                    telemetryInitiallyExpanded: spec.telemetryExpanded
-                ),
+            try renderHosted(
+                view: FreeVPNPopoverView(store: spec.store, forcedColorScheme: spec.scheme),
+                size: popoverSize,
                 scheme: spec.scheme,
                 to: fileURL
             )
@@ -133,34 +140,6 @@ enum PreviewRenderer {
             DoctorCheck(id: "dns", label: "DNS resolution", status: .fail, detail: "Timed out resolving example.com via 1.1.1.1"),
             DoctorCheck(id: "tailscale", label: "Tailscale", status: .unknown, detail: "Not installed"),
         ])
-    }
-
-    private static func renderOne<V: View>(
-        view: V,
-        scheme: ColorScheme,
-        to url: URL
-    ) throws {
-        let appearanceName: NSAppearance.Name = scheme == .dark ? .darkAqua : .aqua
-        let renderer = ImageRenderer(content: view)
-        renderer.scale = 2.0
-        renderer.proposedSize = ProposedViewSize(popoverSize)
-
-        var renderedCGImage: CGImage?
-        if let appearance = NSAppearance(named: appearanceName) {
-            appearance.performAsCurrentDrawingAppearance {
-                renderedCGImage = renderer.cgImage
-            }
-        } else {
-            renderedCGImage = renderer.cgImage
-        }
-
-        guard let cgImage = renderedCGImage else {
-            throw PreviewRenderError.imageRenderFailed(url.lastPathComponent)
-        }
-
-        let bitmap = NSBitmapImageRep(cgImage: cgImage)
-        bitmap.size = popoverSize
-        try writePNG(bitmap, to: url)
     }
 
     /// Renders through an offscreen window so AppKit-backed controls draw for real.

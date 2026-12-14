@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// Brand on the left, one "more" menu on the right. Everything that is not
+/// connecting or picking a location lives in that menu.
 public struct HeaderView: View {
     @ObservedObject public var store: VPNStore
     public let palette: FreeVPNPalette
@@ -9,93 +11,114 @@ public struct HeaderView: View {
         self.palette = palette
     }
 
-    private var statusColor: Color {
-        if store.phase.isTransitioning {
-            return palette.amber
-        }
-        return store.status.running ? palette.emerald : palette.textMuted
-    }
-
-    private var statusText: String {
-        switch store.phase {
-        case .disconnected:
-            return "Off"
-        default:
-            return store.phase.statusLabel
-        }
-    }
-
     public var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: store.phase.symbolName)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(store.status.running || store.phase.isTransitioning ? statusColor : palette.textSecondary)
+        HStack(spacing: 7) {
+            Image(systemName: "shield.lefthalf.filled")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(palette.emerald)
 
             Text("FreeVPN")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .bold))
                 .foregroundColor(palette.textPrimary)
                 .lineLimit(1)
                 .fixedSize()
 
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 6, height: 6)
-                Text(statusText)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(store.status.running ? palette.emerald : palette.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
+            Spacer(minLength: 8)
+
+            // `.button` + `.plain` keeps the whole custom label; `.borderlessButton`
+            // would strip it down to a bare glyph.
+            Menu {
+                menuItems
+            } label: {
+                moreLabel
             }
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 2) {
-                HeaderIconButton(symbol: "clock.arrow.circlepath", palette: palette) {
-                    store.openSettings(.history)
-                }
-                .help("Connection history")
-
-                HeaderIconButton(symbol: "gearshape", palette: palette) {
-                    store.openSettings(.general)
-                }
-                .help("Settings")
-
-                HeaderIconButton(symbol: "arrow.clockwise", palette: palette) {
-                    Task { await store.refreshAll() }
-                }
-                .disabled(store.isRefreshing || store.phase.isTransitioning)
-                .help("Refresh status, providers, and servers")
-            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("More")
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 10)
-        .padding(.top, 10)
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
         .padding(.bottom, 2)
     }
-}
 
-private struct HeaderIconButton: View {
-    let symbol: String
-    let palette: FreeVPNPalette
-    let action: () -> Void
-    @State private var isHovering = false
-    @Environment(\.isEnabled) private var isEnabled
+    private var moreLabel: some View {
+        Image(systemName: "ellipsis")
+            .font(.system(size: 13, weight: .bold))
+            .foregroundColor(palette.textSecondary)
+            .frame(width: 28, height: 28)
+            .accessibilityLabel("More")
+            .background(palette.cardElevated)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(palette.hairline, lineWidth: 1))
+            .contentShape(Circle())
+    }
 
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(isHovering ? palette.textPrimary : palette.textSecondary)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isHovering ? palette.cardElevated : Color.clear)
-                )
-                .contentShape(Rectangle())
-                .opacity(isEnabled ? 1 : 0.45)
+    @ViewBuilder
+    private var menuItems: some View {
+        Button(speedTestTitle) {
+            Task { await store.runSpeedTest() }
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
+        .disabled(store.isRunningSpeedTest || store.phase.isTransitioning)
+
+        Button("Refresh Servers") {
+            Task { await store.refreshAll() }
+        }
+        .disabled(store.isRefreshing || store.phase.isTransitioning)
+
+        Divider()
+
+        Button("Connection History…") {
+            store.openSettings(.history)
+        }
+
+        Button("Settings…") {
+            store.openSettings(.general)
+        }
+        .keyboardShortcut(",", modifiers: .command)
+
+        Divider()
+
+        if store.isOneClickEnabled {
+            Button("Turn Off One-Click Connect") {
+                Task { await store.disableOneClick() }
+            }
+            .disabled(store.isConfiguringHelper)
+        } else {
+            Button(store.needsHelperUpdate ? "Update One-Click Connect…" : "Turn On One-Click Connect…") {
+                Task { await store.enableOneClick() }
+            }
+            .disabled(store.isConfiguringHelper)
+        }
+
+        Divider()
+
+        if store.status.running {
+            Text("Connected for \(ByteFormatting.formatDuration(seconds: store.elapsedSeconds))")
+        }
+        Text(versionLine)
+
+        Button("Quit FreeVPN") {
+            store.requestQuit()
+        }
+        .keyboardShortcut("q", modifiers: .command)
+    }
+
+    private var speedTestTitle: String {
+        if store.isRunningSpeedTest {
+            return "Testing Speed…"
+        }
+        if let result = store.speedTestResult, !store.phase.isTransitioning {
+            return String(format: "Run Speed Test (last %.0f Mbps)", result.downloadMbps)
+        }
+        return "Run Speed Test"
+    }
+
+    private var versionLine: String {
+        if let helper = store.helperStatus?.version, !helper.isEmpty {
+            return "FreeVPN \(AppVersion.display) · Helper v\(helper)"
+        }
+        return "FreeVPN \(AppVersion.display)"
     }
 }

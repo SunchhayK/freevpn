@@ -166,6 +166,5 @@ final class LocationStoreTests: XCTestCase {
         XCTAssertEqual(store.activeLocationLine?.text, "Tokyo")
         XCTAssertEqual(store.activeLocationLine?.kind, .exit)
         XCTAssertEqual(store.status.serverLocation, "Osaka")
-        XCTAssertFalse(store.activeLocationSubtitle.contains("Tokyo"))
     }
 }

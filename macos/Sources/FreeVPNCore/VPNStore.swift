@@ -41,6 +41,16 @@ public final class VPNStore: ObservableObject {
     @Published public var showQuitChoice: Bool = false
     @Published public private(set) var reconnectState: ReconnectState = .idle
     @Published public private(set) var networkOnline: Bool = true
+    /// Hides the "skip the password prompt" notice until the next launch.
+    @Published public var oneClickPromptDismissed: Bool = false {
+        didSet { defaults.set(oneClickPromptDismissed, forKey: Self.oneClickPromptDismissedKey) }
+    }
+    /// Set by Cancel while connecting. The start command is never killed
+    /// mid-flight (that could leave the tunnel half-up); instead the connect
+    /// is undone the moment it finishes.
+    @Published public private(set) var cancelRequested: Bool = false
+    /// When the current connect / switch / rotate began. Nil when settled.
+    @Published public private(set) var transitionStartedAt: Date? = nil
     /// City / area of the server the user picked, while its connect is running.
     @Published public private(set) var connectingTargetLocation: String = ""
 
@@ -83,6 +93,7 @@ public final class VPNStore: ObservableObject {
     private static let killSwitchKey = "com.usproxy.freevpn.killSwitchEnabled"
     private static let barSpeedKey = "com.usproxy.freevpn.barSpeedEnabled"
     private static let selectedCountryKey = "com.usproxy.freevpn.selectedCountryCode"
+    private static let oneClickPromptDismissedKey = "com.usproxy.freevpn.oneClickPromptDismissed"
 
     public init(
         cli: CLIExecuting = ProcessCLIExecutor(),
@@ -117,6 +128,7 @@ public final class VPNStore: ObservableObject {
         }
         self.barSpeedEnabled = defaults.bool(forKey: Self.barSpeedKey)
         self.selectedCountryCode = defaults.string(forKey: Self.selectedCountryKey) ?? "US"
+        self.oneClickPromptDismissed = defaults.bool(forKey: Self.oneClickPromptDismissedKey)
         self.favoriteCodes = favoritesStore.load()
         // The menu bar label reads settings, so republish their changes.
         self.settingsObserver = self.settings.objectWillChange.sink { [weak self] _ in
@@ -156,6 +168,19 @@ public final class VPNStore: ObservableObject {
         return selectedCountryCode.uppercased()
     }
 
+    /// Display name for a country code, falling back to the code itself.
+    public func countryName(for code: String) -> String {
+        if status.running && status.country.caseInsensitiveCompare(code) == .orderedSame && !status.countryName.isEmpty {
+            return status.countryName
+        }
+        return countries.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame })?.name
+            ?? (code.uppercased() == "US" ? "United States" : code.uppercased())
+    }
+
+    public func dismissSpeedTestResult() {
+        speedTestResult = nil
+    }
+
     public var activeCountryDisplayName: String {
         if status.running && !status.countryName.isEmpty {
             return status.countryName
@@ -191,28 +216,6 @@ public final class VPNStore: ObservableObject {
         return nil
     }
 
-    public var activeLocationSubtitle: String {
-        if status.running {
-            // The city / area has its own line; this one names the relay host.
-            let parts = [status.location.isEmpty ? status.city : "", status.hostname].filter { !$0.isEmpty }
-            if !parts.isEmpty {
-                return parts.joined(separator: " · ")
-            }
-            if !status.server.isEmpty {
-                return status.server
-            }
-            return "Active OpenVPN tunnel"
-        }
-        if let found = countries.first(where: { $0.code.caseInsensitiveCompare(activeCountryCode) == .orderedSame }) {
-            let countText = found.servers == 1 ? "1 server available" : "\(found.servers) servers available"
-            if let ping = found.bestPingMs {
-                return "\(countText) · \(ping) ms"
-            }
-            return countText
-        }
-        return "Ready to connect"
-    }
-
     /// True when the tunnel (or the next connect) picks the fastest provider itself.
     public var isAutoRouting: Bool {
         status.running ? status.autoProvider : selectedProviderId == nil
@@ -230,15 +233,12 @@ public final class VPNStore: ObservableObject {
         if let pid = selectedProviderId, !pid.isEmpty {
             return CountryFilter.providerDisplayName(id: pid, providers: providers)
         }
-        return "Auto (Fastest)"
+        return "Any provider"
     }
 
-    /// Hero badge text: "Auto · CoopVPN" in Auto mode, the provider when pinned.
+    /// Hero detail suffix: the provider in use (the hero adds a pin glyph when pinned).
     public var activeProviderBadgeText: String {
-        if status.running {
-            return status.autoProvider ? "Auto · \(activeProviderDisplayName)" : activeProviderDisplayName
-        }
-        return activeProviderDisplayName
+        activeProviderDisplayName
     }
 
     /// Provider the tunnel is pinned to, or nil in Auto mode.
@@ -443,9 +443,11 @@ public final class VPNStore: ObservableObject {
         }
     }
 
+    /// `sectionId` only records where the row was; a country is listed once, so
+    /// expansion follows the code and survives a move into Favorites.
     public func toggleExpandedCountry(_ countryCode: String, sectionId: String? = nil) async {
         let code = countryCode.uppercased()
-        if expandedCountryCode == code && (sectionId == nil || expandedSectionId == sectionId) {
+        if expandedCountryCode == code {
             expandedCountryCode = nil
             expandedSectionId = nil
             return
@@ -537,6 +539,14 @@ public final class VPNStore: ObservableObject {
         await performConnect(countryCode: countryCode, providerId: providerId, serverId: serverId, forceAuto: forceAuto)
     }
 
+    /// Undo an in-flight connect once the start command returns, and stop any
+    /// auto-reconnect loop so the next attempt does not run.
+    public func cancelConnect() {
+        guard phase == .connecting else { return }
+        cancelRequested = true
+        cancelAutoReconnect()
+    }
+
     private func performConnect(
         countryCode: String,
         providerId: String?,
@@ -546,6 +556,7 @@ public final class VPNStore: ObservableObject {
         let normalizedCode = countryCode.uppercased()
         selectCountry(normalizedCode)
         lastError = nil
+        cancelRequested = false
 
         let requested: String? = forceAuto ? nil : (providerId ?? selectedProviderId)
         let pinned: String? = (requested?.isEmpty ?? true) ? nil : requested
@@ -567,6 +578,7 @@ public final class VPNStore: ObservableObject {
         }
 
         phase = .connecting
+        transitionStartedAt = clock()
         transitionIntent = .connect
         connectingTargetLocation = serverId.flatMap { sid in
             serversByCountry[normalizedCode]?.first(where: { $0.id == sid })?.location
@@ -590,14 +602,40 @@ public final class VPNStore: ObservableObject {
         }
         args.append("--json")
 
+        var response: VPNStatusResponse?
+        var failure: Error?
         do {
-            let response = try await cli.runJSON(args, as: VPNStatusResponse.self)
+            response = try await cli.runJSON(args, as: VPNStatusResponse.self)
+        } catch {
+            failure = error
+        }
+
+        if cancelRequested {
+            // The user already said no: tear the tunnel down without ever
+            // announcing or recording the connection it briefly made.
+            cancelRequested = false
+            // The stop that follows is the user's doing (also when it ends a
+            // switch's old tunnel), never a drop that should auto-reconnect.
+            transitionIntent = .disconnect
+            connectingTargetLocation = ""
+            lastError = nil
+            if response?.running == true {
+                phase = .disconnecting
+                _ = try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+                trafficMeter.reset()
+            }
+            await refreshStatus(checkEgress: false)
+            transitionIntent = .poll
+            return
+        }
+
+        if let response {
             applyStatus(response)
             if !response.ok, let err = response.error {
                 lastError = err
             }
-        } catch {
-            lastError = error.localizedDescription
+        } else if let failure {
+            lastError = failure.localizedDescription
             await refreshStatus(checkEgress: false)
         }
     }
@@ -632,6 +670,7 @@ public final class VPNStore: ObservableObject {
         guard status.running, !phase.isTransitioning else { return }
         lastError = nil
         phase = .rotating
+        transitionStartedAt = clock()
         transitionIntent = .rotate
         defer { transitionIntent = .poll }
 
@@ -661,20 +700,36 @@ public final class VPNStore: ObservableObject {
         }
     }
 
+    /// Identity of the current tunnel, for results that must not outlive it.
+    private var tunnelKey: String {
+        "\(status.running)|\(status.pid.map(String.init) ?? "-")|\(status.ip)|\(status.server)|\(status.connectedAt ?? 0)"
+    }
+
     public func runSpeedTest() async {
-        guard !isRunningSpeedTest else { return }
+        guard !isRunningSpeedTest, !phase.isTransitioning else { return }
         isRunningSpeedTest = true
         lastError = nil
         defer { isRunningSpeedTest = false }
+        // Remember which tunnel we measured. If it changed while the test
+        // ran, both the result and any error belong to a tunnel that is gone.
+        let measured = tunnelKey
 
+        let outcome: Result<SpeedTestResponse, Error>
         do {
-            let response = try await cli.runJSON(["vpn", "speedtest", "--json"], as: SpeedTestResponse.self)
+            outcome = .success(try await cli.runJSON(["vpn", "speedtest", "--json"], as: SpeedTestResponse.self))
+        } catch {
+            outcome = .failure(error)
+        }
+        guard tunnelKey == measured, !phase.isTransitioning else { return }
+
+        switch outcome {
+        case .success(let response):
             if response.ok {
                 speedTestResult = response
             } else if let err = response.error {
                 lastError = err
             }
-        } catch {
+        case .failure(let error):
             lastError = error.localizedDescription
         }
     }
@@ -803,6 +858,22 @@ public final class VPNStore: ObservableObject {
             elapsedSeconds = 0
             trafficMeter.reset()
         }
+        transitionStartedAt = nil
+    }
+
+    /// Escape hatch for a switch or rotation that hangs: stop the tunnel now,
+    /// and undo the pending start if it ever returns. Counts as the user's
+    /// own disconnect, never as a drop.
+    public func forceDisconnect() async {
+        guard phase == .connecting || phase == .rotating else { return }
+        cancelRequested = true
+        cancelAutoReconnect()
+        transitionIntent = .disconnect
+        lastError = nil
+        _ = try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+        trafficMeter.reset()
+        await refreshStatus(checkEgress: false)
+        transitionIntent = .poll
     }
 }
 
@@ -859,6 +930,11 @@ extension VPNStore {
         if reconnectState != .idle {
             reconnectState = .idle
         }
+        // An attempt already running cannot be aborted mid-handshake; undo it
+        // as soon as it returns instead of letting the tunnel come up.
+        if isAutoReconnecting && phase == .connecting {
+            cancelRequested = true
+        }
     }
 
     fileprivate func trackConnectionChange(from previous: VPNStatusResponse, to current: VPNStatusResponse) {
@@ -888,6 +964,10 @@ extension VPNStore {
         ) else { return }
 
         let now = clock()
+        if case .reconnectFailed = event {} else {
+            // The tunnel changed identity; a speed test measured the old one.
+            speedTestResult = nil
+        }
         switch event {
         case .connected(let snap, _):
             finishActiveSession(at: now, reason: .switched)
@@ -1112,6 +1192,32 @@ public extension VPNStore {
             helperPath: "",
             sudoersPath: ""
         )
+        return store
+    }
+
+    static func previewConnecting() -> VPNStore {
+        let store = previewDisconnected()
+        store.helperStatus = HelperStatusResponse(
+            ok: true,
+            installed: true,
+            upToDate: true,
+            version: "4",
+            helperPath: "",
+            sudoersPath: ""
+        )
+        store.phase = .connecting
+        store.connectingTargetLocation = "Ashburn, Virginia"
+        return store
+    }
+
+    /// Connected to the US, mid-switch to Japan.
+    static func previewSwitching(killSwitch: Bool = true, stuckForSeconds: TimeInterval = 0) -> VPNStore {
+        let store = previewConnected()
+        store.killSwitchEnabled = killSwitch
+        store.phase = .connecting
+        store.selectedCountryCode = "JP"
+        store.connectingTargetLocation = "Tokyo"
+        store.transitionStartedAt = Date().addingTimeInterval(-stuckForSeconds)
         return store
     }
 

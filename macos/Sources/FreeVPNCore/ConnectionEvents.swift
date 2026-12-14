@@ -174,18 +174,21 @@ public enum ReconnectState: Equatable, Sendable {
         }
     }
 
-    public var message: String {
+    public var message: String { message(naming: { $0 }) }
+
+    /// Banner copy; `naming` turns the stored country code into a display name.
+    public func message(naming: (String) -> String) -> String {
         switch self {
         case .idle:
             return ""
         case .waiting(let country, let attempt, let maxAttempts, let delay):
-            return "Tunnel dropped. Reconnecting to \(country) in \(Int(delay.rounded())) s (attempt \(attempt) of \(maxAttempts))"
+            return "Tunnel dropped. Reconnecting to \(naming(country)) in \(Int(delay.rounded())) s (attempt \(attempt) of \(maxAttempts))"
         case .connecting(let country, let attempt, let maxAttempts):
-            return "Reconnecting to \(country) (attempt \(attempt) of \(maxAttempts))..."
+            return "Reconnecting to \(naming(country)) (attempt \(attempt) of \(maxAttempts))…"
         case .waitingForNetwork(let country):
-            return "Offline. Will reconnect to \(country) when the network is back."
+            return "No internet. Will reconnect to \(naming(country)) when the network is back."
         case .failed(let country, let attempts):
-            return "Could not reconnect to \(country) after \(attempts) attempts."
+            return "Could not reconnect to \(naming(country)) after \(attempts) attempts."
         }
     }
 }

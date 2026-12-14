@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.5.0] - 2026-12-14
+
+### Changed
+
+- **macOS menu bar popover, rebuilt around one question (`macos/Sources/FreeVPNCore/`):** the popover is now a header, one status card and the location list. The status card answers "am I protected?" with a 44pt state ring, a plain-language title (Protected, Not protected, Connecting…, Switching…, No internet), the exit city and provider, and a kill-switch label that only appears when `pf` is active. One full-width button names what it does: **Connect to 🇺🇸 United States**, **Disconnect**, **Cancel** (a fresh connect), **Stop Reconnecting** (auto-reconnect pending) or a quiet **One moment…** while switching. Live ↓/↑ speeds and the click-to-copy VPN IP share one line; the speed test result shows inline and is dropped whenever the tunnel changes. Speed test, refresh, history, settings, One-Click Connect, session time, version and Quit moved into a single **⋯** menu. The footer, telemetry card and sparkline are gone.
+- **Location list:** the search field and a **Provider: Any** menu share one row (the menu both filters the list and pins routing). Rows show flag, country, cities (two at most), latency in grey unless over 200 ms, an always-present favorite star and a details chevron; hovering a row shows **Connect**; right-click adds or removes a favorite. Favorites appear once. The connected row reads **Connected**, **Switching…**, **Leaving…** or **Connected · offline** in emerald or amber to match the status card, and the target row reads **Connecting…**. Expanding a country scrolls it into view and lists **Any provider** (fastest now) plus each provider and server.
+- **Honest transitions:** a country switch is not cancellable (the old tunnel is already being replaced) and says whether traffic is **blocked** (kill switch on) or **briefly exposed** (off); after 20 s it offers **Disconnect**. Cancelling a fresh connect or an auto-reconnect attempt tears the tunnel down silently: no "Connected" notification, no history entry, no auto-reconnect. Wi-Fi dropping while the tunnel is up turns the card amber (**No internet · Tunnel up · waiting for network**) and hides stale stats. The reconnect banner names the country.
+- **Accessibility and polish:** every small control is at least 24pt; all text passes WCAG AA in both themes (new light emerald `#047857`, amber `#A8480A`, cyan `#0369A1`, muted `#556275`; dark muted `#8593A8`, secondary `#A8B3C4`); an amber spinner arc replaces the grey system spinner and stops under Reduce Motion; VoiceOver labels on the menu, star, chevron, IP and dismiss controls; the One-Click prompt names the feature and its dismissal persists. Menus use `.menuStyle(.button)` so their custom labels render (the borderless style drew bare glyphs).
+- **Previews render through `NSHostingView`** so menus, spinners and scrolling draw as the real app does. New states: `switching-dark/light`, `switching-exposed-dark`, `switching-stuck-dark`, `offline-connected-dark/light`.
+
 ## [3.4.1] - 2026-12-14
 
 ### Changed

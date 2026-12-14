@@ -4,47 +4,91 @@ public struct FreeVPNPopoverView: View {
     @ObservedObject public var store: VPNStore
     @Environment(\.colorScheme) private var systemColorScheme
     private let forcedColorScheme: ColorScheme?
-    private let telemetryInitiallyExpanded: Bool
 
-    public init(store: VPNStore, forcedColorScheme: ColorScheme? = nil, telemetryInitiallyExpanded: Bool = false) {
+    public init(store: VPNStore, forcedColorScheme: ColorScheme? = nil) {
         self.store = store
         self.forcedColorScheme = forcedColorScheme
-        self.telemetryInitiallyExpanded = telemetryInitiallyExpanded
     }
 
     private var effectiveScheme: ColorScheme {
         forcedColorScheme ?? systemColorScheme
     }
 
-    /// Popover size, shared with the preview renderer.
-    public static let size = CGSize(width: 360, height: 580)
-
     public var body: some View {
         let palette = FreeVPNPalette.forColorScheme(effectiveScheme)
 
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             HeaderView(store: store, palette: palette)
 
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
+                if store.showQuitChoice {
+                    QuitChoiceBanner(store: store, palette: palette)
+                }
                 StatusBannerView(store: store, palette: palette)
                 HeroConnectionCard(store: store, palette: palette)
-                // Live traffic only means something while the tunnel is up.
-                if store.status.running {
-                    TelemetryCard(
-                        store: store,
-                        meter: store.trafficMeter,
-                        palette: palette,
-                        initiallyExpanded: telemetryInitiallyExpanded
-                    )
-                }
                 RegionPickerView(store: store, palette: palette)
             }
             .padding(.horizontal, 12)
-
-            FooterView(store: store, palette: palette)
+            .padding(.bottom, 12)
         }
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(width: 360, height: 540)
         .background(palette.windowBackground)
         .preferredColorScheme(forcedColorScheme)
+    }
+}
+
+/// Asked only when quitting with the tunnel up.
+private struct QuitChoiceBanner: View {
+    @ObservedObject var store: VPNStore
+    let palette: FreeVPNPalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("The VPN is still connected.")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.textPrimary)
+                Spacer()
+                Button {
+                    store.showQuitChoice = false
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(palette.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Cancel")
+            }
+            HStack(spacing: 8) {
+                Button("Disconnect & Quit") {
+                    Task { await store.disconnectAndQuit() }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .background(palette.dangerFill)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+
+                Button("Keep VPN & Quit") {
+                    store.keepTunnelAndQuit()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(palette.textPrimary)
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .background(palette.cardElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.hairline, lineWidth: 1))
+            }
+        }
+        .padding(10)
+        .background(palette.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.danger.opacity(0.35), lineWidth: 1))
     }
 }

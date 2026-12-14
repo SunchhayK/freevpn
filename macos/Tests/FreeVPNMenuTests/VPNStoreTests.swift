@@ -16,6 +16,18 @@ actor MockCLIState {
     var rotateCount = 0
     var helperInstalled = false
     var helperUpToDate = false
+    /// Artificial latency for `vpn start`, so tests can act mid-connect.
+    var startDelayNanos: UInt64 = 0
+    /// Artificial latency for `vpn speedtest`, so a switch can land mid-test.
+    var speedTestDelayNanos: UInt64 = 0
+
+    func setStartDelay(nanos: UInt64) {
+        startDelayNanos = nanos
+    }
+
+    func setSpeedTestDelay(nanos: UInt64) {
+        speedTestDelayNanos = nanos
+    }
 
     func setHelperState(installed: Bool, upToDate: Bool) {
         helperInstalled = installed
@@ -215,6 +227,14 @@ final class MockCLIExecutor: CLIExecuting {
     let state = MockCLIState()
 
     func execute(arguments: [String]) async throws -> CLIOutput {
+        if arguments.prefix(2) == ["vpn", "start"] {
+            let delay = await state.startDelayNanos
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+        }
+        if arguments.prefix(2) == ["vpn", "speedtest"] {
+            let delay = await state.speedTestDelayNanos
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+        }
         let data = await state.handle(arguments)
         return CLIOutput(exitCode: 0, stdout: data, stderr: Data())
     }
@@ -275,6 +295,151 @@ final class VPNStoreTests: XCTestCase {
         await store.disconnect()
         XCTAssertFalse(store.status.running)
         XCTAssertEqual(store.phase, .disconnected)
+    }
+
+    func testCancelWhileConnectingUndoesTheConnect() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await cli.state.setStartDelay(nanos: 300_000_000)
+
+        let connect = Task { await store.connect(countryCode: "US") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.phase, .connecting)
+
+        store.cancelConnect()
+        XCTAssertTrue(store.cancelRequested)
+        await connect.value
+
+        // The start was allowed to finish, then immediately undone, silently.
+        XCTAssertFalse(store.cancelRequested)
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        XCTAssertNil(store.lastError)
+        XCTAssertTrue(store.history.sessions.isEmpty, "a cancelled connect must not be recorded")
+        let recorded = await cli.state.recordedArgs
+        let startIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "start"] }
+        let stopIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "stop"] }
+        XCTAssertNotNil(startIndex)
+        XCTAssertNotNil(stopIndex)
+        if let startIndex, let stopIndex { XCTAssertLessThan(startIndex, stopIndex) }
+
+        // Cancel is a no-op outside of Connecting.
+        store.cancelConnect()
+        XCTAssertFalse(store.cancelRequested)
+    }
+
+    func testSpeedTestResultClearsWhenTheTunnelChanges() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await store.connect(countryCode: "US")
+        await store.runSpeedTest()
+        XCTAssertNotNil(store.speedTestResult)
+
+        await store.connect(countryCode: "JP")
+        XCTAssertNil(store.speedTestResult, "a result measured through the US tunnel must not survive a switch to JP")
+
+        await store.runSpeedTest()
+        XCTAssertNotNil(store.speedTestResult)
+        await store.rotate()
+        XCTAssertNil(store.speedTestResult, "rotating replaces the tunnel, so the result goes too")
+    }
+
+    func testSpeedTestResultArrivingAfterASwitchIsDropped() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await store.connect(countryCode: "US")
+
+        await cli.state.setSpeedTestDelay(nanos: 300_000_000)
+        let test = Task { await store.runSpeedTest() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(store.isRunningSpeedTest)
+        await store.connect(countryCode: "JP")   // lands while the test is still running
+        XCTAssertEqual(store.status.country, "JP")
+        await test.value
+
+        XCTAssertNil(store.speedTestResult, "a result measured through the US tunnel must not appear on the JP tunnel")
+        XCTAssertNil(store.lastError)
+        XCTAssertFalse(store.isRunningSpeedTest)
+    }
+
+    func testCancelDuringSwitchCountsAsUserDisconnectNotDrop() async {
+        let cli = MockCLIExecutor()
+        let notifier = RecordingNotifier()
+        let clock = TestClock()
+        let store = VPNStore(
+            cli: cli,
+            defaults: makeIsolatedDefaults(),
+            isPreviewMode: true,
+            notifier: notifier,
+            clock: { clock.now }
+        )
+        await store.loadInitialData()
+        store.settings.autoReconnectEnabled = true
+        await store.connect(countryCode: "US")
+        XCTAssertTrue(store.status.running)
+        clock.advance(30)
+
+        await cli.state.setStartDelay(nanos: 300_000_000)
+        let switchTask = Task { await store.connect(countryCode: "JP") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(store.phase, .connecting)
+        store.cancelConnect()
+        await switchTask.value
+
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        XCTAssertEqual(store.reconnectState, .idle, "a cancel must never schedule an auto-reconnect")
+        XCTAssertEqual(store.history.sessions.count, 1)
+        XCTAssertEqual(store.history.sessions.first?.endReason, .user)
+        let dropped = notifier.events.contains { if case .dropped = $0 { return true } else { return false } }
+        XCTAssertFalse(dropped, "cancel must not be reported as a drop: \(notifier.events)")
+    }
+
+    func testForceDisconnectEndsAHungSwitchAsUserDisconnect() async {
+        let cli = MockCLIExecutor()
+        let notifier = RecordingNotifier()
+        let clock = TestClock()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true, notifier: notifier, clock: { clock.now })
+        await store.loadInitialData()
+        store.settings.autoReconnectEnabled = true
+        await store.connect(countryCode: "US")
+        clock.advance(30)
+
+        await cli.state.setStartDelay(nanos: 400_000_000)
+        let switchTask = Task { await store.connect(countryCode: "JP") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertNotNil(store.transitionStartedAt)
+
+        await store.forceDisconnect()
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.reconnectState, .idle)
+        await switchTask.value   // the late start returns and is undone too
+
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        XCTAssertNil(store.transitionStartedAt)
+        XCTAssertEqual(store.reconnectState, .idle)
+        XCTAssertEqual(store.history.sessions.first?.endReason, .user)
+        let dropped = notifier.events.contains { if case .dropped = $0 { return true } else { return false } }
+        XCTAssertFalse(dropped, "\(notifier.events)")
+    }
+
+    func testCancelWhileConnectingAlsoStopsAutoReconnect() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await cli.state.setStartDelay(nanos: 300_000_000)
+
+        let connect = Task { await store.connect(countryCode: "US") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        store.cancelConnect()
+        await connect.value
+
+        XCTAssertEqual(store.reconnectState, .idle)
+        XCTAssertFalse(store.status.running)
     }
 
     func testRotateAndSpeedTest() async {
@@ -427,7 +592,7 @@ final class VPNStoreTests: XCTestCase {
         await store.connect(countryCode: "US")
         XCTAssertTrue(store.status.autoProvider)
         XCTAssertTrue(store.isAutoRouting)
-        XCTAssertEqual(store.activeProviderBadgeText, "Auto · VPNGate")
+        XCTAssertEqual(store.activeProviderBadgeText, "VPNGate")
         await store.rotate()
 
         // Pinning a provider while connected in Auto mode switches the tunnel.
@@ -475,7 +640,7 @@ final class VPNStoreTests: XCTestCase {
         let cli = MockCLIExecutor()
         let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
         await store.loadInitialData()
-        XCTAssertEqual(store.activeProviderDisplayName, "Auto (Fastest)")
+        XCTAssertEqual(store.activeProviderDisplayName, "Any provider")
 
         await store.toggleExpandedCountry("US")
         XCTAssertEqual(store.providerDetailsByCountry["US"]?.map(\.id), ["riseup", "vpngate"])

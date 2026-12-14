@@ -10,16 +10,14 @@ public struct RegionPickerView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 searchBar
-                providerFilterMenu
+                providerMenu
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 8)
-
             countryList
         }
+        .padding(12)
         .background(palette.cardBackground)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
@@ -31,19 +29,21 @@ public struct RegionPickerView: View {
     private var searchBar: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11))
+                .font(.system(size: 11.5))
                 .foregroundColor(palette.textMuted)
 
-            if store.isPreviewMode {
-                Text(store.searchText.isEmpty ? "Search countries" : store.searchText)
-                    .font(.system(size: 12))
-                    .foregroundColor(store.searchText.isEmpty ? palette.textMuted : palette.textPrimary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                TextField("Search countries", text: $store.searchText)
+            ZStack(alignment: .leading) {
+                if store.searchText.isEmpty {
+                    Text("Search locations")
+                        .font(.system(size: 12))
+                        .foregroundColor(palette.textMuted)
+                        .allowsHitTesting(false)
+                }
+                TextField("", text: $store.searchText, prompt: Text(""))
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundColor(palette.textPrimary)
+                    .accessibilityLabel("Search locations")
             }
 
             if !store.searchText.isEmpty {
@@ -51,36 +51,39 @@ public struct RegionPickerView: View {
                     store.searchText = ""
                 } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundColor(palette.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+                .help("Clear search")
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 28)
+        .padding(.horizontal, 9)
+        .frame(height: 30)
         .background(palette.cardElevated)
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .help("Search by country, code, city, or provider")
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(palette.hairline, lineWidth: 1)
+        )
     }
 
     private var selectedProviderTitle: String {
-        guard let pid = store.selectedProviderId, !pid.isEmpty else { return "Auto" }
-        return CountryFilter.providerDisplayName(id: pid, providers: store.providers)
+        guard let pid = store.selectedProviderId, !pid.isEmpty else { return "Provider: Any" }
+        return "Provider: \(CountryFilter.providerDisplayName(id: pid, providers: store.providers))"
     }
 
-    private func menuItemTitle(_ name: String, count: Int) -> String {
-        count > 0 ? "\(name)  ·  \(count) servers" : name
-    }
-
-    /// The provider filter. The live popover uses a native menu; preview
-    /// renders draw the same label because ImageRenderer cannot draw menus.
+    /// Any provider (auto-pick the fastest) or one provider only. The choice
+    /// both narrows the list below and pins routing when you connect.
     @ViewBuilder
-    private var providerFilterMenu: some View {
+    private var providerMenu: some View {
         let label = HStack(spacing: 4) {
             if store.selectedProviderId == nil {
                 Image(systemName: "bolt.fill")
-                    .font(.system(size: 8.5, weight: .semibold))
+                    .font(.system(size: 9, weight: .bold))
                     .foregroundColor(palette.emerald)
             } else {
                 Circle()
@@ -88,31 +91,29 @@ public struct RegionPickerView: View {
                     .frame(width: 6, height: 6)
             }
             Text(selectedProviderTitle)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(palette.textPrimary)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(palette.textSecondary)
                 .lineLimit(1)
                 .fixedSize()
             Image(systemName: "chevron.down")
-                .font(.system(size: 8, weight: .semibold))
+                .font(.system(size: 8, weight: .bold))
                 .foregroundColor(palette.textMuted)
         }
+        .padding(.horizontal, 9)
+        .frame(height: 30)
+        .background(palette.cardElevated)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.hairline, lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: 8))
 
-        if store.isPreviewMode {
-            label
-                .padding(.horizontal, 9)
-                .frame(height: 28)
-                .background(palette.cardElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-        } else {
-            let totalServers = store.providers.reduce(0) { $0 + $1.serverCount }
-            Menu {
+        Menu {
                 Button {
                     store.selectProvider(nil)
                 } label: {
                     if store.selectedProviderId == nil {
-                        Label(menuItemTitle("Auto (Fastest)", count: totalServers), systemImage: "checkmark")
+                        Label("Any (fastest)", systemImage: "checkmark")
                     } else {
-                        Text(menuItemTitle("Auto (Fastest)", count: totalServers))
+                        Text("Any (fastest)")
                     }
                 }
                 Divider()
@@ -120,89 +121,65 @@ public struct RegionPickerView: View {
                     Button {
                         store.selectProvider(provider.id)
                     } label: {
+                        let title = provider.serverCount > 0 ? "\(provider.name) (\(provider.serverCount))" : provider.name
                         if store.selectedProviderId == provider.id {
-                            Label(menuItemTitle(provider.name, count: provider.serverCount), systemImage: "checkmark")
+                            Label(title, systemImage: "checkmark")
                         } else {
-                            Text(menuItemTitle(provider.name, count: provider.serverCount))
+                            Text(title)
                         }
                     }
                 }
             } label: {
-                Text(selectedProviderTitle)
-                    .font(.system(size: 11.5, weight: .medium))
+                label
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.visible)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
             .fixedSize()
-            .padding(.horizontal, 8)
-            .frame(height: 28)
-            .background(palette.cardElevated)
-            .clipShape(RoundedRectangle(cornerRadius: 7))
-            .help("Filter by provider. Auto connects to the fastest one in each country")
-        }
-    }
-
-    @ViewBuilder
-    private var sectionsStack: some View {
-        let sections = store.groupedCountries
-        if sections.isEmpty {
-            Text(store.countries.isEmpty ? "Loading locations..." : "No matching locations")
-                .font(.system(size: 11.5))
-                .foregroundColor(palette.textMuted)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 28)
-        } else {
-            ForEach(sections) { section in
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(section.group.rawValue.uppercased())
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .tracking(0.4)
-                        .foregroundColor(palette.textMuted)
-                        .padding(.horizontal, 10)
-                        .padding(.top, 8)
-                        .padding(.bottom, 2)
-
-                    ForEach(Array(section.countries.enumerated()), id: \.element.id) { index, country in
-                        if index > 0 {
-                            Rectangle()
-                                .fill(palette.hairline)
-                                .frame(height: 1)
-                                .padding(.leading, 38)
-                                .padding(.trailing, 8)
-                        }
-                        CountryRowView(
-                            country: country,
-                            sectionId: section.id,
-                            store: store,
-                            palette: palette
-                        )
-                    }
-                }
-            }
-        }
+            .accessibilityLabel(selectedProviderTitle)
+            .help("Show and connect through one provider, or let FreeVPN pick the fastest")
     }
 
     @ViewBuilder
     private var countryList: some View {
-        if store.isPreviewMode {
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .topLeading) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        sectionsStack
+        let sections = store.groupedCountries
+        let content = LazyVStack(alignment: .leading, spacing: 2) {
+            if sections.isEmpty {
+                Text(store.countries.isEmpty ? "Loading locations…" : "No matching locations")
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.textMuted)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+            } else {
+                ForEach(sections) { section in
+                    VStack(alignment: .leading, spacing: 2) {
+                        SectionHeader(title: section.group.rawValue, palette: palette)
+
+                        ForEach(section.countries) { country in
+                            CountryRowView(
+                                country: country,
+                                sectionId: section.id,
+                                store: store,
+                                palette: palette
+                            )
+                            .id("\(section.id)/\(country.code.uppercased())")
+                        }
                     }
-                    .padding(.horizontal, 4)
                 }
-                .clipped()
-        } else {
+            }
+        }
+
+        ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    sectionsStack
-                }
-                .padding(.horizontal, 4)
-                .padding(.bottom, 6)
+                content
             }
             .frame(maxHeight: .infinity)
+            .onChange(of: store.expandedCountryCode) { code in
+                guard let code, let section = store.expandedSectionId ?? sections.first(where: { $0.countries.contains { $0.code.caseInsensitiveCompare(code) == .orderedSame } })?.id else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("\(section)/\(code.uppercased())", anchor: .top)
+                }
+            }
         }
     }
 }
@@ -212,47 +189,58 @@ private struct CountryRowView: View {
     let sectionId: String
     @ObservedObject var store: VPNStore
     let palette: FreeVPNPalette
-    @State private var isHovering = false
 
     private var isConnectedCountry: Bool {
         store.status.running && store.status.country.caseInsensitiveCompare(country.code) == .orderedSame
     }
 
     private var isExpanded: Bool {
-        guard store.expandedCountryCode?.caseInsensitiveCompare(country.code) == .orderedSame else {
-            return false
-        }
-        if let expandedSection = store.expandedSectionId {
-            return expandedSection == sectionId
-        }
-        return true
+        store.expandedCountryCode?.caseInsensitiveCompare(country.code) == .orderedSame
     }
 
-    /// "3 providers", or the provider's name when there is only one.
-    private var providerSummary: String {
-        switch country.providers.count {
-        case 0: return ""
-        case 1: return CountryFilter.providerDisplayName(id: country.providers[0], providers: store.providers)
-        default: return "\(country.providers.count) providers"
-        }
+    @State private var isHovering = false
+
+    private var isConnectingTarget: Bool {
+        store.phase == .connecting && store.selectedCountryCode.caseInsensitiveCompare(country.code) == .orderedSame
     }
 
-    private var rowHelp: String {
-        var parts = ["\(country.servers) server\(country.servers == 1 ? "" : "s")"]
-        if !country.providers.isEmpty {
-            parts.append(country.providers
-                .map { CountryFilter.providerDisplayName(id: $0, providers: store.providers) }
-                .joined(separator: ", "))
+    /// Connected here, but mid-switch to somewhere else.
+    private var isLeaving: Bool { isConnectedCountry && store.phase == .connecting && !isConnectingTarget }
+    /// Connected here and switching provider or server within this country.
+    private var isSwitchingHere: Bool { isConnectedCountry && store.phase == .connecting && isConnectingTarget }
+    private var isConnectedOffline: Bool { isConnectedCountry && !store.networkOnline }
+    /// Row accent: emerald when the tunnel here is healthy, amber when not.
+    private var accent: Color { isLeaving || isSwitchingHere || isConnectedOffline ? palette.amber : palette.emerald }
+    private var statusSymbol: String {
+        if isLeaving { return "arrow.right.circle.fill" }
+        if isSwitchingHere { return "arrow.triangle.2.circlepath" }
+        if isConnectedOffline { return "wifi.slash" }
+        return "checkmark.circle.fill"
+    }
+
+    private var cityLine: String {
+        if isConnectingTarget && !isConnectedCountry {
+            return "Connecting…"
         }
-        if !country.cities.isEmpty {
-            parts.append(country.cities.joined(separator: ", "))
+        if isLeaving {
+            return "Leaving…"
         }
-        return "Connect to \(country.name)\n" + parts.joined(separator: "\n")
+        if isSwitchingHere {
+            return "Switching…"
+        }
+        if isConnectedCountry {
+            return store.networkOnline ? "Connected" : "Connected · offline"
+        }
+        let cities = country.citiesSummary(limit: 2)
+        if !cities.isEmpty {
+            return cities
+        }
+        return country.servers == 1 ? "1 server" : "\(country.servers) servers"
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 Button {
                     Task {
                         await store.connect(
@@ -262,96 +250,96 @@ private struct CountryRowView: View {
                         )
                     }
                 } label: {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 10) {
                         Text(FlagHelper.flag(for: country.code))
-                            .font(.system(size: 17))
-                            .fixedSize()
-                            .frame(width: 22)
+                            .font(.system(size: 18))
+                            .frame(width: 24)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(country.name)
-                                    .font(.system(size: 12.5, weight: isConnectedCountry ? .semibold : .medium))
-                                    .foregroundColor(isConnectedCountry ? palette.emerald : palette.textPrimary)
-                                    .lineLimit(1)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(country.name)
+                                .font(.system(size: 13, weight: isConnectedCountry ? .semibold : .medium))
+                                .foregroundColor(isConnectedCountry ? accent : palette.textPrimary)
+                                .lineLimit(1)
+                            HStack(spacing: 3) {
                                 if isConnectedCountry {
-                                    Circle()
-                                        .fill(palette.emerald)
-                                        .frame(width: 5, height: 5)
-                                        .help("Connected")
+                                    Image(systemName: statusSymbol)
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(accent)
                                 }
+                                Text(cityLine)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(isConnectedCountry ? accent : palette.textMuted)
+                                    .lineLimit(1)
                             }
-
-                            // Cities give way before the provider summary does.
-                            let cities = country.citiesSummary(limit: 2)
-                            if !cities.isEmpty || !providerSummary.isEmpty {
-                                HStack(spacing: 0) {
-                                    Text(cities)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                    if !cities.isEmpty && !providerSummary.isEmpty {
-                                        Text(" · ")
-                                            .fixedSize()
-                                    }
-                                    Text(providerSummary)
-                                        .lineLimit(1)
-                                        .fixedSize()
-                                }
-                                .font(.system(size: 10.5))
-                                .foregroundColor(palette.textMuted)
-                            }
+                            .help(country.cities.isEmpty ? "" : "Cities: \(country.cities.joined(separator: ", "))")
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .layoutPriority(1)
 
-                        if let ping = country.bestPingMs {
+                        Spacer(minLength: 4)
+
+                        // Hover says what a click does; the chevron is for details.
+                        if isHovering && !isConnectedCountry && !store.phase.isTransitioning {
+                            Text("Connect")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(palette.emerald)
+                        } else if let ping = country.bestPingMs {
                             Text("\(ping) ms")
                                 .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundColor(palette.latencyTint(ping).opacity(0.9))
-                                .lineLimit(1)
-                                .fixedSize()
+                                .foregroundColor(ping > 200 ? palette.amber : (isConnectedCountry ? palette.textSecondary : palette.textMuted))
+                                .help("Latency of the fastest server")
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(rowHelp)
+                .help("Connect to \(country.name)")
 
                 let fav = store.isFavorite(country.code)
+                // Always laid out so the ping and chevron never shift on hover.
                 Button {
                     store.toggleFavorite(country.code)
                 } label: {
                     Image(systemName: fav ? "star.fill" : "star")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(fav ? palette.amber : palette.textMuted)
-                        .frame(width: 18, height: 24)
+                        .font(.system(size: 11))
+                        .foregroundColor(fav ? palette.favorite : palette.textMuted)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
-                        .opacity(fav || isHovering ? 1 : 0)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(fav ? "Remove \(country.name) from favorites" : "Add \(country.name) to favorites")
                 .help(fav ? "Remove from favorites" : "Add to favorites")
 
                 Button {
                     Task { await store.toggleExpandedCountry(country.code, sectionId: sectionId) }
                 } label: {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(isExpanded ? palette.textPrimary : palette.textMuted)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(palette.textMuted)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                        .frame(width: 18, height: 24)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Hide servers in \(country.name)" : "Show servers in \(country.name)")
                 .help("Choose a provider or server in \(country.name)")
             }
             .padding(.leading, 8)
             .padding(.trailing, 4)
-            .padding(.vertical, 7)
+            .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(isHovering || isExpanded ? palette.cardElevated.opacity(0.7) : Color.clear)
+                isConnectedCountry
+                    ? accent.opacity(0.10)
+                    : (isHovering || isExpanded ? palette.cardElevated : Color.clear)
             )
+            .clipShape(RoundedRectangle(cornerRadius: 8))
             .onHover { isHovering = $0 }
+            .contextMenu {
+                Button(store.isFavorite(country.code) ? "Remove from Favorites" : "Add to Favorites") {
+                    store.toggleFavorite(country.code)
+                }
+                Button(isExpanded ? "Hide Servers" : "Show Providers and Servers") {
+                    Task { await store.toggleExpandedCountry(country.code, sectionId: sectionId) }
+                }
+            }
 
             if isExpanded {
                 expandedServerList
@@ -372,13 +360,6 @@ private struct CountryRowView: View {
         }.map(\.element)
     }
 
-    private func sectionLabel(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.system(size: 9, weight: .semibold))
-            .tracking(0.4)
-            .foregroundColor(palette.textMuted)
-    }
-
     @ViewBuilder
     private var providerRoutingSection: some View {
         let code = country.code.uppercased()
@@ -386,48 +367,36 @@ private struct CountryRowView: View {
         let autoActive = isConnectedCountry && store.status.autoProvider
         let pinned = isConnectedCountry ? store.pinnedProviderId : nil
         let fastest = details.first
-        let items: [RouteChoice] = [RouteChoice.auto(fastest)] + details.map { RouteChoice.provider($0) }
-        let rows: [[RouteChoice]] = stride(from: 0, to: items.count, by: 2).map {
-            Array(items[$0..<min($0 + 2, items.count)])
-        }
 
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
-                sectionLabel("Route")
+                Text("PROVIDER")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundColor(palette.textMuted)
                 Spacer(minLength: 4)
                 Button {
                     Task { await store.loadServersIfNeeded(for: code, forceProbe: true) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 9.5, weight: .semibold))
                         .foregroundColor(palette.textMuted)
-                        .frame(width: 16, height: 14)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(store.loadingServersFor.contains(code))
-                .help("Re-measure provider latency in \(country.name)")
+                .accessibilityLabel("Measure latency again")
+                .help("Measure latency again")
             }
+            .padding(.horizontal, 8)
 
-            ForEach(rows.indices, id: \.self) { rowIdx in
-                HStack(spacing: 4) {
-                    ForEach(rows[rowIdx]) { choice in
-                        routeButton(choice, autoActive: autoActive, pinned: pinned)
-                    }
-                    if rows[rowIdx].count == 1 {
-                        Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func routeButton(_ choice: RouteChoice, autoActive: Bool, pinned: String?) -> some View {
-        switch choice {
-        case .auto(let fastest):
-            RoutePill(
-                title: "Auto",
-                subtitle: fastest.map { "via \($0.name)" } ?? "Lowest latency",
+            DetailRow(
+                title: "Any provider",
+                subtitle: {
+                    guard let fastest else { return "Picks the lowest latency" }
+                    return "Fastest now: \(fastest.name)"
+                }(),
                 pingMs: fastest?.bestPingMs,
                 icon: "bolt.fill",
                 tint: palette.emerald,
@@ -437,21 +406,23 @@ private struct CountryRowView: View {
             ) {
                 Task { await store.connect(countryCode: country.code, providerId: nil, serverId: nil, forceAuto: true) }
             }
-            .help("Connect to \(country.name) using the fastest provider")
-        case .provider(let info):
-            RoutePill(
-                title: info.name,
-                subtitle: info.servers > 0 ? "\(info.servers) server\(info.servers == 1 ? "" : "s")" : nil,
-                pingMs: info.bestPingMs,
-                icon: nil,
-                tint: palette.providerTint(info.id),
-                isActive: pinned?.caseInsensitiveCompare(info.id) == .orderedSame,
-                isDown: info.reachable == false,
-                palette: palette
-            ) {
-                Task { await store.connect(countryCode: country.code, providerId: info.id, serverId: nil) }
+            .help("Connect to \(country.name) through the fastest provider")
+
+            ForEach(details) { info in
+                DetailRow(
+                    title: info.name,
+                    subtitle: info.servers == 1 ? "1 server" : "\(info.servers) servers",
+                    pingMs: info.bestPingMs,
+                    icon: nil,
+                    tint: palette.providerTint(info.id),
+                    isActive: pinned?.caseInsensitiveCompare(info.id) == .orderedSame,
+                    isDown: info.reachable == false,
+                    palette: palette
+                ) {
+                    Task { await store.connect(countryCode: country.code, providerId: info.id, serverId: nil) }
+                }
+                .help("Connect to \(country.name) through \(info.name) only")
             }
-            .help("Connect to \(country.name) using \(info.name) only")
         }
     }
 
@@ -465,120 +436,72 @@ private struct CountryRowView: View {
             }
             return sortedByLatency(rawServers)
         }()
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 2) {
             providerRoutingSection
 
-            VStack(alignment: .leading, spacing: 2) {
-                sectionLabel("Servers")
+            if store.loadingServersFor.contains(code) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Measuring latency…")
+                        .font(.system(size: 11))
+                        .foregroundColor(palette.textMuted)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 8)
+            } else if !servers.isEmpty {
+                Text("SERVERS")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.6)
+                    .foregroundColor(palette.textMuted)
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+                    .padding(.bottom, 2)
 
-                if store.loadingServersFor.contains(code) {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text("Measuring latency...")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(palette.textMuted)
-                    }
-                    .padding(.vertical, 6)
-                } else if !servers.isEmpty {
-                    ForEach(servers.prefix(8)) { server in
-                        ServerRow(server: server, palette: palette) {
-                            Task {
-                                await store.connect(
-                                    countryCode: country.code,
-                                    providerId: server.provider,
-                                    serverId: server.id
-                                )
-                            }
+                ForEach(servers.prefix(8)) { server in
+                    let isCurrent = isConnectedCountry
+                        && !store.status.hostname.isEmpty
+                        && store.status.hostname.caseInsensitiveCompare(server.hostname) == .orderedSame
+                    DetailRow(
+                        title: server.location.isEmpty ? server.hostname : server.location,
+                        subtitle: [server.providerName, server.location.isEmpty ? "" : server.hostname]
+                            .filter { !$0.isEmpty }
+                            .joined(separator: " · "),
+                        pingMs: server.measuredPingMs ?? ((server.pingMs ?? 0) > 0 ? server.pingMs : nil),
+                        icon: nil,
+                        tint: palette.providerTint(server.provider),
+                        isActive: isCurrent,
+                        isDown: server.reachable == false,
+                        palette: palette
+                    ) {
+                        Task {
+                            await store.connect(
+                                countryCode: country.code,
+                                providerId: server.provider,
+                                serverId: server.id
+                            )
                         }
                     }
-                } else {
-                    Text("No individual servers returned")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(palette.textMuted)
-                        .padding(.vertical, 5)
+                    .help("Connect to \(server.hostname)")
                 }
+            } else {
+                Text("No individual servers listed")
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.textMuted)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 8)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
-        .padding(.bottom, 8)
-        .padding(.leading, 28)
+        .padding(.leading, 22)
+        .padding(.trailing, 2)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
     }
+
 }
 
-private struct ServerRow: View {
-    let server: ServerInfo
-    let palette: FreeVPNPalette
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(palette.providerTint(server.provider))
-                    .frame(width: 6, height: 6)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(server.location.isEmpty ? server.hostname : server.location)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(palette.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text("\(server.providerName) · \(server.proto.uppercased()) \(String(server.port))")
-                        .font(.system(size: 9.5))
-                        .foregroundColor(palette.textMuted)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 4)
-
-                if server.reachable == false {
-                    Text("down")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(palette.danger)
-                } else if let ping = server.measuredPingMs ?? server.pingMs, ping > 0 {
-                    Text("\(ping) ms")
-                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                        .foregroundColor(server.measuredPingMs != nil ? palette.latencyTint(ping) : palette.textSecondary)
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(isHovering ? palette.cardElevated : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .help(serverHelp)
-    }
-
-    private var serverHelp: String {
-        var lines = [server.hostname]
-        if let speed = server.speedMbps, speed > 0 {
-            lines.append(String(format: "%.0f Mbps", speed))
-        }
-        return "Connect to this server\n" + lines.filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-}
-
-/// One option in the per-country provider routing row.
-private enum RouteChoice: Identifiable {
-    case auto(CountryProviderInfo?)
-    case provider(CountryProviderInfo)
-
-    var id: String {
-        switch self {
-        case .auto: return "__auto__"
-        case .provider(let info): return info.id
-        }
-    }
-}
-
-private struct RoutePill: View {
+/// A provider or server inside an expanded country: dot or icon, title,
+/// muted subtitle, latency on the right, a check when it is the live route.
+private struct DetailRow: View {
     let title: String
     let subtitle: String?
     let pingMs: Int?
@@ -589,58 +512,91 @@ private struct RoutePill: View {
     let palette: FreeVPNPalette
     let action: () -> Void
 
+    @State private var isHovering = false
+
+    /// Quiet by default; only slow servers draw attention. The active row is
+    /// tinted, so it steps up to secondary to keep 4.5:1.
+    private var pingColor: Color {
+        guard let pingMs else { return quietColor }
+        return pingMs > 200 ? palette.amber : quietColor
+    }
+
+    private var quietColor: Color { isActive ? palette.textSecondary : palette.textMuted }
+
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 6) {
-                if let icon {
-                    Image(systemName: icon)
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundColor(tint)
-                        .frame(width: 8)
-                } else {
-                    Circle()
-                        .fill(tint)
-                        .frame(width: 6, height: 6)
-                        .frame(width: 8)
-                }
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(title)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(palette.textPrimary)
-                        .lineLimit(1)
-                    if let subtitle {
-                        Text(subtitle)
-                            .font(.system(size: 9))
-                            .foregroundColor(palette.textMuted)
-                            .lineLimit(1)
+            HStack(spacing: 8) {
+                Group {
+                    if let icon {
+                        Image(systemName: icon)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(tint)
+                    } else {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 7, height: 7)
                     }
                 }
-                Spacer(minLength: 2)
+                .frame(width: 14)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                        .foregroundColor(isActive ? palette.emerald : palette.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(quietColor)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
                 if isDown {
-                    Text("down")
-                        .font(.system(size: 9.5, weight: .medium))
+                    Text("Down")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundColor(palette.danger)
                 } else if let pingMs {
                     Text("\(pingMs) ms")
-                        .font(.system(size: 10, weight: .medium).monospacedDigit())
-                        .foregroundColor(palette.latencyTint(pingMs))
-                        .fixedSize()
+                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                        .foregroundColor(pingColor)
+                }
+
+                if isActive {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(palette.emerald)
+                        .frame(width: 12)
                 }
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 7)
-                    .fill(isActive ? palette.emerald.opacity(0.12) : palette.cardElevated.opacity(0.7))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 7)
-                    .stroke(isActive ? palette.emerald.opacity(0.6) : Color.clear, lineWidth: 1)
-            )
+            .background(isActive ? palette.emerald.opacity(0.08) : (isHovering ? palette.cardElevated : Color.clear))
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .contentShape(RoundedRectangle(cornerRadius: 7))
             .opacity(isDown ? 0.6 : 1)
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+    }
+}
+
+private struct SectionHeader: View {
+    let title: String
+    let palette: FreeVPNPalette
+
+    var body: some View {
+        Text(title.uppercased())
+            .font(.system(size: 10, weight: .semibold))
+            .tracking(0.6)
+            .foregroundColor(palette.textMuted)
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
     }
 }

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Offline and auto-reconnect banner shown above the hero card.
+/// Auto-reconnect progress banner shown above the hero card.
 public struct StatusBannerView: View {
     @ObservedObject public var store: VPNStore
     public let palette: FreeVPNPalette
@@ -11,7 +11,7 @@ public struct StatusBannerView: View {
     }
 
     private var isVisible: Bool {
-        store.reconnectState != .idle || !store.networkOnline
+        store.reconnectState != .idle
     }
 
     public var body: some View {
@@ -26,9 +26,7 @@ public struct StatusBannerView: View {
             return false
         }()
         let tint = failed ? palette.danger : palette.amber
-        let message = store.reconnectState == .idle
-            ? "No network connection. Status will refresh when you are back online."
-            : store.reconnectState.message
+        let message = store.reconnectState.message(naming: store.countryName(for:))
 
         return HStack(spacing: 7) {
             Group {
@@ -45,23 +43,24 @@ public struct StatusBannerView: View {
             .frame(width: 14)
 
             Text(message)
-                .font(.system(size: 11))
+                .font(.system(size: 11.5))
                 .foregroundColor(palette.textPrimary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 4)
 
-            if store.reconnectState.isActive {
+            // While an attempt runs, the hero's Cancel is the one control.
+            if store.reconnectState.isActive && !store.phase.isTransitioning {
                 Button("Cancel") {
                     store.cancelAutoReconnect()
                 }
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(palette.textPrimary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 9)
+                .frame(height: 24)
                 .background(palette.cardElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .clipShape(Capsule())
                 .buttonStyle(.plain)
             } else if failed {
                 Button {
@@ -70,23 +69,28 @@ public struct StatusBannerView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .bold))
                         .foregroundColor(palette.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss")
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(tint.opacity(0.10))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 6)
+        .background(tint.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
-            RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.18), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.25), lineWidth: 1)
         )
     }
 
     private var bannerSymbol: String {
         switch store.reconnectState {
-        case .waitingForNetwork, .idle:
+        case .waitingForNetwork:
             return "wifi.slash"
+        case .idle:
+            return ""
         case .failed:
             return "exclamationmark.triangle.fill"
         case .waiting, .connecting:
