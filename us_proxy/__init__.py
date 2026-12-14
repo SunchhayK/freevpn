@@ -80,7 +80,7 @@ from .vpn_backend import (
     openvpn_path,
 )
 
-__version__ = "3.2.1"
+__version__ = "3.2.2"
 
 __all__ = [
     "__version__",

@@ -126,7 +126,7 @@ public final class AppSettings: ObservableObject {
 /// App version read from the bundle's `Info.plist`, with a compile-time fallback
 /// for `swift run`, unit tests, and SwiftUI previews.
 public enum AppVersion {
-    public static let fallback = "3.2.1"
+    public static let fallback = "3.2.2"
 
     public static func current(in bundle: Bundle = .main) -> String {
         if let raw = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {

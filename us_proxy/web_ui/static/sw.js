@@ -8,7 +8,7 @@
 // every asset with Cache-Control: no-store, so a fresh copy wins whenever the
 // gateway is reachable. API calls, the tunnel WebSocket and /healthz are
 // never cached.
-const CACHE = "freevpn-shell-v3.2.1";
+const CACHE = "freevpn-shell-v3.2.2";
 const SHELL = [
   "/",
   "/style.css",
