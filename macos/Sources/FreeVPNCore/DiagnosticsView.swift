@@ -36,7 +36,12 @@ public struct DiagnosticsView: View {
                 List(report.checks) { check in
                     DiagnosticsRow(check: check)
                 }
-                .listStyle(.inset(alternatesRowBackgrounds: true))
+                .listStyle(.inset)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
             case .idle, .loading:
                 VStack(spacing: 8) {
                     ProgressView()
@@ -108,6 +113,6 @@ private struct DiagnosticsRow: View {
             }
             Spacer()
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 }

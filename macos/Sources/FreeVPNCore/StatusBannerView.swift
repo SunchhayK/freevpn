@@ -45,7 +45,7 @@ public struct StatusBannerView: View {
             .frame(width: 14)
 
             Text(message)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11))
                 .foregroundColor(palette.textPrimary)
                 .lineLimit(2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -56,9 +56,9 @@ public struct StatusBannerView: View {
                 Button("Cancel") {
                     store.cancelAutoReconnect()
                 }
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundColor(palette.textPrimary)
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(palette.cardElevated)
                 .clipShape(RoundedRectangle(cornerRadius: 5))
@@ -74,12 +74,12 @@ public struct StatusBannerView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(tint.opacity(0.13))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(tint.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
         .overlay(
-            RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.35), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10).stroke(tint.opacity(0.18), lineWidth: 1)
         )
     }
 

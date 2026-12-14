@@ -9,53 +9,48 @@ public struct HeaderView: View {
         self.palette = palette
     }
 
-    private var pillColor: Color {
+    private var statusColor: Color {
         if store.phase.isTransitioning {
             return palette.amber
         }
-        return store.status.running ? palette.emerald : palette.slate
+        return store.status.running ? palette.emerald : palette.textMuted
+    }
+
+    private var statusText: String {
+        switch store.phase {
+        case .disconnected:
+            return "Off"
+        default:
+            return store.phase.statusLabel
+        }
     }
 
     public var body: some View {
-        HStack(spacing: 6) {
-            HStack(spacing: 5) {
-                Image(systemName: store.phase.symbolName)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(pillColor)
+        HStack(spacing: 8) {
+            Image(systemName: store.phase.symbolName)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(store.status.running || store.phase.isTransitioning ? statusColor : palette.textSecondary)
 
-                Text("FreeVPN")
-                    .font(.system(size: 13.5, weight: .bold))
-                    .foregroundColor(palette.textPrimary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
+            Text("FreeVPN")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(palette.textPrimary)
+                .lineLimit(1)
+                .fixedSize()
 
             HStack(spacing: 4) {
                 Circle()
-                    .fill(pillColor)
+                    .fill(statusColor)
                     .frame(width: 6, height: 6)
-                Text(store.phase.statusLabel)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(pillColor)
+                Text(statusText)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(store.status.running ? palette.emerald : palette.textSecondary)
                     .lineLimit(1)
                     .fixedSize()
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(pillColor.opacity(0.14))
-            .clipShape(Capsule())
 
             Spacer(minLength: 4)
 
-            if store.status.running {
-                Text(ByteFormatting.formatDuration(seconds: store.elapsedSeconds))
-                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                    .foregroundColor(palette.textSecondary)
-                    .lineLimit(1)
-                    .fixedSize()
-            }
-
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 HeaderIconButton(symbol: "clock.arrow.circlepath", palette: palette) {
                     store.openSettings(.history)
                 }
@@ -66,27 +61,17 @@ public struct HeaderView: View {
                 }
                 .help("Settings")
 
-                Button {
+                HeaderIconButton(symbol: "arrow.clockwise", palette: palette) {
                     Task { await store.refreshAll() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(palette.textSecondary)
-                        .frame(width: 22, height: 22)
-                        .background(palette.cardElevated)
-                        .clipShape(Circle())
-                        .overlay(
-                            Circle().stroke(palette.hairline, lineWidth: 1)
-                        )
                 }
-                .buttonStyle(.plain)
                 .disabled(store.isRefreshing || store.phase.isTransitioning)
                 .help("Refresh status, providers, and servers")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.top, 11)
-        .padding(.bottom, 6)
+        .padding(.leading, 16)
+        .padding(.trailing, 10)
+        .padding(.top, 10)
+        .padding(.bottom, 2)
     }
 }
 
@@ -94,19 +79,23 @@ private struct HeaderIconButton: View {
     let symbol: String
     let palette: FreeVPNPalette
     let action: () -> Void
+    @State private var isHovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(palette.textSecondary)
-                .frame(width: 22, height: 22)
-                .background(palette.cardElevated)
-                .clipShape(Circle())
-                .overlay(
-                    Circle().stroke(palette.hairline, lineWidth: 1)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(isHovering ? palette.textPrimary : palette.textSecondary)
+                .frame(width: 26, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isHovering ? palette.cardElevated : Color.clear)
                 )
+                .contentShape(Rectangle())
+                .opacity(isEnabled ? 1 : 0.45)
         }
         .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
     }
 }

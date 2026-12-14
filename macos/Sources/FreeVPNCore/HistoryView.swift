@@ -51,7 +51,12 @@ public struct HistoryView: View {
                 List(history.sessions) { session in
                     HistoryRow(session: session)
                 }
-                .listStyle(.inset(alternatesRowBackgrounds: true))
+                .listStyle(.inset)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                )
             }
         }
         .confirmationDialog("Clear all connection history?", isPresented: $confirmClear) {
@@ -89,8 +94,10 @@ private struct HistoryStatTile: View {
                 .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.1)))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.04)))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.07), lineWidth: 1))
     }
 }
 
@@ -123,24 +130,13 @@ private struct HistoryRow: View {
                 HStack(spacing: 6) {
                     Text(session.countryName.isEmpty ? session.countryCode : session.countryName)
                         .font(.system(size: 12.5, weight: .semibold))
-                    if let place = session.location, !place.isEmpty {
-                        Label(place, systemImage: "mappin.and.ellipse")
-                            .labelStyle(.titleAndIcon)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                    }
-                    if !session.providerName.isEmpty || !session.provider.isEmpty {
-                        Text(session.providerName.isEmpty ? session.provider : session.providerName)
-                            .font(.system(size: 10, weight: .medium))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(Color.secondary.opacity(0.15)))
-                    }
+                        .lineLimit(1)
+                    Text(subtitleParts.joined(separator: " · "))
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
                 }
-                Text([Self.dateFormatter.string(from: session.startedAt), session.server]
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " · "))
+                Text(Self.dateFormatter.string(from: session.startedAt))
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
                     .lineLimit(1)
@@ -158,6 +154,13 @@ private struct HistoryRow: View {
                 .frame(width: 16)
                 .help(reasonLabel.0)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
+        .help(session.server.isEmpty ? reasonLabel.0 : "\(reasonLabel.0) · \(session.server)")
+    }
+
+    /// City and provider, quiet next to the country name.
+    private var subtitleParts: [String] {
+        let provider = session.providerName.isEmpty ? session.provider : session.providerName
+        return [session.location ?? "", provider].filter { !$0.isEmpty }
     }
 }

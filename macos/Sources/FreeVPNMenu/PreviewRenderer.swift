@@ -25,7 +25,7 @@ private struct PreviewSilentCLI: CLIExecuting {
 
 @MainActor
 enum PreviewRenderer {
-    private static let popoverSize = NSSize(width: 360, height: 540)
+    private static let popoverSize = NSSize(width: FreeVPNPopoverView.size.width, height: FreeVPNPopoverView.size.height)
     /// `SettingsView` is 560x500 plus 16 pt padding on each side.
     private static let settingsSize = NSSize(width: 592, height: 532)
 
@@ -36,19 +36,25 @@ enum PreviewRenderer {
         let offline = VPNStore.previewDisconnected()
         offline.handleNetworkChange(online: false)
 
-        let specs: [(filename: String, scheme: ColorScheme, store: VPNStore)] = [
-            ("connected-dark.png", .dark, VPNStore.previewConnected()),
-            ("regions-dark.png", .dark, VPNStore.previewRegions()),
-            ("disconnected-dark.png", .dark, VPNStore.previewDisconnected()),
-            ("connected-light.png", .light, VPNStore.previewConnected()),
-            ("offline-banner-dark.png", .dark, offline),
+        let specs: [(filename: String, scheme: ColorScheme, store: VPNStore, telemetryExpanded: Bool)] = [
+            ("connected-dark.png", .dark, VPNStore.previewConnected(), false),
+            ("telemetry-expanded-dark.png", .dark, VPNStore.previewConnected(), true),
+            ("regions-dark.png", .dark, VPNStore.previewRegions(), false),
+            ("disconnected-dark.png", .dark, VPNStore.previewDisconnected(), false),
+            ("connected-light.png", .light, VPNStore.previewConnected(), false),
+            ("disconnected-light.png", .light, VPNStore.previewDisconnected(), false),
+            ("offline-banner-dark.png", .dark, offline, false),
         ]
 
         var writtenPaths: [String] = []
         for spec in specs {
             let fileURL = dirURL.appendingPathComponent(spec.filename)
             try renderOne(
-                view: FreeVPNPopoverView(store: spec.store, forcedColorScheme: spec.scheme),
+                view: FreeVPNPopoverView(
+                    store: spec.store,
+                    forcedColorScheme: spec.scheme,
+                    telemetryInitiallyExpanded: spec.telemetryExpanded
+                ),
                 scheme: spec.scheme,
                 to: fileURL
             )
