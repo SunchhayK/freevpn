@@ -10,8 +10,11 @@ public struct StatusBannerView: View {
         self.palette = palette
     }
 
+    /// Progress lives in the status card's subtitle now; only the failure,
+    /// which needs a dismiss control, still gets its own banner.
     private var isVisible: Bool {
-        store.reconnectState != .idle
+        if case .failed = store.reconnectState { return true }
+        return false
     }
 
     public var body: some View {
@@ -50,19 +53,9 @@ public struct StatusBannerView: View {
 
             Spacer(minLength: 4)
 
-            // While an attempt runs, the hero's Cancel is the one control.
-            if store.reconnectState.isActive && !store.phase.isTransitioning {
-                Button("Cancel") {
-                    store.cancelAutoReconnect()
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(palette.textPrimary)
-                .padding(.horizontal, 9)
-                .frame(height: 24)
-                .background(palette.cardElevated)
-                .clipShape(Capsule())
-                .buttonStyle(.plain)
-            } else if failed {
+            // The hero's Stop Reconnecting is the one control; a second Cancel
+            // here only duplicated it.
+            if failed {
                 Button {
                     store.dismissReconnectFailure()
                 } label: {
@@ -74,6 +67,7 @@ public struct StatusBannerView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Dismiss")
+                .accessibilityLabel("Dismiss")
             }
         }
         .padding(.horizontal, 10)
@@ -92,7 +86,7 @@ public struct StatusBannerView: View {
         case .idle:
             return ""
         case .failed:
-            return "exclamationmark.triangle.fill"
+            return "exclamationmark.circle.fill"
         case .waiting, .connecting:
             return "arrow.triangle.2.circlepath"
         }

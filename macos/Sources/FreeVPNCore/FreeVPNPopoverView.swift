@@ -24,7 +24,6 @@ public struct FreeVPNPopoverView: View {
                 if store.showQuitChoice {
                     QuitChoiceBanner(store: store, palette: palette)
                 }
-                StatusBannerView(store: store, palette: palette)
                 HeroConnectionCard(store: store, palette: palette)
                 RegionPickerView(store: store, palette: palette)
             }

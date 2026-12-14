@@ -1,7 +1,7 @@
 """Regression tests for the web-app security audit fixes.
 
-Host allowlist (DNS rebinding), CSRF guards on POST, download tickets instead
-of ``?token=``, /ws session accounting and limits, bytes-safe secret compares,
+Host allowlist (DNS rebinding), CSRF guards on POST, no ``?token=`` in URLs,
+/ws session accounting and limits, bytes-safe secret compares,
 error mapping, proxy-header trust, pairing-claim rate limit, chunked bodies and
 the generated-token default. Everything runs on loopback with a fake runner.
 """
@@ -26,10 +26,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from unittest import mock
 
-from us_proxy import linux_gateway, vpn_providers, web_app
+from us_proxy import linux_gateway, web_app
 
 from test_gateway_devices import make_gateway
-from test_linux_gateway import WS_CLOSE, WS_PONG, make_server, vless_header, ws_frame
+from test_linux_gateway import WS_CLOSE, WS_PONG, vless_header, ws_frame
 
 TOKEN = "s3cret-token"
 WEB_UI = Path(web_app.WEB_UI_DIR)
@@ -369,160 +369,6 @@ class TestBodies(SecurityTestCase):
 # -- #2 download tickets ---------------------------------------------------------
 
 
-class TestDownloadTickets(SecurityTestCase):
-    PATH = "/api/devices/config?download=1&id=default"
-
-    def _mint(self, path: str = PATH, **kwargs: Any) -> Tuple[int, Dict[str, Any]]:
-        return self.server.json("POST", "/api/download/ticket", body={"path": path}, **kwargs)
-
-    def test_mint_requires_token_and_download_path(self):
-        self.assertEqual(self._mint(token=None)[0], 401)
-        self.assertEqual(self._mint(token="wrong")[0], 401)
-        for bad in ("/api/devices", "/api/status", "https://evil.example/api/devices/config", "//x/api/devices/config",
-                    "/api/devices/config?ticket=abc", "/metrics", "/api/devices/config#frag", "", 5):
-            with self.subTest(path=bad):
-                status, data = self._mint(bad)
-                self.assertEqual(status, 400)
-                self.assertFalse(data["ok"])
-        self.assertEqual(self.server.srv.tickets.live_count(), 0)
-
-    def test_ticket_unlocks_exactly_its_path(self):
-        status, data = self._mint()
-        self.assertEqual(status, 200)
-        self.assertTrue(data["url"].startswith(self.PATH + "&ticket="))
-        self.assertEqual(data["expires_in"], 120)
-        ticket = data["url"].rsplit("ticket=", 1)[1]
-        self.assertGreaterEqual(len(ticket), 32)
-
-        # Parameter order does not matter, the parameter set does; a refused
-        # check never spends the ticket.
-        for other in (
-            f"/api/devices/config?download=1&id=other&ticket={ticket}",
-            f"/api/devices/config?download=1&ticket={ticket}",
-            f"/api/devices/config?download=1&id=default&endpoint=evil.example&ticket={ticket}",
-            f"/api/wireguard/config?download=1&id=default&ticket={ticket}",
-            f"/api/devices?download=1&id=default&ticket={ticket}",
-            f"/api/devices/config?download=1&id=default&ticket={ticket[:-1]}",
-            "/api/devices/config?download=1&id=default&ticket=",
-            "/api/devices/config?download=1&id=default&ticket=caf%C3%A9",
-        ):
-            with self.subTest(path=other):
-                self.assertEqual(self.server.request("GET", other, token=None)[0], 401)
-        reordered = f"/api/devices/config?id=default&ticket={ticket}&download=1"
-        status, headers, raw = self.server.request("GET", reordered, token=None)
-        self.assertEqual(status, 200)
-        self.assertIn("attachment", headers["Content-Disposition"])
-        self.assertIn("[Interface]", raw.decode("utf-8"))
-
-    def test_ticket_is_single_use_with_a_double_fetch_grace(self):
-        _status, data = self._mint()
-        tickets = self.server.srv.tickets
-        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 200)
-        # Phones often fetch a download twice: one more use shortly after.
-        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 200)
-        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 401)
-        self.assertEqual(tickets.live_count(), 0)
-
-        _status, data = self._mint()
-        ticket = data["url"].rsplit("ticket=", 1)[1]
-        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 200)
-        with tickets._lock:
-            bound, exp, used = tickets._live[ticket]
-            self.assertGreater(used, 0.0)
-            tickets._live[ticket] = (bound, exp, used - web_app.TICKET_GRACE - 1)
-        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 401)  # grace over
-        self.assertEqual(web_app.TICKET_TTL, 120.0)
-        self.assertEqual(web_app.TICKET_GRACE, 10.0)
-
-    def test_only_a_200_spends_the_ticket(self):
-        _status, data = self._mint("/api/ovpn/profile?country=US&download=1")
-        tickets = self.server.srv.tickets
-        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})):
-            self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 404)
-        self.assertEqual(tickets.live_count(), 1)
-        path, _q, query = data["url"].partition("?")
-        self.assertTrue(tickets.check(path, query))
-        self.assertEqual([used for (_b, _e, used) in tickets._live.values()], [0.0])  # never started the grace clock
-
-    def test_ticket_only_for_the_download_variant(self):
-        for path in ("/api/ovpn/profile?country=US", "/api/wireguard/config", "/api/devices/config?id=default",
-                     "/api/devices/config?download=0&id=default"):
-            with self.subTest(path=path):
-                status, data = self._mint(path)
-                self.assertEqual(status, 400)
-                self.assertIn("download=1", data["error"])
-        for path in ("/api/ovpn/profile?country=US&download=1", "/api/wireguard/config?download=true",
-                     "/api/relay/apple.mobileconfig", "/api/tunnel/sub", "/api/tunnel/singbox.json"):
-            with self.subTest(path=path):
-                self.assertEqual(self._mint(path)[0], 200)
-
-    def test_ticket_is_get_only(self):
-        _status, data = self._mint("/api/relay/apple.mobileconfig")
-        status, _h, _b = self.server.request("POST", data["url"], body={}, token=None)
-        self.assertEqual(status, 401)
-
-    def test_expired_ticket_is_rejected(self):
-        _status, data = self._mint()
-        tickets = self.server.srv.tickets
-        ticket = data["url"].rsplit("ticket=", 1)[1]
-        with tickets._lock:
-            bound, _exp, used = tickets._live[ticket]
-            tickets._live[ticket] = (bound, time.monotonic() - 1, used)
-        self.assertEqual(self.server.request("GET", data["url"], token=None)[0], 401)
-        self.assertEqual(tickets.live_count(), 0)
-
-    def test_live_tickets_are_capped_oldest_first(self):
-        first = self._mint()[1]["url"]
-        for _ in range(web_app.TICKET_MAX_ACTIVE):
-            self._mint()
-        self.assertEqual(self.server.srv.tickets.live_count(), web_app.TICKET_MAX_ACTIVE)
-        self.assertEqual(self.server.request("GET", first, token=None)[0], 401)
-
-    def test_ovpn_qr_url_carries_a_ticket_not_the_token(self):
-        servers = [make_server("vpngate", "203.0.113.1")]
-        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=(servers, {})):
-            status, meta = self.server.json("GET", "/api/ovpn/profile?country=US", headers={"Host": "vpn.example.com"})
-            self.assertEqual(status, 200)
-            url = meta["download_url"]
-            self.assertTrue(url.startswith("http://vpn.example.com/api/ovpn/profile?country=US&download=1&ticket="))
-            self.assertNotIn(TOKEN, url)
-            self.assertNotIn(TOKEN, meta["qr_svg"])
-            path = url[len("http://vpn.example.com"):]
-            status, headers, raw = self.server.request("GET", path, token=None)
-            self.assertEqual(status, 200)
-            self.assertEqual(headers["Content-Type"], "application/x-openvpn-profile")
-            self.assertIn("remote 203.0.113.1", raw.decode("utf-8"))
-
-    def test_ticket_authorized_requests_never_mint_another_ticket(self):
-        # A leaked ticket must not chain: only the admin (Bearer) gets a download URL with a ticket.
-        handler = web_app.GatewayRequestHandler.__new__(web_app.GatewayRequestHandler)
-        handler.headers = Message()
-        handler.headers["Host"] = "vpn.example.com"
-        handler.server = self.server.srv
-        handler.client_address = ("127.0.0.1", 4321)
-        payload = {"ok": True, "country": "US", "config": "x", "filename": "f.ovpn"}
-        handler.auth_via = "ticket"
-        out = handler._with_ovpn_download(payload, {"country": ["US"]})
-        self.assertEqual(out["download_url"], "http://vpn.example.com/api/ovpn/profile?country=US&download=1")
-        self.assertEqual(self.server.srv.tickets.live_count(), 0)
-        handler.auth_via = "bearer"
-        out = handler._with_ovpn_download(payload, {"country": ["US"]})
-        self.assertIn("&ticket=", out["download_url"])
-        self.assertEqual(self.server.srv.tickets.live_count(), 1)
-
-    def test_pwa_downloads_go_through_tickets(self):
-        app = (WEB_UI / "app.js").read_text(encoding="utf-8")
-        sheets = (WEB_UI / "static" / "sheets.js").read_text(encoding="utf-8")
-        self.assertIn('"/api/download/ticket"', app)
-        self.assertIn("bindDownload", sheets)
-        for src, name in ((app, "app.js"), (sheets, "sheets.js")):
-            self.assertNotIn("token=", src, name)
-            self.assertNotIn("withToken", src, name)
-
-
-# -- #3 / #4 /ws accounting and limits -------------------------------------------
-
-
 def _recv_all(sock: socket.socket, timeout: float = 5.0) -> bytes:
     """Everything until the peer closes (or ``timeout`` of silence)."""
     sock.settimeout(timeout)
@@ -735,8 +581,8 @@ class TestTunnelSplice(unittest.TestCase):
     def test_server_limits(self):
         self.assertEqual(web_app.GatewayRequestHandler.timeout, 30)
         self.assertEqual(web_app.GatewayHTTPServer.request_queue_size, 64)
-        self.assertEqual(web_app.WS_MAX_SESSIONS, 128)
-        self.assertEqual(web_app.WS_MAX_PER_CLIENT, 8)
+        self.assertEqual(web_app.WS_MAX_SESSIONS, 256)
+        self.assertEqual(web_app.WS_MAX_PER_CLIENT, 64)
         self.assertEqual(web_app.WS_IDLE_LIMIT, 300.0)
         self.assertEqual(web_app.WS_AUTH_DEADLINE, 20.0)
 
@@ -821,21 +667,22 @@ class TestErrorMapping(SecurityTestCase):
         self.assertIn("KeyError: 'boom'", log)
 
     def test_error_log_omits_the_query_string(self):
-        # ?key= (profile key) and ?ticket= would otherwise land in docker logs.
-        _status, data = self.server.json("POST", "/api/download/ticket", body={"path": "/api/ovpn/profile?country=US&download=1"})
-        ticket = data["url"].rsplit("ticket=", 1)[1]
+        # ?key= (the profile key) would otherwise land in docker logs.
+        key = self.gw.profile_key()
         err = io.StringIO()
         with mock.patch.object(self.gw, "render_direct_ovpn", side_effect=RuntimeError("boom")), \
                 mock.patch.object(self.gw, "list_providers", side_effect=RuntimeError("boom")), \
                 contextlib.redirect_stderr(err):
-            status, _data = self.server.json("GET", data["url"], token=None)
+            status, _data = self.server.json(
+                "GET", f"/api/ovpn/profile?country=US&download=1&key={key}", token=None
+            )
             status2, _data2 = self.server.json("GET", "/api/providers?key=PROFILEKEYSECRET42")
             time.sleep(0.1)
         self.assertEqual((status, status2), (500, 500))
         log = err.getvalue()
         self.assertIn("GET /api/ovpn/profile\n", log)
         self.assertIn("GET /api/providers\n", log)
-        self.assertNotIn(ticket, log)
+        self.assertNotIn(key, log)
         self.assertNotIn("PROFILEKEYSECRET42", log)
         self.assertNotIn("?", log.split("Traceback", 1)[0])
 

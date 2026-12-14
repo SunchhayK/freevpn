@@ -37,6 +37,7 @@ public struct HeaderView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("More")
+            .accessibilityLabel("More")
         }
         .padding(.horizontal, 16)
         .padding(.top, 12)

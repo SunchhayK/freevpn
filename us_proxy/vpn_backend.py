@@ -155,6 +155,11 @@ LAUNCHD_LABEL = "com.usproxy.vpn"
 #: us and is reachable over the tunnel. While the kill switch is loaded
 #: everything outside the tunnel is blocked, and ``vpn stop`` removes it.
 TUNNEL_DNS_SERVERS = ("1.1.1.1", "9.9.9.9")
+#: ``vpn.state`` keys that describe the kill switch and in-tunnel resolver
+#: (the public subset of ``_PROTECTION_KEYS``).
+LEAK_PROTECTION_KEYS = ("firewall", "dns", "tunnel_if", "service", "dns_previous")
+#: ``error_code`` of a start refused because another country's tunnel is up.
+ERROR_OTHER_TUNNEL_RUNNING = "other_tunnel_running"
 
 DEFAULT_REMOTE_PORT = 1194
 DEFAULT_REMOTE_PROTO = "udp"
@@ -1726,8 +1731,10 @@ class VpnBackend:
 
         When ``result`` arrives with the kill switch already armed (a reconnect
         kept it across the stop, or an already-running protected tunnel), a
-        failure here leaves it armed and the resolvers in-tunnel: the host
-        stays closed instead of being opened by the failure.
+        failure before the anchor is re-installed leaves it armed and the
+        resolvers in-tunnel: the host stays closed instead of being opened by
+        the failure.  Once the install itself has run, the old rules are gone
+        with it, so a failure there is cleaned up like a fresh attempt's.
         """
         if self._runner is not osascript_runner:
             return
@@ -1869,10 +1876,13 @@ class VpnBackend:
             if boot_id:
                 result["boot_id"] = boot_id
         except Exception:
-            if kept_armed:
+            if kept_armed and not firewall_attempted:
                 # The kill switch the user had armed stays loaded and the
-                # resolvers stay in-tunnel: a reconnect that fails leaves the
-                # host closed, and ``status`` says so.
+                # resolvers stay in-tunnel: a reconnect that fails before its
+                # own install leaves the host closed, and ``status`` says so.
+                # An install that ran replaced that anchor, so a failure after
+                # it falls through: the flush below leaves nothing armed and
+                # the state must not claim otherwise.
                 raise
             for key in ("dns", "firewall", "tunnel_if"):
                 result.pop(key, None)
@@ -1897,6 +1907,12 @@ class VpnBackend:
                     result["firewall_cleanup_pending"] = True
                     result["tunnel_if"] = tunnel_if
                     self.write_state(result)
+                else:
+                    # The removal flushed the whole anchor, a dead tunnel's
+                    # leftover rules included, so nothing is armed now.  Saying
+                    # so keeps the rollback from recording that leftover as
+                    # still in force.
+                    result["firewall"] = False
             # The rules always come off before the resolvers are repointed: a
             # restore that ran first would hand traffic to a resolver the
             # anchor still blocks.
@@ -2201,6 +2217,10 @@ class VpnBackend:
                         f"a tunnel to {running_target} is already running; "
                         f"run './us-proxy vpn stop' before starting {self.country}"
                     )
+                    # The request was not honoured, so this is an error too,
+                    # with a code a client can branch on without the wording.
+                    state["error"] = state["warning"]
+                    state["error_code"] = ERROR_OTHER_TUNNEL_RUNNING
                     return state
                 # A leftover tunnel can be stuck restarting against a relay that
                 # never authenticates, and then the host still exits through its
@@ -2252,7 +2272,12 @@ class VpnBackend:
                 return state
 
         archived = self.read_state()
+        lost_previous = None
         if archived.get("running") and self.running_pid() is None:
+            # The dead tunnel left the service on our in-tunnel resolver; the
+            # resolvers it saved are what a later stop must restore, whether
+            # or not a kill switch rides along (see the carry-over below).
+            lost_previous = archived.get("dns_previous")
             # OpenVPN died without a stop being recorded (crash, power loss):
             # record the loss first, so an anchor it left loaded is carried
             # into this attempt as kept (widened, then narrowed) instead of
@@ -2392,6 +2417,15 @@ class VpnBackend:
             extra["rotation_relays"] = list(rotation_relays)
         if self.provider == "all":
             extra["rotation_providers"] = list(rotation_providers)
+        # A tunnel that died without ``stop()`` left the service on our
+        # in-tunnel resolver, so capturing again would record that as the
+        # original.  Carry the first capture over, as the already-running
+        # branch does, so the next stop restores the user's own resolvers.
+        leftover_previous = self.read_state().get("dns_previous")
+        if leftover_previous is None:
+            leftover_previous = lost_previous
+        if leftover_previous is not None:
+            extra["dns_previous"] = leftover_previous
 
         # Only the passwordless helper may walk several provider batches; an
         # interactive admin prompt per attempt would be unbearable.
@@ -2434,8 +2468,7 @@ class VpnBackend:
         refreshed rather than re-captured and a failure leaves it armed.
         """
         self.ensure_state_dir()
-        live = self._runner is osascript_runner
-        kept = self._kept_protection(self.read_state()) if (live and self.killswitch) else {}
+        kept = self._kept_protection(self.read_state()) if self.killswitch else {}
         self.build_profile(chosen, self.profile_file, allow_cert_filter=True)
         usable = self.usable_candidates
         skipped = self.skipped_candidates
@@ -2588,7 +2621,7 @@ class VpnBackend:
         bad_list = list(self.read_state().get("bad_servers") or [])
         if result.get("egress") != EGRESS_US and endpoints:
             return self._rollback(
-                result, self._egress_reason(result), keep_firewall=bool(kept)
+                result, self._egress_reason(result), keep_firewall=self._keep_firewall(result)
             )
         if result.get("egress") == EGRESS_US and bad_list:
             result["bad_servers"] = bad_list
@@ -2602,8 +2635,10 @@ class VpnBackend:
             except VpnBackendError as exc:
                 # The relay's tunnel came up and its exit was already verified,
                 # so a local step failing says nothing about the relay.
+                # ``result`` says what is in force now: a kept anchor the
+                # failure left loaded (or pending), or nothing at all.
                 return self._rollback(
-                    result, str(exc), demote=False, keep_firewall=bool(kept)
+                    result, str(exc), demote=False, keep_firewall=self._keep_firewall(result)
                 )
             self._open_session(result)
 
@@ -2741,7 +2776,14 @@ class VpnBackend:
         for key in ("session_id", "session_started_at"):
             result.pop(key, None)
         result.update(
-            {"running": False, "started": False, "pid": None, "error": reason}
+            {
+                "running": False,
+                "started": False,
+                "pid": None,
+                "error": reason,
+                "stop_reason": "rollback",
+                "stopped_at": time.time(),
+            }
         )
         if keep_firewall:
             # The anchor and the in-tunnel resolvers are still in force, so
@@ -3316,6 +3358,11 @@ class VpnBackend:
             "session_started_at": session_started_at,
             "uptime_s": uptime_s,
             "session_id": str(archived.get("session_id") or "") if pid is not None else "",
+            # Written only by a deliberate stop (``_record_stop``); a start
+            # replaces the whole state, so a tunnel that died on its own is
+            # down with no reason.  That is how a client tells the two apart.
+            "stop_reason": str(archived.get("stop_reason") or "") if pid is None else "",
+            "stopped_at": archived.get("stopped_at") if pid is None else None,
             "helper_installed": self._helper_active(),
             "profile": str(self.profile_file),
             "pid_file": str(self.pid_file),

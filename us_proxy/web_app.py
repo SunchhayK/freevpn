@@ -55,28 +55,11 @@ _LOOPBACK_ADDRS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
 _PRIVATE_HOST_SUFFIXES = (".local", ".lan", ".home.arpa", ".internal", ".ts.net", ".localhost")
 _HOST_HELP = "set FREEVPN_PUBLIC_URL or FREEVPN_ALLOWED_HOSTS to the name this gateway is reached by"
 
-#: GET endpoints a download ticket may unlock (phones fetch these by plain
-#: navigation or QR scan, so they cannot send a Bearer header).
-_TICKET_PATHS = frozenset(
-    {
-        "/api/ovpn/profile",
-        "/api/wireguard/config",
-        "/api/devices/config",
-        "/api/relay/apple.mobileconfig",
-        "/api/tunnel/singbox.json",
-        "/api/tunnel/sub",
-    }
-)
-#: Ticket paths whose JSON variant must not be ticketed (``download=1`` required).
-_TICKET_DOWNLOAD_ONLY = frozenset({"/api/ovpn/profile", "/api/wireguard/config", "/api/devices/config"})
-TICKET_TTL = 120.0
-#: A ticket is spent by its first 200 response; phones often fetch a download
-#: twice, so one more use is allowed this many seconds after the first.
-TICKET_GRACE = 10.0
-TICKET_MAX_ACTIVE = 32
-
-WS_MAX_SESSIONS = 128
-WS_MAX_PER_CLIENT = 8  # concurrent /ws splices per client address
+WS_MAX_SESSIONS = 256
+# Concurrent /ws splices per client address.  A phone without mux opens one
+# WebSocket per TCP flow (a browser alone keeps a dozen), so this bounds abuse
+# without throttling one busy phone.
+WS_MAX_PER_CLIENT = 64
 WS_IDLE_LIMIT = 300.0  # seconds without traffic before a splice is dropped
 #: Seconds a splice may stay unauthenticated (no VLESS header with our user id from the client).
 WS_AUTH_DEADLINE = 20.0
@@ -158,100 +141,6 @@ def _parse_networks(spec: str) -> List[ipaddress._BaseNetwork]:
         except ValueError:
             print(f"FREEVPN_TRUSTED_PROXIES: ignoring invalid network {item!r}", file=sys.stderr)
     return nets
-
-
-class _DownloadTickets:
-    """Short-lived capabilities for header-less GET downloads.
-
-    ``POST /api/download/ticket`` mints one bound to an exact path and query;
-    the QR / download URL carries it instead of the admin token. A ticket
-    expires after ``ttl`` seconds and is spent by its first 200 response
-    (``consume``), except that one more use is allowed within ``grace``
-    seconds because phones often fetch a download twice. At most
-    ``TICKET_MAX_ACTIVE`` tickets are live, oldest evicted first.
-    """
-
-    def __init__(
-        self, ttl: float = TICKET_TTL, max_active: int = TICKET_MAX_ACTIVE, grace: float = TICKET_GRACE
-    ) -> None:
-        self.ttl = float(ttl)
-        self.grace = float(grace)
-        self.max_active = int(max_active)
-        self._lock = threading.Lock()
-        # ticket -> (bound path?query, expiry, first successful use or 0.0)
-        self._live: Dict[str, Tuple[str, float, float]] = {}
-
-    @staticmethod
-    def canonical(path: str, query: str) -> str:
-        pairs = sorted(
-            (k, v) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True) if k != "ticket"
-        )
-        return path + "?" + urllib.parse.urlencode(pairs)
-
-    @staticmethod
-    def presented(query: str) -> str:
-        ticket = (urllib.parse.parse_qs(query).get("ticket") or [""])[0]
-        return ticket if len(ticket) <= 128 else ""
-
-    def _prune(self, now: float) -> None:
-        for ticket in [
-            t for t, (_bound, exp, used) in self._live.items() if exp <= now or (used and now - used > self.grace)
-        ]:
-            del self._live[ticket]
-
-    def _match(self, presented: str) -> Optional[str]:
-        """The live ticket equal to ``presented``; constant time per live ticket."""
-        raw = presented.encode("utf-8", "surrogateescape")
-        match = None
-        for live in list(self._live):
-            if hmac.compare_digest(live.encode("utf-8"), raw):
-                match = live
-        return match
-
-    def mint(self, path: str, query: str) -> str:
-        now = time.monotonic()
-        ticket = secrets.token_urlsafe(24)
-        with self._lock:
-            self._prune(now)
-            while len(self._live) >= self.max_active:
-                oldest = min(self._live, key=lambda t: self._live[t][1])
-                del self._live[oldest]
-            self._live[ticket] = (self.canonical(path, query), now + self.ttl, 0.0)
-        return ticket
-
-    def check(self, path: str, query: str) -> bool:
-        presented = self.presented(query)
-        if not presented:
-            return False
-        with self._lock:
-            self._prune(time.monotonic())
-            match = self._match(presented)
-            if match is None:
-                return False
-            bound = self._live[match][0]
-        return bound == self.canonical(path, query)
-
-    def consume(self, query: str) -> None:
-        """Spend the ticket in ``query`` after a 200: the first use starts the
-        grace clock, the second ends the ticket."""
-        presented = self.presented(query)
-        if not presented:
-            return
-        now = time.monotonic()
-        with self._lock:
-            match = self._match(presented)
-            if match is None:
-                return
-            bound, exp, used = self._live[match]
-            if used:
-                del self._live[match]
-            else:
-                self._live[match] = (bound, exp, now)
-
-    def live_count(self) -> int:
-        with self._lock:
-            self._prune(time.monotonic())
-            return len(self._live)
 
 
 def _origin_netloc(parts: urllib.parse.SplitResult) -> str:
@@ -368,7 +257,6 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         self.allowed_hosts: Set[str] = {_host_name(n) for n in names if _host_name(n)}
         spec = os.environ.get("FREEVPN_TRUSTED_PROXIES", "") if trusted_proxies is None else trusted_proxies
         self.trusted_proxies = _parse_networks(spec)
-        self.tickets = _DownloadTickets()
         self.ws_slots = threading.BoundedSemaphore(WS_MAX_SESSIONS)
         self.ws_per_client = WS_MAX_PER_CLIENT
         self._ws_clients: Dict[str, int] = {}
@@ -1117,7 +1005,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self._send_json(result)
         return True
 
-    #: How this request authenticated: "bearer", "ticket", "open" (no token) or "".
+    #: How this request authenticated: "bearer", "open" (no token) or "".
     auth_via = ""
 
     def _authorized(self) -> bool:
@@ -1130,14 +1018,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             ok = _same_secret(header[7:].strip(), token)
             self.auth_via = "bearer" if ok else ""
             return ok
-        # The admin token never travels in a URL (logs, history, QR photos).
-        # A download ticket from POST /api/download/ticket may stand in, for
-        # the GET download endpoints only.
-        if self.command == "GET":
-            parsed = urllib.parse.urlparse(self.path)
-            if parsed.path in _TICKET_PATHS and self.server.tickets.check(parsed.path, parsed.query):
-                self.auth_via = "ticket"
-                return True
+        # The admin token never travels in a URL (logs, history, QR photos):
+        # phones download profiles with the per-install profile key instead.
         self.auth_via = ""
         return False
 
@@ -1191,7 +1073,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST,
             )
         else:
-            # Method and path only: the query may carry a profile key or ticket.
+            # Method and path only: the query may carry a profile key.
             path = urllib.parse.urlsplit(self.path).path
             print(f"{SERVICE_NAME}: unhandled error for {self.command} {path}", file=sys.stderr)
             traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
@@ -1203,12 +1085,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         # One handler serves every request on a keep-alive connection: reset.
         self.auth_via = ""
         self.status_sent = 0
-        try:
-            self._do_get()
-        finally:
-            if self.auth_via == "ticket" and self.status_sent == HTTPStatus.OK:
-                # Spent by its first 200 (one more use within TICKET_GRACE).
-                self.server.tickets.consume(urllib.parse.urlsplit(self.path).query)
+        self._do_get()
 
     def _do_get(self) -> None:
         if self._reject_unknown_host():
@@ -1287,7 +1164,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 self._send_exception(exc)
             return
 
-        if not self._authorized():
+        # OpenVPN Connect fetches a scanned .ovpn URL without a Bearer header,
+        # so that one route also takes the profile key instead of the token.
+        ovpn_key_ok = path == "/api/ovpn/profile" and self._profile_key_ok(query)
+        if not (ovpn_key_ok or self._authorized()):
             self._send_json({"ok": False, "error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
             return
 
@@ -1359,37 +1239,16 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             value = (query.get(name) or [""])[0]
             if value:
                 params[name] = value
-        qs = urllib.parse.urlencode(params)
-        if self.server.auth_token and self.auth_via == "bearer":
-            # A short-lived ticket, never the admin token, goes into the QR; and
-            # only for the admin, so a leaked ticket never chains to a fresh one.
-            qs += "&ticket=" + self.server.tickets.mint("/api/ovpn/profile", qs)
+        # The profile key, never FREEVPN_TOKEN: this URL ends up in a QR on screen.
+        if self.server.auth_token:
+            params["key"] = self.server.gateway.profile_key()
         origin = self._tunnel_origin(query) or "http://127.0.0.1:8787"
-        url = f"{origin}/api/ovpn/profile?{qs}"
+        url = f"{origin}/api/ovpn/profile?{urllib.parse.urlencode(params)}"
         try:
             qr_svg = qr.render_svg(qr.encode(url, level="L"), quiet=4)
         except qr.QrError:
             qr_svg = ""
         return {**payload, "download_url": url, "qr_svg": qr_svg}
-
-    def _mint_download_ticket(self, body: Dict[str, Any]) -> Dict[str, Any]:
-        """``POST /api/download/ticket {"path"}``: a URL the PWA can hand to a plain link."""
-        target = body.get("path")
-        if not isinstance(target, str) or not target.startswith("/api/"):
-            raise ValueError("path must be an /api/ download path")
-        parsed = urllib.parse.urlsplit(target)
-        if parsed.scheme or parsed.netloc or parsed.fragment or parsed.path not in _TICKET_PATHS:
-            raise ValueError("path is not a download endpoint")
-        params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
-        if "ticket" in params:
-            raise ValueError("path already carries a ticket")
-        if parsed.path in _TICKET_DOWNLOAD_ONLY and (params.get("download") or [""])[0] not in ("1", "true"):
-            # The JSON variants carry more than the file (e.g. a fresh download
-            # URL): a ticket unlocks the attachment only.
-            raise ValueError("path must request the download (download=1)")
-        ticket = self.server.tickets.mint(parsed.path, parsed.query)
-        url = parsed.path + "?" + (parsed.query + "&" if parsed.query else "") + "ticket=" + ticket
-        return {"ok": True, "url": url, "expires_in": int(self.server.tickets.ttl)}
 
     def _claim_pairing_code(self) -> None:
         """Trade a live one-time pairing code for the gateway token, exactly once."""
@@ -1472,9 +1331,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self._reject_body(str(exc))
             return
         try:
-            if path == "/api/download/ticket":
-                self._send_json(self._mint_download_ticket(body))
-            elif path == "/api/token/rotate":
+            if path == "/api/token/rotate":
                 # The new token is returned exactly once; every other paired
                 # device is logged out and must pair again.
                 self._send_json({"ok": True, "token": self.server.rotate_token()})

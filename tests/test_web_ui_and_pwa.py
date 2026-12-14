@@ -339,6 +339,62 @@ class TestIndexIntegrity(unittest.TestCase):
         self.assertIn('[data-theme="light"]', css)
         self.assertEqual(css.count("{"), css.count("}"), "unbalanced braces in style.css")
 
+    def test_token_dialog_explains_pairing_in_every_language(self):
+        html = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        dialog = html[html.index('id="tokenModal"'):html.index("</form>", html.index('id="tokenModal"'))]
+        self.assertIn('data-i18n="token.hint"', dialog)
+        self.assertIn('data-i18n="token.noToken"', dialog)
+        src = (STATIC / "i18n.js").read_text(encoding="utf-8")
+        locales = re.findall(r"^    (\w+): \{$", src, re.M)
+        self.assertEqual(locales[0], "en")
+        self.assertGreaterEqual(len(locales), 4)
+        for i, code in enumerate(locales):
+            end = src.index(f"    {locales[i + 1]}: {{") if i + 1 < len(locales) else src.index("const HTML_LANG")
+            block = src[src.index(f"    {code}: {{"):end]
+            for key in ("token.hint", "token.noToken"):
+                with self.subTest(lang=code, key=key):
+                    self.assertIn(f'"{key}":', block)
+
+    def test_downloads_never_put_the_token_in_a_url(self):
+        app_js = (WEB_UI / "app.js").read_text(encoding="utf-8")
+        sheets_js = (STATIC / "sheets.js").read_text(encoding="utf-8")
+        for name, js in (("app.js", app_js), ("sheets.js", sheets_js)):
+            with self.subTest(js=name):
+                self.assertNotIn("withToken", js)
+                self.assertNotRegex(js, r'["\'`&?]token=')
+        self.assertIn('headers.Authorization = "Bearer " + state.token', app_js)
+        self.assertIn("URL.createObjectURL(await res.blob())", app_js)
+        self.assertIn('bindDownload($("downloadConfBtn"), "/api/wireguard/config?download=1"', app_js)
+        self.assertIn('bindDownload($("downloadOvpnBtn"), dl,', app_js)
+        self.assertIn('A.bindDownload(dl, "/api/devices/config?download=1&id="', sheets_js)
+
+    def test_download_buttons_cannot_navigate_to_the_api_before_binding(self):
+        html = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn('href="/api/', html)
+        for btn in ("downloadConfBtn", "downloadOvpnBtn"):
+            with self.subTest(btn=btn):
+                self.assertRegex(html, rf'id="{btn}" href="#"')
+
+    def test_wireguard_download_error_keeps_the_qr(self):
+        app_js = (WEB_UI / "app.js").read_text(encoding="utf-8")
+        start = app_js.index("async function loadWireGuardConfig")
+        body = app_js[start:app_js.index("\n  }\n", start)]
+        bind = body[body.index('bindDownload($("downloadConfBtn")'):body.index("const presets")]
+        self.assertNotIn("qrBox", bind)
+        self.assertIn("dlError.textContent = msg", bind)
+        self.assertIn('const dlError = $("wgDownloadError");', body)
+        html = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="wgDownloadError" role="alert" hidden', html)
+
+    def test_service_worker_cache_matches_asset_version(self):
+        sw = (STATIC / "sw.js").read_text(encoding="utf-8")
+        cache = re.search(r'const CACHE = "freevpn-shell-v([\d.]+)";', sw)
+        self.assertIsNotNone(cache)
+        for page in ("index.html", "install.html"):
+            versions = set(re.findall(r"\?v=([\d.]+)", (WEB_UI / page).read_text(encoding="utf-8")))
+            with self.subTest(page=page):
+                self.assertEqual(versions, {cache.group(1)})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -157,7 +157,7 @@ Helper `v5` validates usernames, confines state directories inside `~/.us-proxy`
 
 Built with Swift 6 and SwiftUI (`macos/`), wrapping the `--json` CLI:
 
-- A focused popover: one status card (Protected / Not protected / Switching / No internet, exit location and provider, kill switch state) with a single full-width button that names its target ("Connect to 🇺🇸 United States", Disconnect, Cancel while connecting, Stop Reconnecting), a switch-server button and a ↓/↑/IP line while connected, then a searchable, latency-sorted location list with a "Provider: Any" menu, favorites and per-country provider/server details. Speed test, refresh, history, settings, One-Click Connect, session time, version (`FreeVPN v3.5.0`, `Helper v5`) and Quit live in the **⋯** menu.
+- A focused popover: one status card (Protected / Not protected / Switching / No internet, exit location and provider, kill switch state) with a single full-width button that names its target ("Connect to 🇺🇸 United States", Disconnect, Cancel while connecting, Stop Reconnecting), a switch-server button and a ↓/↑/IP line while connected, then a searchable, latency-sorted location list with a "Provider: Any" menu, favorites and per-country provider/server details. Speed test, refresh, history, settings, One-Click Connect, session time, version (`FreeVPN v3.6.0`, `Helper v5`) and Quit live in the **⋯** menu.
 - Menu bar live status modes (icon, country code, and optional real-time down/up speed).
 - **Preferences window** with five tabs: **General** (Launch at Login, default country/provider, menu bar display, About), **Connection** (macOS notifications, auto-reconnect with exponential backoff on drops or network recovery via `NWPathMonitor`), **Shortcut** (custom global hotkey recorder), **History** (session log and totals), and **Diagnostics** (live `us-proxy doctor --json` checks).
 
@@ -188,7 +188,7 @@ The gateway can also be an exit itself. Pick the home server's own country (for 
 
 ### Phone setup in 2 taps
 
-1. **Pair without typing.** Open the PWA on a computer and tap **Set up phone** to get a one-time QR code, or run `./us-proxy gateway-admin pair --origin https://vpn.example.com`. Scan it with the phone camera. The link (`/setup?pair=CODE`) unlocks the PWA on the phone, so nobody types `FREEVPN_TOKEN`. Codes are random, single-use, and expire after 5 minutes by default (30 to 1800 seconds).
+1. **Pair without typing.** Open the PWA on a computer and tap **Set up phone** to get a one-time QR code, or run `./us-proxy gateway-admin pair --origin https://vpn.example.com`. Scan it with the phone camera. The link (`/setup?pair=CODE`) unlocks the PWA on the phone, so nobody types `FREEVPN_TOKEN`. Codes are random, single-use, and expire after 5 minutes by default (30 to 1800 seconds). A paired phone holds the full `FREEVPN_TOKEN`, not a per-phone key, so cutting off one phone means changing `FREEVPN_TOKEN` and pairing every device again.
 2. **Install and import.** The setup sheet detects iPhone or Android and shows one store link (Hiddify) and one **1-Tap Import into Hiddify** button. Streisand, sing-box and v2rayNG are one chip away. A live banner turns green when the phone connects.
 3. **Auto-connect on phone arrival.** When a phone turns on its Quick Tunnel while the gateway VPN is idle, the gateway starts the VPN in the last-used country. It does not do this within 60 seconds of an explicit Disconnect, or for 30 minutes if a phone was connected when you disconnected. Turn it off under **Settings → Schedule → Auto-connect VPN when phone connects**, or run `gateway-admin schedule set --phone-auto-connect off`.
 
@@ -219,7 +219,7 @@ On an iPhone, Phone Setup then leads with **Install FreeVPN Profile (No App)**, 
   - **Devices:** Add, rename, inspect handshake/traffic, download `.conf`/QR, or revoke WireGuard peers.
   - **History & Usage:** Today/month totals, 30-day usage bar chart, and session log.
   - **Diagnostics:** Gateway health checks and live IPv4/IPv6/DNS/WebRTC leak tests.
-  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, phone auto-connect, quiet hours, 1-tap phone shortcuts (signed with a per-install nonce so only your own shortcuts run unasked), gateway access (rotate the admin token, forget this gateway), version badge (`v3.5.0` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
+  - **Settings:** Theme, language, auto-rotate interval, auto-connect on startup, phone auto-connect, quiet hours, 1-tap phone shortcuts (signed with a per-install nonce so only your own shortcuts run unasked), gateway access (rotate the admin token, forget this gateway), version badge (`v3.6.0` in bottom bar and Settings), and keyboard shortcuts (`c`, `r`, `/`, `?`, `Esc`).
 
 ### Gateway environment variables
 
@@ -280,7 +280,7 @@ export FREEVPN_TOKEN=your-secret-token            # or: --token-file ~/.freevpn-
 
 ### Gateway HTTP API
 
-All `/api/*` endpoints (except `/api/pair/claim`, where failed attempts are rate limited per client, and the loopback-only `/api/relay/event`) and `/metrics` require `Authorization: Bearer <FREEVPN_TOKEN>`. The token is never accepted in a query string; `.conf`/`.ovpn`/profile downloads that need a plain URL (QR codes, phone imports) use a short-lived ticket minted by `POST /api/download/ticket {"path": ...}` (2 minutes, single use with a 10-second grace for a phone's double fetch, bound to that path, download variants only). `POST /api/token/rotate` replaces the generated token (`/data/web_token`) and returns the new one once; every other paired device must pair again. `POST` requests must carry `Content-Type: application/json`, and a mismatching `Origin` header is refused. `/healthz` is always unauthenticated and reports only `ok` and `service`. `/ws` sessions count as a phone only once sing-box has answered the VLESS header; an upgrade that never authenticates is dropped after 20 seconds, and each client address may hold at most 8 concurrent sessions (128 overall).
+All `/api/*` endpoints (except `/api/pair/claim`, where failed attempts are rate limited per client, and the loopback-only `/api/relay/event`) and `/metrics` require `Authorization: Bearer <FREEVPN_TOKEN>`. The token is never accepted in a query string: the PWA downloads profiles with the bearer header and saves the file itself, and the `.ovpn` QR for a phone carries the per-install profile key (`?key=`), which opens the profile routes only. `POST /api/token/rotate` replaces the generated token (`/data/web_token`) and returns the new one once; every other paired device must pair again. `POST` requests must carry `Content-Type: application/json`, and a mismatching `Origin` header is refused. `/healthz` is always unauthenticated and reports only `ok` and `service`. `/ws` sessions count as a phone only once sing-box has answered the VLESS header; an upgrade that never authenticates is dropped after 20 seconds, and each client address may hold at most 64 concurrent sessions (256 overall).
 
 | Endpoint | Methods | Purpose |
 | --- | --- | --- |
@@ -291,7 +291,6 @@ All `/api/*` endpoints (except `/api/pair/claim`, where failed attempts are rate
 | `/setup` | `GET` | PWA opened straight into Phone Setup (`?pair=CODE` claims a pairing code) |
 | `/api/pair` | `POST` | Mint a one-time pairing code, `pair_url` and QR |
 | `/api/pair/claim` | `POST` | **Unauthenticated:** trade a live pairing code for the gateway token, once |
-| `/api/download/ticket` | `POST` | Mint a 2-minute single-use download ticket for one `download=1` path |
 | `/api/token/rotate` | `POST` | Replace the generated admin token; returns the new token once (PWA: Settings → Gateway access) |
 | `/api/phone/prepare` | `POST` | Quick Tunnel import data; starts the VPN in the background if it is idle |
 | `/api/relay/config` | `GET` | Apple Network Relay state, relay URL and profile download link |

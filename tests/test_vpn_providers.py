@@ -985,19 +985,54 @@ class TestVpnJsonCli(unittest.TestCase):
         self.assertFalse(fail_data["running"])
         self.assertIn("auth failed", fail_data["error"])
 
+    def test_vpn_stop_json_failure_keeps_the_stop_fields(self):
+        backend = mock.Mock()
+        backend.stop.side_effect = vpn_backend.VpnBackendError("prompt cancelled")
+        backend.read_state.return_value = {"firewall": True}
+        with mock.patch.object(cli.sys, "platform", "darwin"):
+            with mock.patch.object(cli, "VpnBackend", return_value=backend):
+                with redirect_stdout(io.StringIO()) as out:
+                    code = cli.main(["vpn", "stop", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            json.loads(out.getvalue()),
+            {
+                "ok": False,
+                "stopped": False,
+                "was_running": False,
+                "firewall": True,
+                "stop_reason": "",
+                "stopped_at": None,
+                "error": "prompt cancelled",
+            },
+        )
+
     def test_vpn_stop_rotate_and_speedtest_json(self):
         backend = mock.Mock()
         backend.stop.return_value = True
-        backend.read_state.return_value = {"firewall": False}
+        backend.read_state.return_value = {
+            "firewall": False,
+            "stop_reason": "stopped",
+            "stopped_at": 1_700_000_000.5,
+        }
         with mock.patch.object(cli.sys, "platform", "darwin"):
             with mock.patch.object(cli, "VpnBackend", return_value=backend):
                 with redirect_stdout(io.StringIO()) as out:
                     code = cli.main(["vpn", "stop", "--json"])
         self.assertEqual(code, 0)
         stop_data = json.loads(out.getvalue())
+        # Same stop fields as ``vpn status --json``, read after the stop.
         self.assertEqual(
             stop_data,
-            {"ok": True, "stopped": True, "was_running": True, "firewall": False, "error": None},
+            {
+                "ok": True,
+                "stopped": True,
+                "was_running": True,
+                "firewall": False,
+                "stop_reason": "stopped",
+                "stopped_at": 1_700_000_000.5,
+                "error": None,
+            },
         )
 
         backend.rotate.return_value = {

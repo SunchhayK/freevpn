@@ -11,7 +11,9 @@ public struct NotificationContent: Equatable, Sendable {
         self.body = body
     }
 
-    public static func make(for event: ConnectionEvent) -> NotificationContent {
+    /// `killSwitchBlocking`: the tunnel is down and the firewall still blocks
+    /// traffic, so the user is offline until they act.
+    public static func make(for event: ConnectionEvent, killSwitchBlocking: Bool = false) -> NotificationContent {
         switch event {
         case .connected(let snap, let reconnected):
             let flag = FlagHelper.flag(for: snap.countryCode)
@@ -33,6 +35,11 @@ public struct NotificationContent: Equatable, Sendable {
             return NotificationContent(
                 title: "\(FlagHelper.flag(for: to.countryCode)) New relay in \(to.countryLabel)",
                 body: detailLine(to, ipPrefix: "New egress IP")
+            )
+        case .reconnectFailed(let snap, let attempts) where killSwitchBlocking:
+            return NotificationContent(
+                title: "Internet blocked by the kill switch",
+                body: "Could not reconnect to \(snap.countryLabel) after \(attempts) attempts. Open FreeVPN to pick another country or restore your network."
             )
         case .reconnectFailed(let snap, let attempts):
             return NotificationContent(
@@ -72,6 +79,13 @@ public final class NoopConnectionNotifier: ConnectionNotifying {
 /// Delivers events through `UNUserNotificationCenter`.
 @MainActor
 public final class UserNotificationNotifier: ConnectionNotifying {
+    /// Runs when the user clicks a notification. The app entry point owns the
+    /// menu bar item, so it injects how to open the popover.
+    public static var onOpen: (@MainActor () -> Void)?
+    /// Read as each notification is built: true while the tunnel is down and
+    /// the kill switch blocks traffic.
+    public static var killSwitchBlocking: (@MainActor () -> Bool)?
+
     private var requestedAuthorization = false
     private let presenter = ForegroundPresenter()
 
@@ -93,7 +107,7 @@ public final class UserNotificationNotifier: ConnectionNotifying {
     public func post(_ event: ConnectionEvent) {
         guard Self.isSupported else { return }
         requestAuthorizationIfNeeded()
-        let content = NotificationContent.make(for: event)
+        let content = NotificationContent.make(for: event, killSwitchBlocking: Self.killSwitchBlocking?() ?? false)
         let note = UNMutableNotificationContent()
         note.title = content.title
         note.body = content.body
@@ -109,12 +123,23 @@ public final class UserNotificationNotifier: ConnectionNotifying {
     }
 }
 
-/// Shows banners even while the menu bar popover is the active window.
+/// Shows banners even while the menu bar popover is the active window, and
+/// opens the popover when a notification is clicked.
 private final class ForegroundPresenter: NSObject, UNUserNotificationCenterDelegate, Sendable {
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
         [.banner, .sound]
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier else { return }
+        await MainActor.run {
+            UserNotificationNotifier.onOpen?()
+        }
     }
 }

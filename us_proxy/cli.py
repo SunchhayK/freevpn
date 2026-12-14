@@ -1136,6 +1136,8 @@ def _vpn_status_payload(
         "bytes_in": int(data.get("bytes_in") or 0),
         "bytes_out": int(data.get("bytes_out") or 0),
         "helper_installed": bool(data.get("helper_installed", False)),
+        "stop_reason": str(data.get("stop_reason") or ""),
+        "stopped_at": data.get("stopped_at"),
         "servers": [
             {
                 "ip": str(ep.get("ip") or ""),
@@ -1146,7 +1148,11 @@ def _vpn_status_payload(
             for ep in (data.get("servers") or [])
             if isinstance(ep, dict)
         ],
-        "error": data.get("error") or data.get("warning") or None,
+        # ``error`` carries real failures only; a note such as skipped
+        # candidates rides in ``warning`` next to a tunnel that is fine.
+        "error": data.get("error") or None,
+        "error_code": data.get("error_code") or None,
+        "warning": data.get("warning") or None,
     }
     payload.update(location_fields(payload))
     if include_start_flags:
@@ -1635,6 +1641,23 @@ def _require_macos(action: str, *, json_mode: bool = False) -> bool:
     return False
 
 
+def _vpn_start_ok(result: Dict[str, Any]) -> bool:
+    """Whether a start/rotate got the tunnel it asked for.
+
+    Decided by the tunnel alone: a skipped-candidate ``warning`` next to a
+    verified tunnel is not a failure, while a start refused because another
+    country's tunnel is up (``error_code``) is one even though a tunnel runs.
+    """
+    return (
+        bool(result.get("running"))
+        and not result.get("error_code")
+        and (
+            bool(result.get("already_running"))
+            or result.get("egress") == EGRESS_US
+        )
+    )
+
+
 def _cmd_vpn_start(args: argparse.Namespace) -> int:
     json_mode = bool(getattr(args, "json", False))
     if not _require_macos("vpn start", json_mode=json_mode):
@@ -1718,14 +1741,7 @@ def _cmd_vpn_start(args: argparse.Namespace) -> int:
         return 1
 
     if json_mode:
-        ok = (
-            bool(result.get("running"))
-            and (
-                bool(result.get("already_running"))
-                or result.get("egress") == EGRESS_US
-            )
-            and not result.get("warning")
-        )
+        ok = _vpn_start_ok(result)
         _print_json(
             _vpn_status_payload(
                 result, country, ok=ok, include_start_flags=True
@@ -1745,12 +1761,15 @@ def _cmd_vpn_stop(args: argparse.Namespace) -> int:
         was_running = backend.stop()
     except VpnBackendError as exc:
         if json_mode:
+            state = backend.read_state()
             _print_json(
                 {
                     "ok": False,
                     "stopped": False,
                     "was_running": False,
-                    "firewall": bool(backend.read_state().get("firewall", False)),
+                    "firewall": bool(state.get("firewall", False)),
+                    "stop_reason": str(state.get("stop_reason") or ""),
+                    "stopped_at": state.get("stopped_at"),
                     "error": str(exc),
                 }
             )
@@ -1758,13 +1777,15 @@ def _cmd_vpn_stop(args: argparse.Namespace) -> int:
             print(f"Could not stop the tunnel: {exc}", file=sys.stderr)
         return 1
     if json_mode:
-        fw = bool(backend.read_state().get("firewall", False))
+        state = backend.read_state()
         _print_json(
             {
                 "ok": True,
                 "stopped": True,
                 "was_running": bool(was_running),
-                "firewall": fw,
+                "firewall": bool(state.get("firewall", False)),
+                "stop_reason": str(state.get("stop_reason") or ""),
+                "stopped_at": state.get("stopped_at"),
                 "error": None,
             }
         )
@@ -1935,14 +1956,7 @@ def _cmd_vpn_rotate(args: argparse.Namespace) -> int:
         return 1
 
     if json_mode:
-        ok = (
-            bool(result.get("running"))
-            and (
-                bool(result.get("already_running"))
-                or result.get("egress") == EGRESS_US
-            )
-            and not result.get("warning")
-        )
+        ok = _vpn_start_ok(result)
         _print_json(
             _vpn_status_payload(
                 result, country, ok=ok, include_start_flags=True

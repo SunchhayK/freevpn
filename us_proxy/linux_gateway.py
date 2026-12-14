@@ -2009,6 +2009,9 @@ class LinuxVpnGateway:
     def tunnel_uuid(self) -> str:
         """The VLESS user id sing-box accepts; the web app checks it on /ws."""
         return self._ensure_tunnel_secrets()[0]
+    def profile_key(self) -> str:
+        """The key phone apps put in profile URLs (``?key=``) instead of the token."""
+        return self._ensure_tunnel_secrets()[1]
 
     def verify_profile_key(self, candidate: str) -> bool:
         _uuid, key = self._ensure_tunnel_secrets()

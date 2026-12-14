@@ -18,16 +18,19 @@ public struct DoctorCheck: Codable, Identifiable, Equatable, Sendable {
     public let label: String
     public let status: Status
     public let detail: String
+    /// What to do about it, when the CLI has a suggestion (often a command to run).
+    public let hint: String
 
-    public init(id: String, label: String, status: Status, detail: String = "") {
+    public init(id: String, label: String, status: Status, detail: String = "", hint: String = "") {
         self.id = id
         self.label = label
         self.status = status
         self.detail = detail
+        self.hint = hint
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, label, status, detail
+        case id, label, status, detail, hint
     }
 
     public init(from decoder: Decoder) throws {
@@ -36,10 +39,11 @@ public struct DoctorCheck: Codable, Identifiable, Equatable, Sendable {
         label = try container.decodeIfPresent(String.self, forKey: .label) ?? id
         status = try container.decodeIfPresent(Status.self, forKey: .status) ?? .unknown
         detail = try container.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        hint = try container.decodeIfPresent(String.self, forKey: .hint) ?? ""
     }
 }
 
-/// `us-proxy doctor --json`: `{ok, checks: [{id, label, status, detail}]}`.
+/// `us-proxy doctor --json`: `{ok, checks: [{id, label, status, detail, hint}]}`.
 public struct DoctorReport: Codable, Equatable, Sendable {
     public let ok: Bool
     public let checks: [DoctorCheck]
@@ -65,13 +69,15 @@ public struct DoctorReport: Codable, Equatable, Sendable {
 }
 
 /// Runs the doctor command for the Diagnostics tab. `.unavailable` means the
-/// CLI does not support it (older build) and the tab should hide itself.
+/// CLI has no doctor command (older build) and the tab should hide itself;
+/// any other error is `.failed`, shown in the tab with a way to run again.
 @MainActor
 public final class DiagnosticsModel: ObservableObject {
     public enum State: Equatable {
         case idle
         case loading
         case loaded(DoctorReport)
+        case failed(String)
         case unavailable(String)
     }
 
@@ -93,6 +99,15 @@ public final class DiagnosticsModel: ObservableObject {
         state == .loading
     }
 
+    /// True only when argparse rejected `doctor` as an unknown command:
+    /// "us-proxy: error: argument <command>: invalid choice: 'doctor' (choose from ...)".
+    /// A missing CLI, a crash or bad JSON is a problem the tab should show.
+    public nonisolated static func isUnsupportedCommand(_ error: Error) -> Bool {
+        guard case CLIError.nonZeroExit(_, let message) = error else { return false }
+        let text = message.lowercased()
+        return text.contains("invalid choice") && text.contains("'doctor'")
+    }
+
     public func run() async {
         guard state != .loading else { return }
         let previous = state
@@ -102,11 +117,13 @@ public final class DiagnosticsModel: ObservableObject {
             state = .loaded(report)
             lastRun = Date()
         } catch {
-            // Keep an earlier good report if a re-run fails transiently.
-            if case .loaded = previous {
+            if Self.isUnsupportedCommand(error) {
+                state = .unavailable(error.localizedDescription)
+            } else if case .loaded = previous {
+                // Keep an earlier good report if a re-run fails transiently.
                 state = previous
             } else {
-                state = .unavailable(error.localizedDescription)
+                state = .failed(error.localizedDescription)
             }
         }
     }
