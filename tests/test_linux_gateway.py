@@ -1751,3 +1751,25 @@ class TestHomeServerExit(unittest.TestCase):
         with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
             res = gw.prepare_phone("https://vpn.example.com", connect=True)
         self.assertEqual(res["vpn"], "running")
+
+    def test_home_exit_surfaces_city_location_in_status_listings_and_history(self):
+        gw, _runner, _box = self._home_gateway()
+        with mock.patch.object(vpn_providers, "list_all_countries", return_value=([], {})):
+            countries = gw.list_countries(provider="home")["countries"]
+        self.assertEqual(countries[0]["code"], "KH")
+        self.assertEqual(countries[0]["cities"], ["Phnom Penh"])
+        self.assertEqual(countries[0]["provider_details"][0]["cities"], ["Phnom Penh"])
+
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})):
+            servers = gw.list_servers(country="KH", provider="home")
+        self.assertEqual(servers["cities"], ["Phnom Penh"])
+        self.assertEqual(servers["servers"][0]["location"], "Phnom Penh")
+
+        st = self._connect_home(gw, provider="home")
+        self.assertEqual(st["city"], "Phnom Penh")
+        self.assertEqual(st["location"], "Phnom Penh")
+        self.assertEqual(st["location_source"], "egress")
+
+        hist = gw.history(limit=5)["sessions"]
+        self.assertEqual(hist[0]["provider"], "home")
+        self.assertEqual(hist[0]["city"], "Phnom Penh")
