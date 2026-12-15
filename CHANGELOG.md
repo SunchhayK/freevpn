@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.0] - 2026-12-15
+
+### Added
+
+- **Web UI aligned with the redesigned macOS app ([#3](https://github.com/SunchhayK/freevpn/pull/3)).** Adopted the macOS `FreeVPNPalette` dark (`#0D1117`/`#151B24`/`#1D2532`) and light (`#F2F5F9`/`#FFFFFF`/`#ECF0F6`) tokens, `12px`/`8px` geometry, emerald half-shield header, 44px status-ring hero card with full-width Connect/Disconnect + New Server actions, single quiet live-stats row, `InlineAlert` notices, and macOS-style region picker with latency color thresholds.
+- **Disk-backed latency cache & parallel connect primitives ([#2](https://github.com/SunchhayK/freevpn/pull/2), [#6](https://github.com/SunchhayK/freevpn/pull/6)).** Live CLI probes persist to `~/.us-proxy/latency_cache.json` (90s TTL, mode `0600`) so short-lived macOS app calls reuse recent probe results. Added `vpn_providers.resolve_configs_parallel()` and `geo.fast_egress_probe()` (racing `ipinfo.io`, `1.1.1.1`, and `1.0.0.1` over HTTPS).
+
+### Changed
+
+- **Fast connect across Web gateway and macOS app ([#2](https://github.com/SunchhayK/freevpn/pull/2), [#5](https://github.com/SunchhayK/freevpn/pull/5), [#6](https://github.com/SunchhayK/freevpn/pull/6)).**
+  - `fetch_all_servers(country=...)` caps slow straggler providers at 2.5s once another provider answers while stragglers finish refreshing disk cache in the background; `DEFAULT_SWR_FACTOR` increased to `3.0`; Riseup cert+CA, CoopVPN service+gateways, and multi-remote lazy `.ovpn` configs fetch in parallel.
+  - Linux gateway firewall refreshes dropped from ~37 sequential `iptables`/`ip6tables` subprocesses to 4 commands (`iptables -S`, atomic `iptables-restore --noflush`, `ip6tables -S`, `ip6tables-restore --noflush`), preserving `FREEVPN_HOME_ACCT` counters.
+  - Both backends moved relay city lookups off the connect critical path, tightened OpenVPN `connect-timeout` to `5s`, poll tunnel/route readiness at `0.15s`, wait for the tunnel redirect route before firing the first egress check, and cap multi-batch Auto timeouts at `18s`. macOS probes in-tunnel DNS resolvers in parallel and bumps One-Click helper to `v6`.
+
+### Fixed
+
+- **Slow disconnects in both Web gateway and macOS app ([#1](https://github.com/SunchhayK/freevpn/pull/1), [#4](https://github.com/SunchhayK/freevpn/pull/4)).**
+  - Web gateway disconnects cancel any in-flight connect/rotate/watchdog via generation check before acquiring `_op_lock` (giving up lock wait after 2s), stop OpenVPN outside `_lock` (50ms polls, 1.5s `SIGKILL`), skip duplicate firewall refreshes, skip spawning `tailscale status` when Tailscale is disabled, and add `AbortController` timeouts + faster initial disconnect polling in the browser.
+  - macOS disconnects skip the management socket + 4s respawn sleep when a single privileged batch is needed, check `launchctl print system/com.usproxy.vpn` before respawn polling, poll exits at `0.1s`, combine stop + firewall removal + DNS restore into one helper/admin call, support cooperative connect cancellation via `stop.requested`, and embed the post-stop status snapshot in `vpn stop --json` to eliminate a second Python spawn.
+- **Phone network interference after web VPN disconnect & iOS "Unknown server error" on Apple Network Relay ([#1](https://github.com/SunchhayK/freevpn/pull/1)).**
+  - `freevpn-relay` tracks active upstream tunnels and closes/resets them immediately on `SIGHUP` (sent by the gateway whenever `tun0` drops or changes), and the gateway closes active `/ws` splices on route changes so phones no longer hang up to 10 minutes on stale `tun0` sockets.
+  - `freevpn-relay` emits RFC 9209 `Proxy-Status` headers on all `CONNECT` errors and returns `502` (`destination_ip_unroutable`) instead of `403` for IPv6-only targets, preventing iOS from reporting destination/teardown errors as "Unknown server error".
+  - Apple `.mobileconfig` enables `AllowDNSFailover` (iOS/macOS 26+) and excludes `lan`, `home.arpa`, `internal`, `localdomain`, `captive.apple.com`, and `ts.net`. Web UI now clarifies when a phone is still routing direct through the gateway while the VPN is off.
+
 ## [3.6.1] - 2026-12-14
 
 Found on the first 3.6.0 deployment, which never served: the container restart-looped.
