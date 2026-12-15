@@ -2,7 +2,7 @@
 // "system" follows prefers-color-scheme and updates live when the OS flips.
 (() => {
   const KEY = "freevpn_theme";
-  const COLORS = { dark: "#0b1017", light: "#f4f6fa" };
+  const COLORS = { dark: "#0D1117", light: "#F2F5F9" }; // Mac FreeVPNPalette.windowBackground
   const media = window.matchMedia ? window.matchMedia("(prefers-color-scheme: light)") : null;
 
   function readPref() {
