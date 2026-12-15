@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.1] - 2026-12-16
+
+### Fixed
+
+- **Apple Network Relay no longer silently re-enables VPN or triggers the kill switch after Disconnect ([#8](https://github.com/SunchhayK/freevpn/pull/8)).** Explicit disconnects persist `relay_auto_connect_blocked` in `state.json` (inferred from `user_disconnected: true` on older state files) so passive iOS relay `CONNECT` traffic never auto-reconnects or closes `eth0` passthrough behind the user's back; explicit user connects and Phone Setup clear the block, while Quick Tunnel (`/ws`) auto-connect is unchanged.
+- **No more 2-minute stale gateway-direct banner ([#8](https://github.com/SunchhayK/freevpn/pull/8)).** Added `phone_direct_active` to gateway status using a 15 s traffic window and 3 s post-disconnect flush grace so tunnels closed by Disconnect's `SIGHUP` do not keep the banner visible for 120 s. Tightened the notice and clarified in Phone Setup that Hiddify provides 1-tap disconnect back to the phone's direct network.
+- **Expanded local/captive relay exclusions and relay error logging ([#8](https://github.com/SunchhayK/freevpn/pull/8)).** Added `home`, `corp`, `intranet`, `localnet`, `private`, `connectivitycheck.gstatic.com`, `plex.direct`, `fritz.box`, `router.asus.com`, `tplinkwifi.net`, and `mywifiext.net` to `DEFAULT_EXCLUDED_DOMAINS`. `freevpn-relay` now logs one non-secret line per refused `CONNECT` and per `407` and reduces per-DNS-server dial timeout from 5 s to 3 s.
+
 ## [3.7.0] - 2026-12-15
 
 ### Added
