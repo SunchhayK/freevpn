@@ -125,9 +125,12 @@ def _is_loopback_host(host: str) -> bool:
     if name == "localhost":
         return True
     try:
-        return ipaddress.ip_address(name).is_loopback
+        addr = ipaddress.ip_address(name)
     except ValueError:
         return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
 
 
 def _parse_networks(spec: str) -> List[ipaddress._BaseNetwork]:
@@ -643,10 +646,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             addr = ipaddress.ip_address(text)
         except ValueError:
             return False
-        if addr.is_loopback:
-            return True
         if addr.version == 6 and addr.ipv4_mapped is not None:
             addr = addr.ipv4_mapped
+        if addr.is_loopback:
+            return True
         return any(addr in net for net in self.server.trusted_proxies)
 
     def _attach_client_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
