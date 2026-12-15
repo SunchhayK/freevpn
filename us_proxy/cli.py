@@ -65,6 +65,7 @@ from .vpn_backend import (
     EGRESS_DOWN,
     EGRESS_NOT_US,
     EGRESS_US,
+    LIVE_PROBE_MAX_WAIT,
     VpnBackend,
     VpnBackendError,
     location_fields,
@@ -1028,7 +1029,7 @@ def _cmd_vpn_countries(args: argparse.Namespace) -> int:
         _codes, targets = latency.pick_country_probe_targets(
             all_servers, max_countries=12, max_probes=24
         )
-        probes = latency.probe_servers(targets, max_per_provider=None)
+        probes = _probe_relays(targets, max_per_provider=None)
         countries, provider_errors = list_all_countries(provider=provider, probes=probes)
     else:
         countries, provider_errors = list_all_countries(provider=provider)
@@ -1481,6 +1482,29 @@ def _cmd_vpn_helper_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+#: The real prober, kept to tell a live ``--probe`` from a test that patched
+#: ``latency.probe_server_latency`` (the same idea as ``osascript_runner``).
+_LIVE_PROBER = latency.probe_server_latency
+
+
+def _probe_relays(servers: Any, **kwargs: Any) -> Dict[Any, Any]:
+    """``latency.probe_servers`` for a ``--probe`` listing.
+
+    Every app refresh is a fresh process, so the live path seeds the shared
+    cache from disk (relays measured by the last call inside the cache TTL
+    are not probed again), caps the whole probe at ``LIVE_PROBE_MAX_WAIT``
+    and saves the fresh results.  A patched prober keeps a test off disk.
+    """
+    if latency.probe_server_latency is not _LIVE_PROBER:
+        return latency.probe_servers(servers, **kwargs)
+    latency.load_disk_cache()
+    kwargs.setdefault("cache", latency.DEFAULT_CACHE)
+    kwargs.setdefault("max_wait", LIVE_PROBE_MAX_WAIT)
+    probes = latency.probe_servers(servers, **kwargs)
+    latency.save_disk_cache()
+    return probes
+
+
 def _cmd_vpn_list(args: argparse.Namespace) -> int:
     json_mode = bool(getattr(args, "json", False))
     raw_provider = getattr(args, "provider", None)
@@ -1578,7 +1602,7 @@ def _vpn_list_probed(
         else:
             print(f"Could not load servers: {err_msg}", file=sys.stderr)
         return 1
-    probes = latency.probe_servers(servers)
+    probes = _probe_relays(servers)
     ranked = latency.rank_servers_by_latency(
         servers, probes=probes, provider_explicit=provider is not None
     )

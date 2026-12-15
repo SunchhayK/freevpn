@@ -13,6 +13,7 @@ context, so a transparent or prompt-free path exists for ``status``.
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import ipaddress
 import json
@@ -29,7 +30,7 @@ import types
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 from . import firewall
 from . import geo
@@ -87,6 +88,8 @@ __all__ = [
     "extract_inline_block",
     "sanitize_ovpn_config",
     "osascript_runner",
+    "default_egress_probe",
+    "LIVE_PROBE_MAX_WAIT",
     "direct_connection",
     "openvpn_path",
     "require_openvpn",
@@ -175,6 +178,28 @@ HELPER_READY_TTL = 10.0
 CANCEL_PID_GRACE = 2.0
 #: Relay/exit city lookups never wait longer than this (cached for days after).
 LOCATION_LOOKUP_TIMEOUT = 2.5
+#: A verified exit's city is looked up for at most this long; the connect
+#: has already succeeded, so a slow lookup leaves the city blank instead.
+EXIT_LOCATION_TIMEOUT = 0.6
+#: ``vpn_providers.resolve_configs_parallel``'s error for a relay whose
+#: lazy fetch came back empty (reported as "no OpenVPN config" here).
+_EMPTY_PROFILE_ERROR = "empty OpenVPN profile"
+#: Wall-clock cap on the latency probe in front of a live start or rotate.
+#: Relays still unanswered by then rank as unmeasured, not dead.
+LIVE_PROBE_MAX_WAIT = 1.8
+#: Live starts poll the pid file and the routing table this often at most.
+LIVE_LAUNCH_POLL_INTERVAL = 0.15
+#: Live starts retry the egress check this often at most.
+LIVE_EGRESS_POLL_INTERVAL = 0.25
+#: Budget for the first egress probe of a live start (the HTTPS race).
+LIVE_EGRESS_PROBE_TIMEOUT = 3.0
+#: How long a fresh live start waits for the ``utun`` default route before
+#: the first egress probe, so the probe does not leave through the host's
+#: own interface while OpenVPN is still installing routes.
+TUNNEL_ROUTE_WAIT = 8.0
+#: Auto mode with several provider batches gives each batch at most this
+#: long, so one dead provider cannot spend the whole start timeout.
+PER_BATCH_TIMEOUT = 18.0
 SOCKET_STOP_TIMEOUT = 5.0
 
 #: launchd job that supervises OpenVPN for us (see ``_launch_commands``).
@@ -476,6 +501,16 @@ def _server_location(server: Any, *, network: bool = False) -> Tuple[str, str]:
     return str(getattr(server, "city", "") or ""), str(getattr(server, "region", "") or "")
 
 
+def default_egress_probe() -> geo.GeoInfo:
+    """The live egress check: the first of several HTTPS sources to answer.
+
+    :func:`geo.fast_egress_probe` races Cloudflare's IP-literal trace
+    endpoints against ``ipinfo.io``, so one stalled source does not hold up
+    the verdict.  Bounded by :data:`LIVE_EGRESS_PROBE_TIMEOUT`.
+    """
+    return geo.fast_egress_probe(timeout=LIVE_EGRESS_PROBE_TIMEOUT)
+
+
 def location_fields(data: Dict[str, Any]) -> Dict[str, str]:
     """Formatted ``location``/``server_location`` keys for a state or status dict.
 
@@ -754,7 +789,7 @@ class VpnBackend:
         self._egress_probe = (
             egress_probe
             if egress_probe is not None
-            else (geo.trace_lookup if geo_lookup is None else None)
+            else (default_egress_probe if geo_lookup is None else None)
         )
         self._openvpn = openvpn
         self.country = geo.normalize_country(country)
@@ -1266,6 +1301,49 @@ class VpnBackend:
                 directives.append(line)
         return directives
 
+    @staticmethod
+    def _prefetch_configs(chosen: Sequence[Any]) -> Dict[int, Any]:
+        """Fetch the lazy profiles :meth:`build_profile` is about to need, at once.
+
+        Only the leading candidate's provider can be merged (and a relay that
+        is not ``mergeable`` merges with nothing), so those are the relays
+        whose profiles are fetched: the leading one, plus every mergeable
+        relay of its provider when it is mergeable itself.  A profile already
+        in memory needs no fetch.  Keyed by ``id(server)``; a relay missing
+        from the map is resolved by the merge loop as before.
+        """
+        if not chosen:
+            return {}
+        lead = chosen[0]
+        lead_provider = _server_provider_id(lead)
+        lead_mergeable = bool(getattr(lead, "mergeable", True))
+
+        def _lazy(server: Any) -> bool:
+            return (
+                hasattr(server, "config_ovpn")
+                and not getattr(server, "config_ovpn", "")
+                and callable(getattr(server, "resolve_config", None))
+            )
+
+        wanted = [lead] if _lazy(lead) else []
+        if lead_mergeable:
+            wanted.extend(
+                server
+                for server in chosen[1:]
+                if _lazy(server)
+                and _server_provider_id(server) == lead_provider
+                and bool(getattr(server, "mergeable", True))
+            )
+        if not wanted:
+            return {}
+        if len(wanted) == 1:
+            # One fetch needs no thread pool; the merge loop resolves it.
+            return {}
+        return {
+            id(outcome.server): outcome
+            for outcome in vpn_providers.resolve_configs_parallel(wanted)
+        }
+
     def build_profile(
         self,
         servers: Sequence[Any],
@@ -1302,6 +1380,7 @@ class VpnBackend:
         endpoints: List[Dict[str, Any]] = []
         skipped: List[str] = []
 
+        prefetched = self._prefetch_configs(chosen)
         for server in chosen:
             if usable_primary is not None:
                 if not primary_mergeable:
@@ -1312,8 +1391,19 @@ class VpnBackend:
                     # Skip non-primary providers before resolving lazy configs.
                     continue
 
+            outcome = prefetched.get(id(server))
+            if outcome is not None and outcome.error is not None:
+                if outcome.error == _EMPTY_PROFILE_ERROR:
+                    skipped.append(f"{_server_label(server)}: no OpenVPN config")
+                else:
+                    skipped.append(f"{_server_label(server)}: {outcome.error}")
+                continue
             try:
-                raw_cfg = _server_config(server, resolve=True)
+                raw_cfg = (
+                    outcome.config
+                    if outcome is not None
+                    else _server_config(server, resolve=True)
+                )
             except Exception as exc:
                 skipped.append(f"{_server_label(server)}: {exc}")
                 continue
@@ -1453,7 +1543,8 @@ class VpnBackend:
                 # Keep trying the next remote on AUTH_FAILED/stall instead of
                 # exiting the daemon after the first refusing relay.
                 "auth-retry nointeract",
-                "connect-timeout 10",
+                # A dead relay fails over to the next remote after 5 s.
+                "connect-timeout 5",
                 # One try per relay: AUTH_FAILED must not be retried forever
                 # while the later remotes sit unused.
                 "connect-retry-max 1",
@@ -1557,10 +1648,12 @@ class VpnBackend:
         pid_file = shlex.quote(str(self.pid_file))
         log_file = shlex.quote(str(self.log_file))
         socket_file = shlex.quote(str(self.socket_file))
+        # Up to 5 s, polled every 0.1 s, so the prompt returns as soon as
+        # OpenVPN has written all three.
         script = (
-            "for i in 1 2 3 4 5 6 7 8 9 10; do "
+            "i=0; while [ $i -lt 50 ]; do "
             f"[ -e {pid_file} ] && [ -e {log_file} ] && [ -e {socket_file} ] "
-            "&& break; sleep 0.5; done; "
+            "&& break; sleep 0.1; i=$((i+1)); done; "
             f"{CHOWN} {user} {pid_file} {log_file} {socket_file} 2>/dev/null; "
             f"{CHMOD} 600 {socket_file} 2>/dev/null; exit 0"
         )
@@ -2007,11 +2100,14 @@ class VpnBackend:
             # ``probe`` is three-valued: True answered, False did not, None
             # could not ask (no dig, or a timeout).  The last is not a verdict,
             # so the first such candidate is merely the fallback; the ones that
-            # answered go first.
-            verdicts = [
-                (candidate, system_dns.probe(candidate))
-                for candidate in TUNNEL_DNS_SERVERS
-            ]
+            # answered go first.  The candidates are asked at once (each
+            # ``dig`` may wait seconds), and the verdicts keep the listed order.
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=len(TUNNEL_DNS_SERVERS), thread_name_prefix="us-proxy-dns-probe"
+            ) as pool:
+                verdicts = list(
+                    zip(TUNNEL_DNS_SERVERS, pool.map(system_dns.probe, TUNNEL_DNS_SERVERS))
+                )
             ordered = [c for c, verdict in verdicts if verdict is True]
             unanswered = [c for c, verdict in verdicts if verdict is None]
             if unanswered:
@@ -2247,10 +2343,14 @@ class VpnBackend:
         ``launchctl submit`` job outlives it, and launchd supervises the
         foreground OpenVPN process for us, so ``--daemon`` is not needed.
         """
+        # launchd usually drops the old job before ``remove`` returns; wait
+        # only while it is still listed, at most 0.4 s, before re-submitting.
         remove = [
             "/bin/sh",
             "-c",
-            f"/bin/launchctl remove {LAUNCHD_LABEL} 2>/dev/null; sleep 1; exit 0",
+            f"/bin/launchctl remove {LAUNCHD_LABEL} 2>/dev/null; i=0; "
+            f"while [ $i -lt 4 ] && /bin/launchctl list {LAUNCHD_LABEL} >/dev/null 2>&1; "
+            "do sleep 0.1; i=$((i+1)); done; exit 0",
         ]
         submit = [
             "/bin/launchctl",
@@ -2329,10 +2429,11 @@ class VpnBackend:
                 city, region = info.city, info.region
                 if matched and not city and info.ip:
                     # The trace endpoint names only the country; the location
-                    # cache (or one short lookup) names the exit's city.
+                    # cache (or one lookup capped well under a second, since
+                    # the exit is already verified) names the exit's city.
                     loc = None
                     with contextlib.suppress(Exception):
-                        loc = geo.ip_location(info.ip, timeout=LOCATION_LOOKUP_TIMEOUT)
+                        loc = geo.ip_location(info.ip, timeout=EXIT_LOCATION_TIMEOUT)
                     if loc is not None and (
                         not loc.country_code
                         or loc.country_code.upper() == info.country_code.upper()
@@ -2614,12 +2715,8 @@ class VpnBackend:
                         visited_relays=rotation.get("relays") or [],
                         bad_servers=bad_ips,
                     )
-                probes = latency.probe_servers(
-                    candidates,
-                    max_per_provider=latency.DEFAULT_MAX_PER_PROVIDER,
-                    timeout=latency.DEFAULT_PROBE_TIMEOUT,
-                    bad_servers=bad_ips | set(rotation_relays),
-                    prober=self._prober,
+                probes = self._probe_candidates(
+                    candidates, bad_ips | set(rotation_relays), live=live_path
                 )
                 ranked = latency.rank_servers_by_latency(
                     candidates,
@@ -2692,6 +2789,12 @@ class VpnBackend:
         # Only the passwordless helper may walk several provider batches; an
         # interactive admin prompt per attempt would be unbearable.
         attempts = batches if len(batches) > 1 and self._helper_active() else batches[:1]
+        # Several batches share the start: each gets a capped slice, so a
+        # provider whose relays all stall cannot use up the whole timeout
+        # before the next provider is even tried.
+        batch_timeout = (
+            min(PER_BATCH_TIMEOUT, float(timeout)) if len(attempts) > 1 else timeout
+        )
         result: Dict[str, Any] = {}
         for attempt_no, batch in enumerate(attempts):
             last = attempt_no == len(attempts) - 1
@@ -2701,7 +2804,7 @@ class VpnBackend:
                 raise VpnStartCancelled(START_CANCELLED)
             try:
                 result = self._launch_and_verify(
-                    batch, binary, index, timeout, poll_interval, probes, extra
+                    batch, binary, index, batch_timeout, poll_interval, probes, extra
                 )
             except VpnStartCancelled:
                 raise
@@ -2719,6 +2822,61 @@ class VpnBackend:
                     reason="rollback", keep_firewall=self._keep_firewall(self.read_state())
                 )
         return result
+
+    def _probe_candidates(
+        self, candidates: Sequence[Any], skip: Iterable[str], *, live: bool
+    ) -> Dict[Tuple[str, int, str], latency.ProbeResult]:
+        """Latency-probe ``candidates`` for ranking.
+
+        Each CLI call is a fresh process, so on the live seam the shared
+        cache is seeded from disk first (relays the previous call measured
+        are not probed again), the probe is capped at
+        :data:`LIVE_PROBE_MAX_WAIT` and ends early on a stop request, and
+        the fresh results are written back.  An injected prober (every
+        test) gets none of that: no disk, no shared cache.
+        """
+        if not live:
+            return latency.probe_servers(
+                candidates,
+                max_per_provider=latency.DEFAULT_MAX_PER_PROVIDER,
+                timeout=latency.DEFAULT_PROBE_TIMEOUT,
+                bad_servers=skip,
+                prober=self._prober,
+            )
+        latency.load_disk_cache()
+        with self._stop_event() as cancel:
+            probes = latency.probe_servers(
+                candidates,
+                max_per_provider=latency.DEFAULT_MAX_PER_PROVIDER,
+                timeout=latency.DEFAULT_PROBE_TIMEOUT,
+                bad_servers=skip,
+                cache=latency.DEFAULT_CACHE,
+                prober=self._prober,
+                max_wait=LIVE_PROBE_MAX_WAIT,
+                cancel_event=cancel,
+            )
+        latency.save_disk_cache()
+        return probes
+
+    @contextlib.contextmanager
+    def _stop_event(self, interval: float = 0.1) -> Iterator[threading.Event]:
+        """An event set once :meth:`_stop_requested` turns true (polled)."""
+        event = threading.Event()
+        done = threading.Event()
+
+        def _watch() -> None:
+            while not done.wait(interval):
+                if self._stop_requested():
+                    event.set()
+                    return
+
+        watcher = threading.Thread(target=_watch, name="us-proxy-stop-watch", daemon=True)
+        watcher.start()
+        try:
+            yield event
+        finally:
+            done.set()
+            watcher.join(1.0)
 
     def _launch_and_verify(
         self,
@@ -2802,11 +2960,23 @@ class VpnBackend:
                 ],
                 "starting OpenVPN",
             )
-        # Cached, else one short lookup: the tunnel is not up yet, so this is
-        # the moment to name the relay's city for the connecting screen.
-        server_city, server_region = _server_location(
-            primary, network=self._runner is osascript_runner
-        )
+        # Cache only: an HTTP lookup here would hold up the pid wait.  On the
+        # live seam a miss is looked up in the background while the tunnel
+        # comes up, and used if it has answered by the time the start ends.
+        live = self._runner is osascript_runner
+        server_city, server_region = _server_location(primary, network=False)
+        location_warmer: Optional[threading.Thread] = None
+        if live and not (server_city and server_region):
+            location_warmer = threading.Thread(
+                target=_server_location,
+                args=(primary,),
+                kwargs={"network": True},
+                name="us-proxy-relay-city",
+                daemon=True,
+            )
+            location_warmer.start()
+        launch_poll = min(poll_interval, LIVE_LAUNCH_POLL_INTERVAL) if live else poll_interval
+        egress_poll = min(poll_interval, LIVE_EGRESS_POLL_INTERVAL) if live else poll_interval
         probe = probes.get(latency.server_probe_key(primary)) if probes else None
         measured_rtt: Optional[int] = (
             int(probe.latency_ms)
@@ -2846,7 +3016,7 @@ class VpnBackend:
             result["target_country"] = self.country
 
         deadline = time.monotonic() + max(0.0, timeout)
-        pid = self._wait_for_pid(timeout, poll_interval)
+        pid = self._wait_for_pid(timeout, launch_poll)
         if self._stop_requested():
             return self._cancelled_attempt(result, pid, poll_interval)
         if pid is None:
@@ -2873,7 +3043,7 @@ class VpnBackend:
             # would be blocked, so the anchor follows it before the egress
             # check (one more prompt without the helper, only in that case).
             device = self._wait_for_tunnel_interface(
-                max(0.0, deadline - time.monotonic()), poll_interval
+                max(0.0, deadline - time.monotonic()), launch_poll
             )
             if self._stop_requested():
                 return self._cancelled_attempt(result, pid, poll_interval)
@@ -2885,8 +3055,20 @@ class VpnBackend:
                         result, str(exc), demote=False, keep_firewall=True
                     )
                 result["tunnel_if"] = device
+        elif live:
+            # Until OpenVPN installs the ``0/1`` route the first egress probe
+            # would leave through the host's own interface (a wrong verdict
+            # to retry) or stall on half-built routes.  A brief wait for the
+            # route lets that first probe go through the tunnel.  No route
+            # in time is not fatal: the egress check below decides.
+            self._wait_for_tunnel_interface(
+                min(TUNNEL_ROUTE_WAIT, max(0.0, deadline - time.monotonic())),
+                launch_poll,
+            )
+            if self._stop_requested():
+                return self._cancelled_attempt(result, pid, poll_interval)
         result.update(
-            self._verify_egress(max(0.0, deadline - time.monotonic()), poll_interval)
+            self._verify_egress(max(0.0, deadline - time.monotonic()), egress_poll)
         )
         if self._stop_requested():
             return self._cancelled_attempt(result, pid, poll_interval)
@@ -2924,11 +3106,27 @@ class VpnBackend:
                 return self._rollback(
                     result, str(exc), demote=False, keep_firewall=self._keep_verified_firewall(result)
                 )
+            self._adopt_relay_location(result, primary, location_warmer)
             self._open_session(result)
 
+        self._adopt_relay_location(result, primary, location_warmer)
         result.update(location_fields(result))
         self.write_state(result)
         return result
+
+    @staticmethod
+    def _adopt_relay_location(
+        result: Dict[str, Any], primary: Any, warmer: Optional[threading.Thread]
+    ) -> None:
+        """Fill a blank relay city from the background lookup, once it answered."""
+        if warmer is None or warmer.is_alive():
+            return
+        city = str(getattr(primary, "city", "") or "")
+        region = str(getattr(primary, "region", "") or "")
+        if city and not result.get("server_city"):
+            result["server_city"] = city
+        if region and not result.get("server_region"):
+            result["server_region"] = region
 
     def _mark_cancelled(self, result: Dict[str, Any]) -> Dict[str, Any]:
         result["cancelled"] = True

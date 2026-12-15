@@ -35,9 +35,11 @@ def _load_helper_module(script_text: str):
 class TestRenderedHelperScript(unittest.TestCase):
     def test_python39_ast_and_real_system_python_version_and_rejections(self):
         # v5: --script-security after --config, pushed-option guards re-asserted,
-        # owner-only management socket.  A v4 helper on disk must report a
-        # version mismatch so the user is asked to reinstall.
-        self.assertEqual(privileged_helper.HELPER_VERSION, "5")
+        # owner-only management socket.  v6: ``stop`` restores resolvers in the
+        # same run and ``start`` polls for OpenVPN every 0.05 s.  An older
+        # helper on disk must report a version mismatch so the user is asked
+        # to reinstall.
+        self.assertEqual(privileged_helper.HELPER_VERSION, "6")
         script = privileged_helper.render_helper_script()
         self.assertTrue(script.startswith("#!/usr/bin/python3 -I\n"))
         ast.parse(script)
@@ -469,6 +471,36 @@ class TestRenderedHelperScript(unittest.TestCase):
                                                 auth=False,
                                             )
                                         )
+
+
+class TestHelperStartIsQuick(unittest.TestCase):
+    def test_start_polls_fast_and_bootouts_share_one_short_timeout(self):
+        script = privileged_helper.render_helper_script()
+        ns = _load_helper_module(script)
+        self.assertEqual(ns["START_POLL_INTERVAL"], 0.05)
+        self.assertEqual(ns["BOOTOUT_TIMEOUT"], 1.5)
+        self.assertIn("time.sleep(START_POLL_INTERVAL)", script)
+        self.assertNotIn("time.sleep(0.15)", script)
+
+        seen = []
+
+        def fake_run(argv, *, timeout=15.0):
+            seen.append((list(argv), timeout))
+            if argv[-1].startswith("system/"):
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        ns["_run"] = fake_run
+        # A wedged bootout is abandoned after the short timeout, and the
+        # other domain is still booted out.
+        ns["_bootout_legacy_launchd"](501)
+        self.assertEqual(
+            seen,
+            [
+                (["/bin/launchctl", "bootout", "system/com.usproxy.vpn"], 1.5),
+                (["/bin/launchctl", "bootout", "gui/501/com.usproxy.vpn"], 1.5),
+            ],
+        )
 
 
 class TestHelperManagement(unittest.TestCase):
