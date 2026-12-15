@@ -196,6 +196,13 @@ PHONE_AUTOCONNECT_COOLDOWN = 60.0
 #: A disconnect made while a phone was on the tunnel holds the VPN off for
 #: that phone this long, so a phone waking from sleep does not undo it.
 PHONE_AUTOCONNECT_HOLD = 30 * 60.0
+#: With the VPN off, a phone counts as going out this gateway's eth0 for this
+#: long after its last byte (``phone_direct_active``). Shorter than
+#: TUNNEL_ACTIVITY_WINDOW so the notice clears soon after the phone stops.
+DIRECT_TRAFFIC_WINDOW = 15.0
+#: Bytes counted this soon after a user disconnect are the flush of tunnels
+#: that disconnect closed, not a phone still routing through the gateway.
+DIRECT_TRAFFIC_GRACE = 3.0
 #: One-time pairing codes (``POST /api/pair``): default, min and max lifetime.
 PAIR_TTL_DEFAULT = 300
 PAIR_TTL_MIN = 30
@@ -548,6 +555,9 @@ class LinuxVpnGateway:
         self._tunnel_active_conns = 0
         self._tunnel_total_conns = 0
         self._tunnel_last_activity = 0.0
+        # Last connect or byte through a phone tunnel. Unlike
+        # _tunnel_last_activity, a tunnel closing never moves it.
+        self._tunnel_last_traffic_at = 0.0
         self._tunnel_rx_bytes = 0
         self._tunnel_tx_bytes = 0
         # Apple Network Relay (freevpn-relay). relay_key_file is the TLS
@@ -572,6 +582,11 @@ class LinuxVpnGateway:
         )
         self._last_user_disconnect_at = 0.0
         self._disconnect_with_phone = False
+        # Set by an explicit disconnect, cleared by an explicit connect, and
+        # persisted: an iOS relay profile keeps sending background CONNECTs
+        # after the user turned the VPN off, and those must never turn it back
+        # on (and close wg0 -> eth0 with the kill switch) behind their back.
+        self._relay_auto_connect_blocked = False
         self._phone_ac_pending = False
         self._phone_ac_thread: Optional[threading.Thread] = None
         self._phone_auto_connected_at: Optional[float] = None
@@ -760,6 +775,12 @@ class LinuxVpnGateway:
                         if isinstance(detected.get(key), str):
                             self._home_detected[key] = detected[key]
                     self._state["home_detected"] = dict(self._home_detected)
+                # Older state files predate the key: a saved user disconnect
+                # still blocks relay auto-connect across the restart.
+                if "relay_auto_connect_blocked" in raw:
+                    self._relay_auto_connect_blocked = bool(raw["relay_auto_connect_blocked"])
+                elif raw.get("user_disconnected") is True:
+                    self._relay_auto_connect_blocked = True
                 # Fail closed across a restart: a tunnel was up (or being
                 # re-dialed) with the kill switch armed and the user never
                 # turned it off, so bootstrap must keep wg0 -> eth0 blocked
@@ -781,7 +802,11 @@ class LinuxVpnGateway:
             self.ovpn_dir.mkdir(parents=True, exist_ok=True)
             self.state_file.write_text(
                 json.dumps(
-                    {**self._state, "user_disconnected": self._user_disconnected},
+                    {
+                        **self._state,
+                        "user_disconnected": self._user_disconnected,
+                        "relay_auto_connect_blocked": self._relay_auto_connect_blocked,
+                    },
                     indent=2,
                     sort_keys=True,
                 ),
@@ -2128,7 +2153,8 @@ class LinuxVpnGateway:
             return self._singbox_ready
         return self._singbox_proc is not None and self._singbox_proc.poll() is None
 
-    def record_tunnel_connect(self) -> None:
+    def record_tunnel_connect(self, *, source: str = "ws") -> None:
+        """Count a new phone tunnel stream; ``source`` is ``"ws"`` or ``"relay"``."""
         now = time.time()
         with self._tunnel_lock:
             # A connect after the tunnel went quiet is a phone (re)arriving.
@@ -2139,8 +2165,9 @@ class LinuxVpnGateway:
             self._tunnel_active_conns += 1
             self._tunnel_total_conns += 1
             self._tunnel_last_activity = now
+            self._tunnel_last_traffic_at = now
         if arrival:
-            self._on_phone_arrival(now)
+            self._on_phone_arrival(now, source=source)
 
     def _phone_connected(self, now: Optional[float] = None) -> bool:
         now = time.time() if now is None else now
@@ -2154,17 +2181,30 @@ class LinuxVpnGateway:
         """Remember an explicit disconnect so phone auto-connect backs off."""
         self._last_user_disconnect_at = time.time()
         self._disconnect_with_phone = self._phone_connected(self._last_user_disconnect_at)
+        self._relay_auto_connect_blocked = True
+
+    def _clear_relay_block(self) -> None:
+        """An explicit user connect lets relay traffic auto-connect again."""
+        with self._lock:
+            if self._relay_auto_connect_blocked:
+                self._relay_auto_connect_blocked = False
+                self._save_state()
 
     def _auto_connect_on_client_enabled(self) -> bool:
         return bool(self._schedule.get().get("auto_connect_on_client", True))
 
-    def _on_phone_arrival(self, now: float) -> bool:
+    def _on_phone_arrival(self, now: float, *, source: str = "ws") -> bool:
         """Start the gateway VPN for a phone that just turned its tunnel on.
 
         Never blocks the ``/ws`` handshake: the decision is cheap and the
         connect runs on a background thread. Returns True when one started.
+        An iOS relay profile stays installed and keeps sending background
+        CONNECTs after the user disconnects, so relay traffic never undoes an
+        explicit disconnect; only an explicit connect lifts that block.
         """
         if not self._enable_phone_auto_connect or not self._auto_connect_on_client_enabled():
+            return False
+        if source == "relay" and self._relay_auto_connect_blocked:
             return False
         if self._last_user_disconnect_at:
             hold = PHONE_AUTOCONNECT_HOLD if self._disconnect_with_phone else PHONE_AUTOCONNECT_COOLDOWN
@@ -2235,6 +2275,8 @@ class LinuxVpnGateway:
             with self._lock:
                 target = geo.normalize_country(country or self._state.get("country") or "US")
                 provider = self._requested_provider
+            # The user tapped Import: that is an explicit request for the VPN.
+            self._clear_relay_block()
             self.connect_async(country=target, provider=provider, _automatic=True)
             vpn = "starting"
         return {**cfg, "vpn": vpn, "status": self.status(check_egress=False)}
@@ -2286,15 +2328,37 @@ class LinuxVpnGateway:
             return True
 
     def record_tunnel_activity(self, rx_bytes: int, tx_bytes: int) -> None:
+        rx, tx = max(0, int(rx_bytes)), max(0, int(tx_bytes))
+        now = time.time()
         with self._tunnel_lock:
-            self._tunnel_rx_bytes += max(0, int(rx_bytes))
-            self._tunnel_tx_bytes += max(0, int(tx_bytes))
-            self._tunnel_last_activity = time.time()
+            self._tunnel_rx_bytes += rx
+            self._tunnel_tx_bytes += tx
+            self._tunnel_last_activity = now
+            if rx or tx:
+                self._tunnel_last_traffic_at = now
 
     def record_tunnel_disconnect(self) -> None:
         with self._tunnel_lock:
             self._tunnel_active_conns = max(0, self._tunnel_active_conns - 1)
             self._tunnel_last_activity = time.time()
+
+    def _phone_direct_active(self, *, vpn_off: bool, now: Optional[float] = None) -> bool:
+        """True while a phone tunnel goes straight out eth0 because the VPN is off.
+
+        Unlike ``tunnel_connected``, the tunnels a disconnect closes do not
+        count, and the flag drops DIRECT_TRAFFIC_WINDOW after the last byte.
+        """
+        if not vpn_off or (self._killswitch and not self._user_disconnected):
+            return False
+        now = time.time() if now is None else now
+        with self._tunnel_lock:
+            if self._tunnel_active_conns > 0:
+                return True
+            last = self._tunnel_last_traffic_at
+        since = self._last_user_disconnect_at
+        if since:
+            since += DIRECT_TRAFFIC_GRACE
+        return last > since and now - last < DIRECT_TRAFFIC_WINDOW
 
     def tunnel_stats(self) -> Dict[str, Any]:
         with self._tunnel_lock:
@@ -2566,7 +2630,8 @@ class LinuxVpnGateway:
         """Feed a freevpn-relay event into the shared tunnel stats.
 
         A relay ``connect`` counts like a Quick Tunnel connect, so a phone
-        arriving over Apple Network Relay triggers ``auto_connect_on_client``.
+        arriving over Apple Network Relay triggers ``auto_connect_on_client``,
+        unless the user disconnected since their last explicit connect.
         """
         if event not in RELAY_EVENTS:
             raise ValueError(f"event must be one of {', '.join(RELAY_EVENTS)}")
@@ -2584,7 +2649,7 @@ class LinuxVpnGateway:
                 raise ValueError("rx and tx must be integers") from None
         rx_n, tx_n = counters
         if event == "connect":
-            self.record_tunnel_connect()
+            self.record_tunnel_connect(source="relay")
         elif event == "disconnect":
             if rx_n or tx_n:
                 self.record_tunnel_activity(rx_n, tx_n)
@@ -3591,6 +3656,9 @@ class LinuxVpnGateway:
         gen = self._connect_gen
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
+        if not _automatic and not _resume and not self._wd_reconnecting:
+            # A user connect (Home Server exit included) lifts the relay block.
+            self._clear_relay_block()
         if (
             prov == HOME_PROVIDER_ID
             or server_id == HOME_SERVER_ID
@@ -4302,6 +4370,8 @@ class LinuxVpnGateway:
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
+        if not _automatic and not _resume:
+            self._clear_relay_block()
         detail = f"Fetching {geo.country_name(target)} servers..."
         if prov == HOME_PROVIDER_ID or server_id == HOME_SERVER_ID or (
             prov is None and not server_id and self._home_available(target)
@@ -4773,5 +4843,8 @@ class LinuxVpnGateway:
                 "auto_connect_on_client": self._auto_connect_on_client_enabled(),
                 "phone_auto_connected_at": self._phone_auto_connected_at,
                 **self.tunnel_stats(),
+                "phone_direct_active": self._phone_direct_active(
+                    vpn_off=not alive and not connecting and not disconnecting
+                ),
                 **self.relay_status(),
             }

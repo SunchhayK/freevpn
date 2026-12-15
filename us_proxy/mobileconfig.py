@@ -38,16 +38,29 @@ RELAY_BASIC_USER = "freevpn"
 #: private, link-local and CGNAT destinations, so names that resolve there
 #: (mDNS ``.local``, home-router suffixes, Tailscale's ``ts.net``) would only
 #: fail through it. ``captive.apple.com`` stays direct so iOS can detect and
-#: log in to captive Wi-Fi portals while the relay is on.
+#: log in to captive Wi-Fi portals while the relay is on. Router setup names
+#: (``fritz.box``, ``router.asus.com``, ``tplinkwifi.net``, ``mywifiext.net``)
+#: and Plex's ``plex.direct`` resolve to LAN addresses too.
 DEFAULT_EXCLUDED_DOMAINS = (
     "localhost",
     "local",
     "lan",
+    "home",
     "home.arpa",
     "internal",
+    "intranet",
+    "corp",
+    "private",
     "localdomain",
+    "localnet",
     "captive.apple.com",
+    "connectivitycheck.gstatic.com",
     "ts.net",
+    "plex.direct",
+    "fritz.box",
+    "router.asus.com",
+    "tplinkwifi.net",
+    "mywifiext.net",
 )
 
 _LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
