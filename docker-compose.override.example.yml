@@ -37,6 +37,8 @@ services:
       # FREEVPN_RELAY_LISTEN_PORT: "8443"  # port freevpn-relay listens on
       # FREEVPN_RELAY_CERT: "/certs/relay.crt"
       # FREEVPN_RELAY_KEY: "/certs/relay.key"
+      # FREEVPN_SETUP_VERSION: "2"         # raise to send every browser through Phone Setup again
+      # FREEVPN_MIN_RELAY_PROFILE_VERSION: "2"  # refuse relay profiles older than v2 (default 0: accept all)
       # Home Server exit: phones and Macs can pick this gateway's own country
       # (e.g. Cambodia, KH) and leave straight out its home internet. The
       # location is detected at boot; set these to pin it, or turn it off.

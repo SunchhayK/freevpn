@@ -31,6 +31,13 @@
   // iOS keeps a downloaded profile for 8 minutes, then deletes it.
   const PROFILE_PENDING_MS = 8 * 60 * 1000;
   const RELAY_DL_KEY = "freevpn_relay_dl"; // written by static/install.js
+  // Phone Setup version this browser finished. Never stored ("0") means it
+  // was set up before gateways asked for one, so it goes through setup again.
+  const SETUP_VERSION_KEY = "freevpn_setup_version";
+  // Setup version of the last relay profile /install handed over.
+  const RELAY_DL_VER_KEY = "freevpn_relay_dl_ver"; // written by static/install.js
+  // Older gateways report no setup_version (or 1): never force anything.
+  const FORCED_SETUP_MIN = 2;
   const STORE_LINKS = {
     ios: "https://apps.apple.com/app/id6596777532",
     android: "https://play.google.com/store/apps/details?id=app.hiddify.com",
@@ -119,6 +126,12 @@
     phoneEverLinked: readStore("freevpn_phone_linked", "") === "1",
     desktopShowSteps: false,
     setupStep: 1,
+    // Phone Setup is open and locked until this browser finishes the
+    // setup version the gateway requires (see maybeForceSetup).
+    setupForced: false,
+    // Install/Import/Copy/Download tapped while forced: the confirm button
+    // turns primary.
+    setupActionTaken: false,
     phoneWasLinked: null,
     loaded: false,
     pendingLaunch: null,
@@ -837,7 +850,11 @@
       ? Boolean(st.phone_direct_active)
       : Boolean(st.tunnel_connected);
     const gatewayDirect = !running && !busy && phoneDirect;
-    $("noticeRecheckBtn").hidden = gatewayDirect && !deviceBypassed && !checkFailed;
+    // A phone that still connects with a pre-v2 relay profile: send it back
+    // through Phone Setup (not while setup is already forced open).
+    const relayOutdated = !state.setupForced && Boolean(st.relay_profile_outdated) &&
+      (state.platform === "ios" || state.platform === "macos");
+    $("noticeRecheckBtn").hidden = (gatewayDirect || relayOutdated) && !deviceBypassed && !checkFailed;
     if (deviceBypassed) {
       $("deviceNoticeText").textContent = t(onPhone ? "notice.bypassedPhone" : "notice.bypassedDevice", {
         device: state.verify.ip,
@@ -854,6 +871,12 @@
       $("noticeSetupBtn").hidden = true;
       // The Home Server exit has no other server to rotate to.
       $("noticeRotateBtn").hidden = homeMode;
+      noticeEl.hidden = false;
+    } else if (relayOutdated) {
+      $("deviceNoticeText").textContent = t("notice.relayOutdated");
+      noticeEl.className = "device-notice warn";
+      $("noticeSetupBtn").hidden = false;
+      $("noticeRotateBtn").hidden = true;
       noticeEl.hidden = false;
     } else if (gatewayDirect) {
       $("deviceNoticeText").textContent = t(st.relay_enabled ? "notice.gatewayDirectRelay" : "notice.gatewayDirectApp");
@@ -1685,6 +1708,7 @@
       if (!state.action) {
         state.status = await api("/api/status");
         renderStatus();
+        maybeForceSetup();
       }
     } catch (_) {}
     const busy = state.status.connecting || state.status.disconnecting;
@@ -1704,6 +1728,7 @@
       if (!st.error) showError("");
       state.loaded = true;
       renderStatus();
+      maybeForceSetup();
       renderProviders();
       renderCountries();
       // Fill in measured latency in the background without blocking the UI.
@@ -2022,10 +2047,14 @@
   // Phone Setup links to /install, a full page that downloads the profile in a
   // hidden frame and comes back to /setup when the person returns from
   // Settings. A direct link to the profile left a blank page on some iPhones.
+  // &v= is the setup version this profile completes: /install records it
+  // (RELAY_DL_VER_KEY) once the download starts, and maybeForceSetup lets
+  // the person out of a forced setup when they come back.
   function relayInstallHref(os) {
     const profile = relayProfileHref();
     if (profile === "#") return "#";
-    return "/install?os=" + os + "&p=" + encodeURIComponent(profile);
+    const ver = requiredSetupVersion(state.relay) || requiredSetupVersion(state.status);
+    return "/install?os=" + os + "&p=" + encodeURIComponent(profile) + (ver ? "&v=" + ver : "");
   }
 
   function relayProfileHref() {
@@ -2159,11 +2188,103 @@
     $("relayVerifyText").textContent = text;
   }
 
+  // -- forced setup update ---------------------------------------------------
+  // A gateway whose setup_version is newer than the one this browser finished
+  // opens Phone Setup locked (no close button, backdrop or Esc) until the
+  // person reinstalls the relay profile, imports into a VPN app, or confirms
+  // they are done. Older gateways send no setup_version and never force it.
+
+  function requiredSetupVersion(src) {
+    const req = Math.floor(Number(src && src.setup_version) || 0);
+    return req >= FORCED_SETUP_MIN ? req : 0;
+  }
+
+  function needsSetupUpdate(st) {
+    const req = Number(st && st.setup_version) || 0;
+    if (req < FORCED_SETUP_MIN) return false;
+    return (Number(readStore(SETUP_VERSION_KEY, "0")) || 0) < req;
+  }
+
+  function relayDownloadVersion() {
+    const raw = readStore(RELAY_DL_VER_KEY, "");
+    return /^\d{1,5}$/.test(raw) ? Number(raw) : 0;
+  }
+
+  function setSetupLocked(locked) {
+    const entry = sheetStack.find((s) => s.id === "setupModal");
+    if (entry) entry.locked = locked;
+  }
+
+  function renderSetupGate() {
+    const forced = state.setupForced;
+    $("closeSetupBtn").hidden = forced;
+    $("setupUpdateBanner").hidden = !forced;
+    $("setupUpdateFooter").hidden = !forced;
+    const promoted = forced && state.setupActionTaken;
+    $("setupUpdateConfirmBtn").classList.toggle("primary-btn", promoted);
+    $("setupUpdateConfirmBtn").classList.toggle("secondary-btn", !promoted);
+  }
+
+  // Unlock Phone Setup (it stays open unless `close`).
+  function releaseSetupGate({ close = false } = {}) {
+    state.setupForced = false;
+    state.setupActionTaken = false;
+    setSetupLocked(false);
+    renderSetupGate();
+    if (close && !$("setupModal").hidden) closeSheet("setupModal");
+  }
+
+  // The person reinstalled, imported, downloaded a config, or confirmed:
+  // remember the version so this browser is not forced again.
+  function completeSetupUpdate({ close = false } = {}) {
+    const req = requiredSetupVersion(state.status) || requiredSetupVersion(state.relay);
+    if (req && (Number(readStore(SETUP_VERSION_KEY, "0")) || 0) < req) {
+      writeStore(SETUP_VERSION_KEY, String(req));
+    }
+    releaseSetupGate({ close });
+  }
+
+  function markSetupAction() {
+    if (!state.setupForced || state.setupActionTaken) return;
+    state.setupActionTaken = true;
+    renderSetupGate();
+  }
+
+  // Runs after each /api/status render.
+  function maybeForceSetup() {
+    const st = state.status;
+    if (!needsSetupUpdate(st)) {
+      // Finished in another tab, or the gateway stopped asking.
+      if (state.setupForced) releaseSetupGate();
+      return;
+    }
+    if (relayDownloadVersion() >= requiredSetupVersion(st)) {
+      // Back from /install with the current profile: done. Phone Setup stays
+      // open (if it is) so the person can watch this device verify.
+      completeSetupUpdate();
+      return;
+    }
+    if (!$("tokenModal").hidden) return;
+    if (!state.setupForced) {
+      state.setupForced = true;
+      state.setupActionTaken = false;
+    }
+    if ($("setupModal").hidden) {
+      openSetup();
+    } else {
+      setSetupLocked(true);
+      renderSetupGate();
+    }
+  }
+
   function openSetup(tab = null) {
     state.setupStep = 1;
     state.phoneWasLinked = Boolean(state.protection.verified);
     resumeRelayDownload();
-    openSheet("setupModal", { focus: "closeSetupBtn" });
+    openSheet("setupModal", state.setupForced
+      ? { focus: "setupUpdateBanner", locked: true }
+      : { focus: "closeSetupBtn" });
+    renderSetupGate();
     applyPlatformGuide();
     renderSetupProgress();
     maybeAutoVerify(); // faster re-checks while the sheet waits for this phone
@@ -2207,6 +2328,7 @@
         return;
       }
       preparePhone();
+      completeSetupUpdate();
     });
   });
 
@@ -2258,6 +2380,8 @@
       }
       // Warm the VPN up; keepalive lets the request outlive this page.
       preparePhone();
+      // /install completes a forced setup once the profile is handed over.
+      markSetupAction();
     });
   });
   $("relayRecheckBtn").onclick = () => verifyDeviceIp({ force: true });
@@ -2356,7 +2480,19 @@
     applyPlatformGuide();
     renderSetupProgress();
   };
-  $("phoneDoneBtn").onclick = () => closeSheet("setupModal");
+  $("phoneDoneBtn").onclick = () => completeSetupUpdate({ close: true });
+  $("setupUpdateConfirmBtn").onclick = () => completeSetupUpdate({ close: true });
+  // Downloading a WireGuard or OpenVPN config is a finished setup too.
+  // bindDownload owns onclick, so listen alongside it.
+  ["downloadConfBtn", "downloadOvpnBtn"].forEach((id) => {
+    $(id).addEventListener("click", () => {
+      if ($(id).getAttribute("href") !== "#") completeSetupUpdate();
+    });
+  });
+  // Steps that lead somewhere else first: the confirm button turns primary.
+  ["copyPairBtn", "storeLink", "storeLinkAlt", "toggleTunnelQrBtn", "copyConfBtn"].forEach((id) => {
+    $(id).addEventListener("click", markSetupAction);
+  });
   $("otherMethods").addEventListener("toggle", () => {
     if ($("otherMethods").open) switchSetupTab(setupTab);
   });
@@ -2397,6 +2533,7 @@
     loadTunnelConfig();
   };
   $("copyVlessBtn").onclick = () => {
+    completeSetupUpdate();
     preparePhone();
     const label = state.platform === "android" ? t("setup.copyV2ray") : t("setup.copyLink");
     copyText($("copyVlessBtn"), state.tunnel && state.tunnel.vless_uri, label);

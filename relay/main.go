@@ -16,6 +16,11 @@
 // refused CONNECT also logs one line (target, status, error type, cause) so
 // those errors can be traced; credentials and headers are never logged.
 //
+// Each CONNECT may carry X-FreeVPN-Profile-Version, the version of the
+// installed .mobileconfig (missing means v1, from before the header existed).
+// It rides along on connect events so the gateway can ask outdated phones to
+// reinstall, and --min-profile-version refuses older profiles outright.
+//
 // Standard library only.
 package main
 
@@ -64,6 +69,13 @@ const (
 	maxLoggedTarget = 256
 )
 
+const (
+	// profileVersionHeader carries the installed profile's version.
+	profileVersionHeader = "X-FreeVPN-Profile-Version"
+	// maxProfileVersion caps the header so a client cannot report nonsense.
+	maxProfileVersion = 10000
+)
+
 type config struct {
 	Listen           string
 	CertFile         string
@@ -75,6 +87,8 @@ type config struct {
 	NotifyURL        string
 	NotifySecretFile string
 	MaxTunnels       int
+	// MinProfileVersion refuses CONNECTs from older profiles (0 accepts all).
+	MinProfileVersion int
 }
 
 // blockedPrefixes are destinations the relay refuses unless --allow-private,
@@ -191,9 +205,10 @@ func (l *certLoader) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, err
 // --- gateway notifications -------------------------------------------------
 
 type event struct {
-	Event string `json:"event"`
-	RX    int64  `json:"rx"`
-	TX    int64  `json:"tx"`
+	Event          string `json:"event"`
+	RX             int64  `json:"rx"`
+	TX             int64  `json:"tx"`
+	ProfileVersion int    `json:"profile_version,omitempty"`
 }
 
 // notifier reports connect/activity/disconnect to the gateway web app so its
@@ -281,6 +296,8 @@ type relay struct {
 	slots chan struct{}
 	// logf records refused CONNECTs (log.Printf; tests capture it).
 	logf func(format string, args ...any)
+	// minProfileVersion refuses older profiles when > 0.
+	minProfileVersion int
 
 	mu      sync.Mutex
 	tunnels map[*tunnel]struct{}
@@ -391,7 +408,7 @@ func newRelay(cfg config, key string, n *notifier) *relay {
 	return &relay{
 		key: []byte(key), allowPrivate: cfg.AllowPrivate, dialer: dialer, resolver: resolver, notify: n,
 		slots: make(chan struct{}, maxTunnels), tunnels: make(map[*tunnel]struct{}),
-		logf: log.Printf,
+		logf: log.Printf, minProfileVersion: cfg.MinProfileVersion,
 	}
 }
 
@@ -415,6 +432,20 @@ func (rl *relay) authorized(r *http.Request) bool {
 	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(basicUser))
 	passOK := subtle.ConstantTimeCompare([]byte(pass), rl.key)
 	return userOK&passOK == 1
+}
+
+// profileVersion reads X-FreeVPN-Profile-Version. Profiles from before
+// v3.7.2 do not send it, so a missing, empty or malformed value is v1.
+func profileVersion(r *http.Request) int {
+	v := strings.TrimSpace(r.Header.Get(profileVersionHeader))
+	if v == "" || len(v) > 5 {
+		return 1
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > maxProfileVersion || strconv.Itoa(n) != v {
+		return 1
+	}
+	return n
 }
 
 var (
@@ -576,6 +607,15 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rl.proxyError(w, target, http.StatusNotImplemented, "http_protocol_error", nil)
 		return
 	}
+	profileVer := profileVersion(r)
+	if rl.minProfileVersion > 0 && profileVer < rl.minProfileVersion {
+		// No connect: the tunnel counters stay put, but the gateway still
+		// learns that an outdated profile tried to connect.
+		rl.notify.send(event{Event: "activity", ProfileVersion: profileVer})
+		rl.proxyError(w, target, http.StatusForbidden, "proxy_configuration_error",
+			fmt.Errorf("profile v%d < required v%d", profileVer, rl.minProfileVersion))
+		return
+	}
 	select {
 	case rl.slots <- struct{}{}:
 		defer func() { <-rl.slots }()
@@ -598,7 +638,7 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rl.proxyError(w, target, status, errType, err)
 		return
 	}
-	rl.notify.send(event{Event: "connect"})
+	rl.notify.send(event{Event: "connect", ProfileVersion: profileVer})
 	defer rl.notify.send(event{Event: "disconnect"})
 	// Both directions pass through the upstream socket, so refreshing its
 	// deadline on every read and write is a full idle timeout for the tunnel.
@@ -796,8 +836,13 @@ func parseConfig(args []string) (config, error) {
 	fs.StringVar(&cfg.NotifyURL, "notify-url", "", "loopback URL for connect/activity/disconnect events")
 	fs.StringVar(&cfg.NotifySecretFile, "notify-secret-file", "", "file holding the X-FreeVPN-Internal-Key value")
 	fs.IntVar(&cfg.MaxTunnels, "max-tunnels", defaultMaxTunnels, "concurrent CONNECT tunnels before answering 503")
+	fs.IntVar(&cfg.MinProfileVersion, "min-profile-version", 0,
+		"refuse CONNECTs whose "+profileVersionHeader+" is lower (0 accepts every profile)")
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
+	}
+	if cfg.MinProfileVersion < 0 || cfg.MinProfileVersion > maxProfileVersion {
+		return cfg, fmt.Errorf("bad --min-profile-version %d: want 0-%d", cfg.MinProfileVersion, maxProfileVersion)
 	}
 	mark, err := strconv.ParseUint(fwmark, 0, 32)
 	if err != nil {

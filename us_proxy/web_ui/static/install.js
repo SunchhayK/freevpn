@@ -9,12 +9,19 @@
 // The profile path (?p=) carries the long-lived profile key, so the page moves
 // it into this tab's sessionStorage and drops it from the address bar before
 // Safari files the URL in its history.
+//
+// ?v= is the Phone Setup version this profile completes. Once the download
+// starts it is recorded (VERSION_KEY), so a forced setup update in /setup
+// unlocks when the person comes back.
 (() => {
   const PENDING_MS = 8 * 60 * 1000; // iOS drops a downloaded profile after 8 minutes
   const STORE_KEY = "freevpn_relay_dl"; // app.js reads it to resume the countdown
   const RETURN_AFTER_MS = 1500; // hidden this long = the person went to Settings
   const PROFILE_PATH = /^\/api\/relay\/apple\.mobileconfig(\?[^#\s]*)?$/;
   const PROFILE_STORE = "freevpn_relay_profile"; // sessionStorage: reloads and Download again
+  const VERSION_KEY = "freevpn_relay_dl_ver"; // app.js: setup version this download completes
+  const VERSION_STORE = "freevpn_relay_profile_ver"; // sessionStorage: survives the URL cleanup
+  const VERSION = /^[1-9]\d{0,4}$/;
 
   const I18N = window.FreeVPNI18n || { t: (k) => k, apply() {} };
   const t = (key, vars) => I18N.t(key, vars);
@@ -22,6 +29,7 @@
 
   const params = new URLSearchParams(window.location.search);
   const isMac = params.get("os") === "macos";
+  const setupVersion = takeVersion();
   const profile = takeProfile();
   const valid = PROFILE_PATH.test(profile);
 
@@ -51,6 +59,25 @@
     return fromUrl;
   }
 
+  // Read before takeProfile() drops the query string.
+  function takeVersion() {
+    const fromUrl = params.get("v");
+    if (fromUrl !== null) {
+      const ver = VERSION.test(fromUrl) ? fromUrl : "";
+      try {
+        if (ver) sessionStorage.setItem(VERSION_STORE, ver);
+        else sessionStorage.removeItem(VERSION_STORE);
+      } catch (_) {}
+      return ver;
+    }
+    try {
+      const saved = sessionStorage.getItem(VERSION_STORE) || "";
+      return VERSION.test(saved) ? saved : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
   function setStatus(key, tone) {
     $("installStatusText").textContent = t(key);
     $("installStatus").dataset.tone = tone || "";
@@ -59,6 +86,7 @@
   function remember(at) {
     try {
       localStorage.setItem(STORE_KEY, String(at));
+      if (setupVersion) localStorage.setItem(VERSION_KEY, setupVersion);
     } catch (_) {}
   }
 

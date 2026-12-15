@@ -50,7 +50,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import gateway_store, geo, latency, mobileconfig, qr, vpn_providers
+from . import __version__, gateway_store, geo, latency, mobileconfig, qr, vpn_providers
 from .vpn_backend import (
     ALL_INLINE_BLOCKS,
     EGRESS_DOWN,
@@ -92,6 +92,7 @@ __all__ = [
     "SCHEDULER_INTERVAL",
     "RELAY_LISTEN_PORT",
     "RELAY_EVENTS",
+    "SETUP_VERSION",
     "HOME_PROVIDER_ID",
     "HOME_PROVIDER_NAME",
     "HOME_ACCT_CHAIN",
@@ -221,6 +222,13 @@ RELAY_BINARY = "freevpn-relay"
 RELAY_EVENTS = ("connect", "activity", "disconnect")
 #: Largest rx/tx byte count one relay event may report (2**53, exact in every JSON parser).
 RELAY_COUNTER_MAX = 2**53
+#: Largest profile version a relay event may report (freevpn-relay's cap too).
+RELAY_PROFILE_VERSION_MAX = 10000
+#: Phone Setup version the PWA must have completed. A browser that finished
+#: an older setup is sent through Phone Setup again, so existing iPhones pick
+#: up the current relay profile (or switch to Hiddify). Raise it with
+#: FREEVPN_SETUP_VERSION to force another round without a new profile.
+SETUP_VERSION = mobileconfig.PROFILE_VERSION
 
 WATCHDOG_INTERVAL = 15.0
 WATCHDOG_PROBE_INTERVAL = 45.0
@@ -415,6 +423,37 @@ def _clean_relay_host(value: str) -> str:
         return ""
 
 
+def _env_int(name: str, *, minimum: int) -> Optional[int]:
+    """Integer env var ``name``, or None when unset or invalid (with a note)."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = minimum - 1
+    if not minimum <= value <= RELAY_PROFILE_VERSION_MAX:
+        print(f"{name} {raw!r} is not a valid version; ignoring it", flush=True)
+        return None
+    return value
+
+
+def _setup_version(explicit: Optional[int]) -> int:
+    """Phone Setup version to require: never below :data:`SETUP_VERSION`."""
+    value = explicit if explicit is not None else _env_int("FREEVPN_SETUP_VERSION", minimum=1)
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return SETUP_VERSION
+    return max(SETUP_VERSION, min(value, RELAY_PROFILE_VERSION_MAX))
+
+
+def _min_relay_profile_version(explicit: Optional[int]) -> int:
+    """``--min-profile-version`` for freevpn-relay; 0 accepts every profile."""
+    value = explicit if explicit is not None else _env_int("FREEVPN_MIN_RELAY_PROFILE_VERSION", minimum=0)
+    if value is None or isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return min(value, RELAY_PROFILE_VERSION_MAX)
+
+
 def _tcp_reachable(host: str, port: int, timeout: float = TCP_PROBE_TIMEOUT) -> bool:
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
@@ -519,6 +558,8 @@ class LinuxVpnGateway:
         home_city: Optional[str] = None,
         home_region: Optional[str] = None,
         home_detect: Optional[bool] = None,
+        setup_version: Optional[int] = None,
+        min_relay_profile_version: Optional[int] = None,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.wg_dir = self.data_dir / "wg"
@@ -573,6 +614,13 @@ class LinuxVpnGateway:
         self._relay_secret = ""
         self._relay_notify_secret = ""
         self._relay_error = ""
+        # Profile version on the last relay connect, and when a CONNECT from
+        # an outdated profile was last seen (0: none since a current one).
+        # Both under _tunnel_lock.
+        self._relay_last_profile_version = 0
+        self._relay_outdated_seen_at = 0.0
+        self.setup_version = _setup_version(setup_version)
+        self.min_relay_profile_version = _min_relay_profile_version(min_relay_profile_version)
         # Phone auto-connect: start the VPN when a phone arrives on the Quick
         # Tunnel. Off by default under a fake runner so tests stay offline.
         self._enable_phone_auto_connect = (
@@ -2465,7 +2513,7 @@ class LinuxVpnGateway:
         return True
 
     def _relay_command(self, binary: str) -> List[str]:
-        return [
+        argv = [
             binary,
             "--listen", f"0.0.0.0:{self.relay_listen_port}",
             "--cert", str(self.relay_cert),
@@ -2475,6 +2523,9 @@ class LinuxVpnGateway:
             "--notify-url", f"http://127.0.0.1:{self.web_port}/api/relay/event",
             "--notify-secret-file", str(self.relay_notify_secret_file),
         ]
+        if self.min_relay_profile_version > 0:
+            argv += ["--min-profile-version", str(self.min_relay_profile_version)]
+        return argv
 
     def _ensure_relay(self) -> None:
         """Start freevpn-relay when a relay host and its certificate are configured."""
@@ -2578,6 +2629,17 @@ class LinuxVpnGateway:
             "relay_error": self._relay_error if self.relay_enabled else "",
         }
 
+    def _setup_status(self) -> Dict[str, Any]:
+        """Versions the PWA checks to send a browser through Phone Setup again."""
+        with self._tunnel_lock:
+            outdated_at = self._relay_outdated_seen_at
+        return {
+            "setup_version": self.setup_version,
+            "relay_profile_version": mobileconfig.PROFILE_VERSION,
+            "relay_profile_outdated": bool(self.relay_enabled and outdated_at),
+            "app_version": __version__,
+        }
+
     def relay_config(self, public_origin: str = "") -> Dict[str, Any]:
         """What the PWA needs to offer the no-app Apple profile."""
         enabled = self.relay_enabled
@@ -2597,6 +2659,8 @@ class LinuxVpnGateway:
                 else ""
             ),
             "excluded_domains": excluded,
+            "setup_version": self.setup_version,
+            "profile_version": mobileconfig.PROFILE_VERSION,
         }
 
     def relay_excluded_domains(self, *origins: str) -> List[str]:
@@ -2626,15 +2690,29 @@ class LinuxVpnGateway:
             excluded_domains=self.relay_excluded_domains(*origins),
         )
 
-    def record_relay_event(self, event: str, rx: Any = 0, tx: Any = 0) -> None:
+    def record_relay_event(
+        self, event: str, rx: Any = 0, tx: Any = 0, profile_version: Any = None
+    ) -> None:
         """Feed a freevpn-relay event into the shared tunnel stats.
 
         A relay ``connect`` counts like a Quick Tunnel connect, so a phone
         arriving over Apple Network Relay triggers ``auto_connect_on_client``,
         unless the user disconnected since their last explicit connect.
+
+        ``profile_version`` is the installed profile's version, sent with
+        connects and with the byte-less ``activity`` the relay reports for a
+        CONNECT it refused under ``--min-profile-version``. A version below
+        :data:`mobileconfig.PROFILE_VERSION` flags ``relay_profile_outdated``
+        in :meth:`status`; a current one clears it.
         """
         if event not in RELAY_EVENTS:
             raise ValueError(f"event must be one of {', '.join(RELAY_EVENTS)}")
+        if profile_version is not None and (
+            isinstance(profile_version, bool)
+            or not isinstance(profile_version, int)
+            or not 1 <= profile_version <= RELAY_PROFILE_VERSION_MAX
+        ):
+            raise ValueError(f"profile_version must be an integer from 1 to {RELAY_PROFILE_VERSION_MAX}")
         counters = []
         for value in (rx, tx):
             # JSON numbers only when they are integers: json.loads also yields
@@ -2648,6 +2726,17 @@ class LinuxVpnGateway:
             except (TypeError, ValueError, OverflowError):
                 raise ValueError("rx and tx must be integers") from None
         rx_n, tx_n = counters
+        if profile_version is not None:
+            with self._tunnel_lock:
+                self._relay_last_profile_version = profile_version
+                if profile_version < mobileconfig.PROFILE_VERSION:
+                    self._relay_outdated_seen_at = time.time()
+                else:
+                    self._relay_outdated_seen_at = 0.0
+            if event == "activity" and not (rx_n or tx_n):
+                # A refused outdated CONNECT: nothing passed, so the phone
+                # must not look connected.
+                return
         if event == "connect":
             self.record_tunnel_connect(source="relay")
         elif event == "disconnect":
@@ -4847,4 +4936,5 @@ class LinuxVpnGateway:
                     vpn_off=not alive and not connecting and not disconnecting
                 ),
                 **self.relay_status(),
+                **self._setup_status(),
             }
