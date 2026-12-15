@@ -918,3 +918,217 @@ func TestDNSDialTimeoutFailsOverFast(t *testing.T) {
 		t.Fatalf("dnsDialTimeout %v, want 3s", dnsDialTimeout)
 	}
 }
+
+// eventSink is a fake gateway /api/relay/event endpoint that keeps every event.
+type eventSink struct {
+	mu     sync.Mutex
+	events []event
+	raw    []map[string]any
+}
+
+func newEventSink(t *testing.T) (*eventSink, *notifier) {
+	t.Helper()
+	s := &eventSink{}
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var ev event
+		var raw map[string]any
+		_ = json.Unmarshal(body, &ev)
+		_ = json.Unmarshal(body, &raw)
+		s.mu.Lock()
+		s.events = append(s.events, ev)
+		s.raw = append(s.raw, raw)
+		s.mu.Unlock()
+	}))
+	t.Cleanup(gw.Close)
+	return s, newNotifier(gw.URL, "internal-secret")
+}
+
+// waitFor polls until match finds an event, and fails the test otherwise.
+func (s *eventSink) waitFor(t *testing.T, what string, match func(event) bool) event {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		for _, ev := range s.events {
+			if match(ev) {
+				s.mu.Unlock()
+				return ev
+			}
+		}
+		s.mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t.Fatalf("no %s event in %+v", what, s.events)
+	return event{}
+}
+
+func (s *eventSink) count(match func(event) bool) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, ev := range s.events {
+		if match(ev) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestProfileVersionHeaderParsing(t *testing.T) {
+	for _, c := range []struct {
+		header []string
+		want   int
+	}{
+		{nil, 1}, // pre-v3.7.2 profiles send no header
+		{[]string{""}, 1},
+		{[]string{"   "}, 1},
+		{[]string{"2"}, 2},
+		{[]string{" 3 "}, 3},
+		{[]string{"10000"}, 10000},
+		{[]string{"10001"}, 1},
+		{[]string{"0"}, 1},
+		{[]string{"-2"}, 1},
+		{[]string{"+2"}, 1},
+		{[]string{"02"}, 1},
+		{[]string{"2.0"}, 1},
+		{[]string{"v2"}, 1},
+		{[]string{"99999999999999999999"}, 1},
+	} {
+		r := httptest.NewRequest(http.MethodConnect, "https://relay.example/", nil)
+		for _, v := range c.header {
+			r.Header.Add(profileVersionHeader, v)
+		}
+		if got := profileVersion(r); got != c.want {
+			t.Errorf("header %q: version %d, want %d", c.header, got, c.want)
+		}
+	}
+}
+
+func TestConnectEventCarriesProfileVersion(t *testing.T) {
+	sink, n := newEventSink(t)
+	echo := echoServer(t)
+	tr := startRelay(t, true, n)
+
+	v2 := keyHeaders()
+	v2.Set(profileVersionHeader, "2")
+	resp, pw := tr.h2Connect(t, echo, v2)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("v2 status %d", resp.StatusCode)
+	}
+	roundTrip(t, pw, resp.Body, "v2")
+	sink.waitFor(t, "v2 connect", func(ev event) bool { return ev.Event == "connect" && ev.ProfileVersion == 2 })
+
+	resp, pw = tr.h2Connect(t, echo, keyHeaders()) // no header: an old profile
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("v1 status %d (no --min-profile-version must accept every profile)", resp.StatusCode)
+	}
+	roundTrip(t, pw, resp.Body, "v1")
+	sink.waitFor(t, "v1 connect", func(ev event) bool { return ev.Event == "connect" && ev.ProfileVersion == 1 })
+
+	// Only connect events say which profile connected; byte counts and
+	// disconnects leave the field out of the JSON.
+	pw.Close()
+	_, _ = io.ReadAll(resp.Body)
+	sink.waitFor(t, "disconnect", func(ev event) bool { return ev.Event == "disconnect" })
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, raw := range sink.raw {
+		if _, has := raw["profile_version"]; has && raw["event"] != "connect" {
+			t.Fatalf("%v event carries profile_version", raw)
+		}
+	}
+}
+
+func TestMinProfileVersionRefusesOutdatedProfiles(t *testing.T) {
+	sink, n := newEventSink(t)
+	logs := &logCapture{}
+	echo := echoServer(t)
+	tr := startRelayWith(t, true, n, func(rl *relay) {
+		rl.minProfileVersion = 2
+		rl.logf = logs.logf
+	})
+
+	for _, hdr := range []http.Header{
+		keyHeaders(),
+		{keyHeader: {testKey}, profileVersionHeader: {"1"}},
+		{keyHeader: {testKey}, profileVersionHeader: {"garbage"}},
+	} {
+		resp, _ := tr.h2Connect(t, echo, hdr)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("outdated profile %v: status %d, want 403", hdr[profileVersionHeader], resp.StatusCode)
+		}
+		if got := resp.Header.Get("Proxy-Status"); got != "freevpn-relay; error=proxy_configuration_error" {
+			t.Fatalf("outdated profile Proxy-Status %q", got)
+		}
+	}
+	want := "CONNECT " + echo + " -> 403 (proxy_configuration_error): profile v1 < required v2"
+	if !logs.has(want) {
+		t.Fatalf("no log line containing %q in %q", want, logs.all())
+	}
+	// The gateway hears about the outdated profile without a connection
+	// being counted: an activity event with no bytes.
+	ev := sink.waitFor(t, "outdated activity", func(ev event) bool {
+		return ev.Event == "activity" && ev.ProfileVersion == 1
+	})
+	if ev.RX != 0 || ev.TX != 0 {
+		t.Fatalf("outdated activity event carries bytes: %+v", ev)
+	}
+	if c := sink.count(func(ev event) bool { return ev.Event == "connect" || ev.Event == "disconnect" }); c != 0 {
+		t.Fatalf("refused CONNECTs sent %d connect/disconnect events", c)
+	}
+
+	current := keyHeaders()
+	current.Set(profileVersionHeader, "2")
+	resp, pw := tr.h2Connect(t, echo, current)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("v2 profile: status %d, want 200", resp.StatusCode)
+	}
+	roundTrip(t, pw, resp.Body, "current profile")
+	sink.waitFor(t, "v2 connect", func(ev event) bool { return ev.Event == "connect" && ev.ProfileVersion == 2 })
+
+	newer := keyHeaders()
+	newer.Set(profileVersionHeader, "3")
+	resp, _ = tr.h2Connect(t, echo, newer)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("v3 profile: status %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestMinProfileVersionStillChecksAuthFirst(t *testing.T) {
+	logs := &logCapture{}
+	tr := startRelayWith(t, true, nil, func(rl *relay) {
+		rl.minProfileVersion = 2
+		rl.logf = logs.logf
+	})
+	resp, _ := tr.h2Connect(t, echoServer(t), http.Header{keyHeader: {"wrong-key-wrong-key"}})
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("status %d, want 407", resp.StatusCode)
+	}
+	if logs.has("proxy_configuration_error") {
+		t.Fatalf("unauthorized CONNECT reached the profile check: %q", logs.all())
+	}
+}
+
+func TestParseConfigMinProfileVersion(t *testing.T) {
+	cfg, err := parseConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MinProfileVersion != 0 {
+		t.Fatalf("min-profile-version defaults to %d, want 0", cfg.MinProfileVersion)
+	}
+	if cfg, err = parseConfig([]string{"--min-profile-version", "2"}); err != nil || cfg.MinProfileVersion != 2 {
+		t.Fatalf("--min-profile-version 2: %d, %v", cfg.MinProfileVersion, err)
+	}
+	if newRelay(cfg, testKey, nil).minProfileVersion != 2 {
+		t.Fatal("newRelay dropped MinProfileVersion")
+	}
+	for _, bad := range []string{"-1", "abc", "10001"} {
+		if _, err := parseConfig([]string{"--min-profile-version", bad}); err == nil {
+			t.Fatalf("--min-profile-version %s accepted", bad)
+		}
+	}
+}

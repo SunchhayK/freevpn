@@ -396,5 +396,157 @@ class TestIndexIntegrity(unittest.TestCase):
                 self.assertEqual(versions, {cache.group(1)})
 
 
+
+class TestForcedSetupUpdate(unittest.TestCase):
+    """Existing browsers are sent through Phone Setup again for the v2 relay profile."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        cls.app = (WEB_UI / "app.js").read_text(encoding="utf-8")
+        cls.install = (STATIC / "install.js").read_text(encoding="utf-8")
+        cls.css = (WEB_UI / "style.css").read_text(encoding="utf-8")
+        start = cls.html.index('id="setupModal"')
+        cls.setup = cls.html[start:cls.html.index("<!-- Devices -->", start)]
+
+    def _fn(self, name: str) -> str:
+        start = self.app.index(f"function {name}(")
+        return self.app[start:self.app.index("\n  }\n", start)]
+
+    def test_banner_and_footer_markup(self):
+        body = self.setup[self.setup.index('class="modal-body"'):]
+        banner = body.index('id="setupUpdateBanner"')
+        self.assertLess(banner, body.index('id="phoneProgress"'), "banner sits at the top of the sheet")
+        self.assertGreater(body.index('id="setupUpdateFooter"'), body.index('id="otherMethods"'))
+        self.assertRegex(self.setup, r'<div class="setup-update-banner" id="setupUpdateBanner" role="alert"[^>]* hidden>')
+        self.assertRegex(self.setup, r'<div class="setup-update-footer" id="setupUpdateFooter" hidden>')
+        self.assertRegex(
+            self.setup,
+            r'<button class="secondary-btn" id="setupUpdateConfirmBtn" type="button" '
+            r'data-i18n="setup.updateConfirm">',
+        )
+        for key in ("setup.updateTitle", "setup.updateBody", "setup.updateConfirm"):
+            self.assertIn(f'data-i18n="{key}"', self.setup)
+        # Existing ids stay where they were.
+        for elem_id in ("closeSetupBtn", "phoneDoneBtn", "installRelayBtn", "openHiddifyBtn", "copyVlessBtn"):
+            self.assertEqual(self.html.count(f'id="{elem_id}"'), 1, elem_id)
+
+    def test_english_strings(self):
+        src = (STATIC / "i18n.js").read_text(encoding="utf-8")
+        en = src[src.index("en: {"):src.index("es: {")]
+        self.assertIn('"setup.updateTitle": "Setup update required"', en)
+        self.assertIn(
+            '"setup.updateBody": "FreeVPN updated how disconnect and local network bypass work. Reinstall '
+            'your FreeVPN profile below (replaces your old one in place), or switch to Hiddify for 1-tap off."',
+            en,
+        )
+        self.assertIn('"setup.updateConfirm": "I\'ve finished updating my setup"', en)
+        self.assertIn(
+            '"notice.relayOutdated": "This device is still using an older FreeVPN profile. '
+            'Tap Phone Setup to reinstall the updated profile."',
+            en,
+        )
+
+    def test_every_existing_browser_is_forced(self):
+        # Nothing stored means "0": every browser set up before this release
+        # is below setup_version 2 and goes through Phone Setup again.
+        self.assertIn('const SETUP_VERSION_KEY = "freevpn_setup_version";', self.app)
+        self.assertIn("const FORCED_SETUP_MIN = 2;", self.app)
+        needs = self._fn("needsSetupUpdate")
+        self.assertIn("Number(st && st.setup_version) || 0", needs)
+        self.assertIn("if (req < FORCED_SETUP_MIN) return false;", needs)  # older gateways
+        self.assertIn('(Number(readStore(SETUP_VERSION_KEY, "0")) || 0) < req', needs)
+
+    def test_forced_setup_opens_locked_after_status(self):
+        force = self._fn("maybeForceSetup")
+        self.assertIn("needsSetupUpdate(st)", force)
+        self.assertIn('if (!$("tokenModal").hidden) return;', force)
+        self.assertIn("state.setupForced = true;", force)
+        self.assertIn("relayDownloadVersion() >= requiredSetupVersion(st)", force)
+        self.assertLess(force.index("relayDownloadVersion()"), force.index("state.setupForced = true;"))
+        setup = self._fn("openSetup")
+        self.assertIn('{ focus: "setupUpdateBanner", locked: true }', setup)
+        self.assertIn("renderSetupGate();", setup)
+        # Checked after every /api/status render.
+        for fn in ("loadAll", "pollStatus"):
+            body = self.app[self.app.index(f"async function {fn}("):]
+            body = body[:body.index("\n  }\n")]
+            self.assertLess(body.index("renderStatus();"), body.index("maybeForceSetup();"), fn)
+
+    def test_gate_hides_close_and_shows_banner(self):
+        gate = self._fn("renderSetupGate")
+        self.assertIn('$("closeSetupBtn").hidden = forced;', gate)
+        self.assertIn('$("setupUpdateBanner").hidden = !forced;', gate)
+        self.assertIn('$("setupUpdateFooter").hidden = !forced;', gate)
+        self.assertIn('classList.toggle("primary-btn", promoted)', gate)
+        release = self._fn("releaseSetupGate")
+        self.assertIn("state.setupForced = false;", release)
+        self.assertIn("setSetupLocked(false);", release)
+        self.assertIn("entry.locked = locked;", self._fn("setSetupLocked"))
+        done = self._fn("completeSetupUpdate")
+        self.assertIn("writeStore(SETUP_VERSION_KEY, String(req));", done)
+        self.assertIn("releaseSetupGate({ close });", done)
+
+    def test_setup_actions_complete_the_update(self):
+        app = self.app
+        self.assertIn('$("setupUpdateConfirmBtn").onclick = () => completeSetupUpdate({ close: true });', app)
+        self.assertIn('$("phoneDoneBtn").onclick = () => completeSetupUpdate({ close: true });', app)
+        self.assertIn('["downloadConfBtn", "downloadOvpnBtn"].forEach', app)
+        copy = app[app.index('$("copyVlessBtn").onclick'):]
+        self.assertIn("completeSetupUpdate();", copy[:copy.index("};")])
+        deep = app[app.index('["openHiddifyBtn", "openStreisandBtn", "openSingboxBtn"].forEach'):]
+        self.assertIn("completeSetupUpdate();", deep[:deep.index("});\n  });")])
+        relay = app[app.index('["installRelayBtn", "macRelayBtn"].forEach'):]
+        self.assertIn("markSetupAction();", relay[:relay.index("});\n  });")])
+
+    def test_install_link_carries_the_setup_version(self):
+        href = self._fn("relayInstallHref")
+        self.assertIn('(ver ? "&v=" + ver : "")', href)
+        self.assertIn("requiredSetupVersion(state.relay) || requiredSetupVersion(state.status)", href)
+        self.assertIn('const RELAY_DL_VER_KEY = "freevpn_relay_dl_ver";', self.app)
+        self.assertIn("/^\\d{1,5}$/.test(raw)", self._fn("relayDownloadVersion"))
+
+    def test_install_page_records_the_version(self):
+        js = self.install
+        self.assertIn('const VERSION_KEY = "freevpn_relay_dl_ver";', js)
+        self.assertIn("const VERSION = /^[1-9]\\d{0,4}$/;", js)
+        # Read before takeProfile() rewrites the address bar.
+        self.assertLess(js.index("const setupVersion = takeVersion();"), js.index("const profile = takeProfile();"))
+        remember = js[js.index("function remember(at)"):js.index("function renderExpiry()")]
+        self.assertIn("if (setupVersion) localStorage.setItem(VERSION_KEY, setupVersion);", remember)
+        # Only after the profile answered: a failed download completes nothing.
+        body = js[js.index("async function download()"):js.index("function applyPlatform()")]
+        self.assertLess(body.index('setStatus("install.failed", "warn")'), body.index("remember(startedAt)"))
+        take = js[js.index("function takeVersion()"):js.index("function setStatus(")]
+        self.assertIn("VERSION.test(fromUrl)", take)
+        self.assertIn("VERSION.test(saved)", take)
+
+    def test_outdated_profile_notice(self):
+        status = self.app[self.app.index("function renderStatus()"):]
+        self.assertIn(
+            'const relayOutdated = !state.setupForced && Boolean(st.relay_profile_outdated) &&\n'
+            '      (state.platform === "ios" || state.platform === "macos");',
+            status,
+        )
+        order = [status.index(f"}} else if ({name}) {{") for name in ("checkFailed", "relayOutdated", "gatewayDirect")]
+        self.assertEqual(order, sorted(order))
+        self.assertLess(status.index("if (deviceBypassed) {"), order[0])
+        branch = status[order[1]:order[2]]
+        self.assertIn('t("notice.relayOutdated")', branch)
+        self.assertIn('$("noticeSetupBtn").hidden = false;', branch)
+
+    def test_styles_use_the_alert_palette_without_inline_css(self):
+        for sel in (".setup-update-banner {", ".setup-update-footer {", ".setup-update-title {"):
+            self.assertIn(sel, self.css)
+        banner = self.css[self.css.index(".setup-update-banner {"):]
+        banner = banner[:banner.index("}")]
+        self.assertIn("var(--amber-rgb)", banner)
+        self.assertIn("var(--tint-amber)", banner)
+        footer = self.css[self.css.index(".setup-update-footer {"):]
+        self.assertIn("position: sticky;", footer[:footer.index("}")])
+        self.assertNotRegex(self.setup, r'\sstyle="')
+        self.assertNotRegex(self.setup, r'\son[a-z]+="')
+
+
 if __name__ == "__main__":
     unittest.main()

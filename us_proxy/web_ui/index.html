@@ -244,6 +244,12 @@
         <button class="close-x" id="closeSetupBtn" type="button" aria-label="Close" data-i18n-aria-label="btn.close">✕</button>
       </div>
       <div class="modal-body">
+        <!-- Forced setup update (app.js): shown until this browser finishes
+             the Phone Setup version the gateway requires. -->
+        <div class="setup-update-banner" id="setupUpdateBanner" role="alert" tabindex="-1" hidden>
+          <strong class="setup-update-title" data-i18n="setup.updateTitle">Setup update required</strong>
+          <p class="setup-update-body" data-i18n="setup.updateBody">FreeVPN updated how disconnect and local network bypass work. Reinstall your FreeVPN profile below (replaces your old one in place), or switch to Hiddify for 1-tap off.</p>
+        </div>
         <div class="phone-progress" id="phoneProgress" role="status" aria-live="polite">
           <span class="progress-dot" aria-hidden="true"></span>
           <span id="phoneProgressText">Step 1 of 2 · Waiting for your phone...</span>
@@ -426,6 +432,10 @@
             </div>
           </details>
         </details>
+
+        <div class="setup-update-footer" id="setupUpdateFooter" hidden>
+          <button class="secondary-btn" id="setupUpdateConfirmBtn" type="button" data-i18n="setup.updateConfirm">I've finished updating my setup</button>
+        </div>
       </div>
     </div>
   </div>

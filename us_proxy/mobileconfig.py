@@ -22,6 +22,8 @@ from typing import Iterable, List, Sequence
 __all__ = [
     "MOBILECONFIG_CONTENT_TYPE",
     "PROFILE_IDENTIFIER",
+    "PROFILE_VERSION",
+    "PROFILE_VERSION_HEADER",
     "RELAY_PAYLOAD_IDENTIFIER",
     "RELAY_BASIC_USER",
     "build_apple_relay_mobileconfig",
@@ -34,6 +36,14 @@ PROFILE_IDENTIFIER = "com.freevpn.relay.profile"
 RELAY_PAYLOAD_IDENTIFIER = "com.freevpn.relay.managed"
 #: Basic auth user name ``freevpn-relay`` expects with the relay key.
 RELAY_BASIC_USER = "freevpn"
+#: Version of the relay profile this gateway hands out. Bump it whenever the
+#: payload changes in a way installed phones must pick up by reinstalling.
+#: v2 added ``AllowDNSFailover``, the wider local/captive exclusions and the
+#: version header itself; profiles without the header count as v1.
+PROFILE_VERSION = 2
+#: Header each relay CONNECT carries so freevpn-relay (and the gateway it
+#: reports to) can tell an outdated installed profile from a current one.
+PROFILE_VERSION_HEADER = "X-FreeVPN-Profile-Version"
 #: Always reached directly, never through the relay. freevpn-relay refuses
 #: private, link-local and CGNAT destinations, so names that resolve there
 #: (mDNS ``.local``, home-router suffixes, Tailscale's ``ts.net``) would only
@@ -137,6 +147,10 @@ def build_apple_relay_mobileconfig(
     lookup that fails through the relay fall back to the system resolver,
     so a relay that is down or tearing down never breaks name resolution
     for Wi-Fi logins and local hosts.
+
+    Every CONNECT carries :data:`PROFILE_VERSION_HEADER`. The payload UUIDs
+    and identifiers stay fixed per host, so installing a newer version
+    replaces the old profile in place.
     """
     host = clean_hostname(relay_host)
     key = str(relay_key or "").strip()
@@ -162,6 +176,7 @@ def build_apple_relay_mobileconfig(
                 "AdditionalHTTPHeaderFields": {
                     "Proxy-Authorization": f"Basic {basic}",
                     "X-FreeVPN-Relay-Key": key,
+                    PROFILE_VERSION_HEADER: str(PROFILE_VERSION),
                 },
             }
         ],

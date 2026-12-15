@@ -249,6 +249,8 @@ Configure in `docker-compose.yml` or `docker-compose.override.yml` (see [docker-
 - `FREEVPN_ENABLE_TAILSCALE=1`: Start `tailscaled` at boot.
 - `FREEVPN_HOME_ENABLE` (default `1`), `FREEVPN_HOME_COUNTRY`, `FREEVPN_HOME_CITY`, `FREEVPN_HOME_REGION`: The Home Server exit and its location (detected at boot when unset). See [Home Server exit](#home-server-exit-your-own-country).
 - `FREEVPN_RELAY_HOST`: Public TLS hostname of the Apple Network Relay (empty disables it). `FREEVPN_RELAY_PORT` (default `443`) is the port in the profile, `FREEVPN_RELAY_LISTEN_PORT` (default `8443`) the container listen port, and `FREEVPN_RELAY_CERT` / `FREEVPN_RELAY_KEY` (default `/certs/relay.crt`, `/certs/relay.key`) the certificate.
+- `FREEVPN_SETUP_VERSION` (default `2`, never lower): Phone Setup version the web app requires. A browser that finished an older setup opens Phone Setup locked until it reinstalls the relay profile, imports into Hiddify, or confirms. Raise it to send everyone through setup again.
+- `FREEVPN_MIN_RELAY_PROFILE_VERSION` (default `0`, off): Passed to `freevpn-relay --min-profile-version`. Relay profiles older than this get `403` with `Proxy-Status: freevpn-relay; error=proxy_configuration_error`. Profiles from before v2 send no `X-FreeVPN-Profile-Version` header and count as v1.
 
 ### Container hardening
 

@@ -2606,6 +2606,57 @@ kbd {
 .phone-done-text { flex: 1; line-height: 1.35; }
 .phone-done .primary-btn { flex: 0 0 auto; min-height: 40px; }
 
+/* Forced setup update: an amber alert above the steps and a confirm
+   button pinned to the bottom of the sheet (app.js renderSetupGate). */
+.setup-update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 14px;
+  padding: 12px 14px 12px 38px;
+  position: relative;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--amber-rgb), 0.35);
+  background: var(--tint-amber);
+  color: var(--text);
+  outline: none;
+}
+.setup-update-banner::before {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 14px;
+  width: 15px;
+  height: 15px;
+  background: var(--amber);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' fill-rule='evenodd' d='M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM11 8.5h2v5.5h-2zM11 16h2v2h-2z'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='black' fill-rule='evenodd' d='M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM11 8.5h2v5.5h-2zM11 16h2v2h-2z'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.setup-update-title {
+  color: var(--amber);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.setup-update-body {
+  margin: 0;
+  color: var(--text-sec);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.setup-update-footer {
+  position: sticky;
+  bottom: calc(-24px - env(safe-area-inset-bottom));
+  z-index: 1;
+  display: flex;
+  margin: 14px -20px calc(-24px - env(safe-area-inset-bottom));
+  padding: 12px 20px calc(12px + env(safe-area-inset-bottom));
+  border-top: 1px solid var(--hairline);
+  background: var(--card);
+}
+.setup-update-footer .primary-btn,
+.setup-update-footer .secondary-btn { min-height: 48px; font-size: 15px; }
+
 .setup-guide { margin-bottom: 4px; }
 .guide-title {
   margin: 0 0 6px;

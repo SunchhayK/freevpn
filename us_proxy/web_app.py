@@ -748,7 +748,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             return
         try:
             gw.record_relay_event(
-                str(body.get("event") or ""), body.get("rx", 0), body.get("tx", 0)
+                str(body.get("event") or ""),
+                body.get("rx", 0),
+                body.get("tx", 0),
+                profile_version=body.get("profile_version"),
             )
         except (ValueError, OverflowError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)

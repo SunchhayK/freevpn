@@ -12,6 +12,7 @@ import contextlib
 import http.client
 import io
 import json
+import os
 import plistlib
 import re
 import stat
@@ -180,6 +181,28 @@ class TestMobileconfig(unittest.TestCase):
         self.assertEqual(payload["ExcludedDomains"], sorted(mobileconfig.DEFAULT_EXCLUDED_DOMAINS))
         with self.assertRaises(ValueError):
             self.build(excluded_domains=["192.168.1.5"])
+
+    def test_profile_version_header(self):
+        # v2 profiles tell freevpn-relay (and the gateway) which version is installed.
+        self.assertEqual(mobileconfig.PROFILE_VERSION, 2)
+        self.assertEqual(mobileconfig.PROFILE_VERSION_HEADER, "X-FreeVPN-Profile-Version")
+        self.assertIn("PROFILE_VERSION", mobileconfig.__all__)
+        self.assertIn("PROFILE_VERSION_HEADER", mobileconfig.__all__)
+        data = self.build()
+        headers = _relay_payload(data)["Relays"][0]["AdditionalHTTPHeaderFields"]
+        self.assertEqual(headers["X-FreeVPN-Profile-Version"], "2")
+        self.assertIn(b"<key>X-FreeVPN-Profile-Version</key>", data)
+        self.assertIn(b"<string>2</string>", data)
+
+    def test_v2_profile_replaces_v1_in_place(self):
+        # Same identifiers and UUIDs as every earlier profile for this host, so
+        # iOS/macOS replace the installed one instead of adding a second relay.
+        prof = _profile(self.build())
+        payload = prof["PayloadContent"][0]
+        self.assertEqual(prof["PayloadIdentifier"], mobileconfig.PROFILE_IDENTIFIER)
+        self.assertEqual(payload["PayloadIdentifier"], mobileconfig.RELAY_PAYLOAD_IDENTIFIER)
+        self.assertEqual(prof["PayloadUUID"], mobileconfig._payload_uuid(RELAY_HOST, "profile"))
+        self.assertEqual(payload["PayloadUUID"], mobileconfig._payload_uuid(RELAY_HOST, "relay"))
 
     def test_display_name_is_escaped(self):
         data = self.build(display_name='Free <VPN> & "Co"')
@@ -360,6 +383,134 @@ class TestRelayEvents(RelayGatewayTestCase):
         stats = self.gw.tunnel_stats()
         self.assertEqual((stats["tunnel_rx_bytes"], stats["tunnel_tx_bytes"]), (linux_gateway.RELAY_COUNTER_MAX, 0))
         self.assertEqual(linux_gateway.RELAY_COUNTER_MAX, 2**53)
+
+
+class TestRelayProfileVersion(RelayGatewayTestCase):
+    """Profile versions reported by freevpn-relay and the setup version the PWA enforces."""
+
+    def gateway(self, **kwargs: Any):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FREEVPN_SETUP_VERSION", None)
+            os.environ.pop("FREEVPN_MIN_RELAY_PROFILE_VERSION", None)
+            gw, _ = _relay_gateway(self.tmp, **kwargs)
+        gw.bootstrap()
+        return gw
+
+    def test_setup_version_follows_profile_version(self):
+        self.assertEqual(linux_gateway.SETUP_VERSION, mobileconfig.PROFILE_VERSION)
+        self.assertIn("SETUP_VERSION", linux_gateway.__all__)
+
+    def test_status_exposes_versions(self):
+        from us_proxy import __version__
+
+        st = self.gateway().status()
+        self.assertEqual(st["setup_version"], 2)
+        self.assertEqual(st["relay_profile_version"], 2)
+        self.assertIs(st["relay_profile_outdated"], False)
+        self.assertEqual(st["app_version"], __version__)
+
+    def test_relay_config_exposes_versions(self):
+        cfg = self.gateway(public_url="https://freevpn.labyrinth.buzz").relay_config()
+        self.assertEqual(cfg["setup_version"], 2)
+        self.assertEqual(cfg["profile_version"], 2)
+
+    def test_outdated_profile_flagged_then_cleared(self):
+        gw = self.gateway()
+        gw.record_relay_event("connect", profile_version=1)
+        self.assertIs(gw.status()["relay_profile_outdated"], True)
+        self.assertEqual(gw._relay_last_profile_version, 1)
+        gw.record_relay_event("disconnect")  # no version: leaves the flag alone
+        self.assertIs(gw.status()["relay_profile_outdated"], True)
+        gw.record_relay_event("connect", profile_version=2)
+        self.assertIs(gw.status()["relay_profile_outdated"], False)
+        self.assertEqual(gw._relay_last_profile_version, 2)
+        gw.record_relay_event("connect", profile_version=3)  # newer than this gateway: fine
+        self.assertIs(gw.status()["relay_profile_outdated"], False)
+
+    def test_events_without_version_never_flag(self):
+        gw = self.gateway()
+        gw.record_relay_event("connect")
+        gw.record_relay_event("activity", 10, 20)
+        self.assertIs(gw.status()["relay_profile_outdated"], False)
+        self.assertEqual(gw._relay_last_profile_version, 0)
+
+    def test_refused_outdated_connect_is_not_a_connection(self):
+        # freevpn-relay --min-profile-version reports a refused CONNECT as a
+        # byte-less activity event: flag it, but no phone is connected.
+        gw = self.gateway()
+        gw.record_relay_event("activity", 0, 0, profile_version=1)
+        st = gw.status()
+        self.assertIs(st["relay_profile_outdated"], True)
+        self.assertEqual(st["tunnel_total_conns"], 0)
+        self.assertEqual(st["tunnel_active_conns"], 0)
+        self.assertFalse(st["tunnel_connected"])
+        self.assertIsNone(st["tunnel_last_activity"])
+
+    def test_outdated_flag_needs_relay_enabled(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FREEVPN_SETUP_VERSION", None)
+            gw, _ = make_gateway(self.tmp)
+        gw.bootstrap()
+        gw.record_relay_event("connect", profile_version=1)
+        self.assertIs(gw.status()["relay_profile_outdated"], False)
+
+    def test_invalid_profile_version_rejected(self):
+        gw = self.gateway()
+        for bad in (0, -1, 10001, True, False, 1.0, 2.5, "2", [2], float("inf")):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                gw.record_relay_event("connect", profile_version=bad)
+        st = gw.status()
+        self.assertIs(st["relay_profile_outdated"], False)
+        self.assertEqual(st["tunnel_total_conns"], 0)
+        gw.record_relay_event("connect", profile_version=10000)  # the cap itself is fine
+
+    def test_setup_version_env_and_argument(self):
+        cases = (
+            ({"FREEVPN_SETUP_VERSION": "5"}, None, 5),
+            ({"FREEVPN_SETUP_VERSION": " 3 "}, None, 3),
+            ({"FREEVPN_SETUP_VERSION": "1"}, None, 2),  # never below the profile version
+            ({"FREEVPN_SETUP_VERSION": "0"}, None, 2),
+            ({"FREEVPN_SETUP_VERSION": "-4"}, None, 2),
+            ({"FREEVPN_SETUP_VERSION": "abc"}, None, 2),
+            ({"FREEVPN_SETUP_VERSION": ""}, None, 2),
+            ({}, None, 2),
+            ({"FREEVPN_SETUP_VERSION": "9"}, 4, 4),  # the argument wins
+            ({}, 1, 2),
+        )
+        for env, arg, want in cases:
+            with self.subTest(env=env, arg=arg), mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch("builtins.print"):
+                if "FREEVPN_SETUP_VERSION" not in env:
+                    os.environ.pop("FREEVPN_SETUP_VERSION", None)
+                kwargs = {} if arg is None else {"setup_version": arg}
+                gw, _ = _relay_gateway(tempfile.mkdtemp(dir=self.tmp), **kwargs)
+                self.assertEqual(gw.setup_version, want)
+                self.assertEqual(gw.status()["setup_version"], want)
+
+    def test_min_relay_profile_version_env_and_argument(self):
+        cases = (
+            ({}, None, 0),
+            ({"FREEVPN_MIN_RELAY_PROFILE_VERSION": "2"}, None, 2),
+            ({"FREEVPN_MIN_RELAY_PROFILE_VERSION": "0"}, None, 0),
+            ({"FREEVPN_MIN_RELAY_PROFILE_VERSION": "-1"}, None, 0),
+            ({"FREEVPN_MIN_RELAY_PROFILE_VERSION": "two"}, None, 0),
+            ({"FREEVPN_MIN_RELAY_PROFILE_VERSION": "2"}, 0, 0),  # the argument wins
+            ({}, 3, 3),
+        )
+        for env, arg, want in cases:
+            with self.subTest(env=env, arg=arg), mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch("builtins.print"):
+                if "FREEVPN_MIN_RELAY_PROFILE_VERSION" not in env:
+                    os.environ.pop("FREEVPN_MIN_RELAY_PROFILE_VERSION", None)
+                kwargs = {} if arg is None else {"min_relay_profile_version": arg}
+                gw, _ = _relay_gateway(tempfile.mkdtemp(dir=self.tmp), **kwargs)
+                self.assertEqual(gw.min_relay_profile_version, want)
+                argv = gw._relay_command("/usr/local/bin/freevpn-relay")
+                if want:
+                    i = argv.index("--min-profile-version")
+                    self.assertEqual(argv[i + 1], str(want))
+                else:
+                    self.assertNotIn("--min-profile-version", argv)
 
 
 class TestRelayRespectsUserDisconnect(RelayGatewayTestCase):
@@ -649,8 +800,10 @@ class TestRelayConfigRoute(RelayHttpTestCase):
         cfg = json.loads(raw)
         self.assertEqual(
             sorted(cfg),
-            sorted(["ok", "enabled", "ready", "host", "port", "relay_url", "mobileconfig_url", "excluded_domains"]),
+            sorted(["ok", "enabled", "ready", "host", "port", "relay_url", "mobileconfig_url", "excluded_domains",
+                    "setup_version", "profile_version"]),
         )
+        self.assertEqual((cfg["setup_version"], cfg["profile_version"]), (2, 2))
         self.assertTrue(cfg["enabled"] and cfg["ready"])
         self.assertTrue(cfg["mobileconfig_url"].startswith("https://freevpn.labyrinth.buzz/api/relay/apple.mobileconfig?key="))
 
@@ -660,6 +813,9 @@ class TestRelayConfigRoute(RelayHttpTestCase):
         self.assertEqual(status, 200)
         self.assertTrue(st["relay_enabled"])
         self.assertTrue(st["relay_ready"])
+        self.assertEqual(st["setup_version"], 2)
+        self.assertEqual(st["relay_profile_version"], 2)
+        self.assertIs(st["relay_profile_outdated"], False)
 
 
 class TestInstallRoute(RelayHttpTestCase):
@@ -853,6 +1009,29 @@ class TestRelayEventRoute(RelayHttpTestCase):
             with self.subTest(header=name):
                 status, _ = self.post({"event": "connect"}, self.internal(**{name: "203.0.113.5"}))
                 self.assertEqual(status, 403)
+        self.assertEqual(self.server.gw.tunnel_stats()["tunnel_total_conns"], 0)
+
+    def test_profile_version_is_forwarded(self):
+        status, data = self.post({"event": "connect", "profile_version": 1}, self.internal())
+        self.assertEqual((status, data), (200, {"ok": True}))
+        self.assertEqual(self.server.gw._relay_last_profile_version, 1)
+        self.assertIs(self.server.gw.status()["relay_profile_outdated"], True)
+        status, _ = self.post({"event": "connect", "profile_version": 2}, self.internal())
+        self.assertEqual(status, 200)
+        self.assertIs(self.server.gw.status()["relay_profile_outdated"], False)
+        # What freevpn-relay sends for a CONNECT --min-profile-version refused.
+        status, _ = self.post({"event": "activity", "rx": 0, "tx": 0, "profile_version": 1}, self.internal())
+        self.assertEqual(status, 200)
+        self.assertIs(self.server.gw.status()["relay_profile_outdated"], True)
+
+    def test_bad_profile_version_is_400(self):
+        for body in (b'{"event":"connect","profile_version":0}', b'{"event":"connect","profile_version":"2"}',
+                     b'{"event":"connect","profile_version":2.5}', b'{"event":"connect","profile_version":true}',
+                     b'{"event":"connect","profile_version":1e400}'):
+            with self.subTest(body=body):
+                status, data = self._post_raw(body)
+                self.assertEqual(status, 400)
+                self.assertIn("profile_version", data["error"])
         self.assertEqual(self.server.gw.tunnel_stats()["tunnel_total_conns"], 0)
 
     def test_bad_event_is_400(self):
