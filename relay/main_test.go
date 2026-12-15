@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -767,5 +768,153 @@ func TestExtendedConnectIs501(t *testing.T) {
 	}
 	if got := rec.Header().Get("Proxy-Status"); got != "freevpn-relay; error=http_protocol_error" {
 		t.Fatalf("Proxy-Status %q", got)
+	}
+}
+
+// logCapture collects relay log lines; handlers log from their own goroutines.
+type logCapture struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *logCapture) logf(format string, args ...any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lines = append(c.lines, fmt.Sprintf(format, args...))
+}
+
+func (c *logCapture) all() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.lines...)
+}
+
+func (c *logCapture) has(sub string) bool {
+	for _, line := range c.all() {
+		if strings.Contains(line, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRefusedConnectsAreLogged(t *testing.T) {
+	refused := func() string {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		ln.Close()
+		return addr
+	}()
+	failingDNS := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("no DNS in this test")
+	}}
+	logs := &logCapture{}
+	tr := startRelayWith(t, false, nil, func(rl *relay) {
+		rl.resolver = failingDNS
+		rl.logf = logs.logf
+	})
+	open := startRelayWith(t, true, nil, func(rl *relay) { rl.logf = logs.logf })
+	for _, c := range []struct {
+		tr     testRelay
+		target string
+		want   string
+	}{
+		{tr, "no-such-host.example:443", "CONNECT no-such-host.example:443 -> 502 (dns_error): "},
+		{tr, "10.0.0.1:443", "CONNECT 10.0.0.1:443 -> 403 (destination_ip_prohibited): destination not allowed"},
+		{open, refused, "CONNECT " + refused + " -> 502 (connection_refused): "},
+	} {
+		resp, _ := c.tr.h2Connect(t, c.target, keyHeaders())
+		if resp.StatusCode < 400 {
+			t.Fatalf("%s: status %d, want an error", c.target, resp.StatusCode)
+		}
+		if !logs.has(c.want) {
+			t.Fatalf("no log line containing %q in %q", c.want, logs.all())
+		}
+	}
+}
+
+func TestAuthFailuresLoggedWithoutSecrets(t *testing.T) {
+	echo := echoServer(t)
+	logs := &logCapture{}
+	tr := startRelayWith(t, true, nil, func(rl *relay) { rl.logf = logs.logf })
+	const wrongKey = "wrong-key-should-not-be-logged-123"
+	// Right key with the wrong user: the real secret is on the wire.
+	resp, _ := tr.h2Connect(t, echo, basicHeaders("admin", testKey))
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("status %d, want 407", resp.StatusCode)
+	}
+	resp, _ = tr.h2Connect(t, echo, http.Header{keyHeader: {wrongKey}})
+	if resp.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("status %d, want 407", resp.StatusCode)
+	}
+	_, _, h1 := tr.h1Connect(t, echo, "Proxy-Authorization: Basic "+base64.StdEncoding.EncodeToString([]byte(basicUser+":"+wrongKey))+"\r\n")
+	if h1.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("h1 status %d, want 407", h1.StatusCode)
+	}
+	// A successful tunnel logs nothing.
+	ok, _ := tr.h2Connect(t, echo, keyHeaders())
+	if ok.StatusCode != http.StatusOK {
+		t.Fatalf("status %d, want 200", ok.StatusCode)
+	}
+	lines := logs.all()
+	if len(lines) != 3 {
+		t.Fatalf("want 3 log lines, got %q", lines)
+	}
+	want := "CONNECT " + echo + " -> 407 (unauthorized)"
+	secrets := []string{
+		testKey, wrongKey, keyHeader, "Proxy-Authorization", "Basic ",
+		base64.StdEncoding.EncodeToString([]byte("admin:" + testKey)),
+		base64.StdEncoding.EncodeToString([]byte(basicUser + ":" + wrongKey)),
+	}
+	for _, line := range lines {
+		if line != want {
+			t.Errorf("log line %q, want %q", line, want)
+		}
+		for _, s := range secrets {
+			if strings.Contains(line, s) {
+				t.Errorf("log line %q leaks %q", line, s)
+			}
+		}
+	}
+}
+
+func TestNonConnectNotLogged(t *testing.T) {
+	logs := &logCapture{}
+	tr := startRelayWith(t, true, nil, func(rl *relay) { rl.logf = logs.logf })
+	resp, err := tr.h2Client(t).Get("https://" + tr.addr + "/wp-login.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if lines := logs.all(); len(lines) != 0 {
+		t.Fatalf("scanner 404 logged: %q", lines)
+	}
+}
+
+func TestLogTargetCannotForgeLines(t *testing.T) {
+	if got := logTarget("example.com:443"); got != "example.com:443" {
+		t.Fatalf("plain target %q", got)
+	}
+	if got := logTarget("evil\nCONNECT x -> 200"); strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("newline survived: %q", got)
+	}
+	long := logTarget(strings.Repeat("a", 5000))
+	if len(long) > maxLoggedTarget+3 {
+		t.Fatalf("long target logged at %d bytes", len(long))
+	}
+	if got := logTarget(""); got != `""` {
+		t.Fatalf("empty target %q", got)
+	}
+}
+
+func TestDNSDialTimeoutFailsOverFast(t *testing.T) {
+	if dnsDialTimeout != 3*time.Second {
+		t.Fatalf("dnsDialTimeout %v, want 3s", dnsDialTimeout)
 	}
 }

@@ -830,8 +830,13 @@
     const noticeEl = $("deviceNotice");
     // VPN off while a phone still sends traffic through the gateway (Apple
     // Network Relay profile or a Quick Tunnel app left on): it now goes out
-    // directly, and only the phone can stop that.
-    const gatewayDirect = !running && !busy && Boolean(st.tunnel_connected);
+    // directly, and only the phone can stop that. phone_direct_active ignores
+    // the tunnels Disconnect itself closed and clears ~15 s after the phone
+    // stops; older gateways only report tunnel_connected.
+    const phoneDirect = st.phone_direct_active !== undefined
+      ? Boolean(st.phone_direct_active)
+      : Boolean(st.tunnel_connected);
+    const gatewayDirect = !running && !busy && phoneDirect;
     $("noticeRecheckBtn").hidden = gatewayDirect && !deviceBypassed && !checkFailed;
     if (deviceBypassed) {
       $("deviceNoticeText").textContent = t(onPhone ? "notice.bypassedPhone" : "notice.bypassedDevice", {

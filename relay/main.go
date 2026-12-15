@@ -12,7 +12,9 @@
 // the new route instead of waiting on sockets bound to the old one.
 //
 // Error responses carry an RFC 9209 Proxy-Status header. Without it iOS
-// reports any non-2xx answer as "Unknown server error" on the relay.
+// reports any non-2xx answer as "Unknown server error" on the relay. Each
+// refused CONNECT also logs one line (target, status, error type, cause) so
+// those errors can be traced; credentials and headers are never logged.
 //
 // Standard library only.
 package main
@@ -47,6 +49,7 @@ const (
 	internalHeader  = "X-FreeVPN-Internal-Key"
 	basicUser       = "freevpn"
 	dialTimeout     = 15 * time.Second
+	dnsDialTimeout  = 3 * time.Second
 	copyBufferSize  = 32 * 1024
 	activityEvery   = time.Second
 	notifyTimeout   = 3 * time.Second
@@ -56,6 +59,9 @@ const (
 	// authenticated client that goes quiet cannot pin sockets forever.
 	tunnelIdle        = 10 * time.Minute
 	defaultMaxTunnels = 512
+	// maxLoggedTarget caps how much of a client-chosen CONNECT target a log
+	// line repeats.
+	maxLoggedTarget = 256
 )
 
 type config struct {
@@ -273,6 +279,8 @@ type relay struct {
 	notify       *notifier
 	// slots bounds concurrent tunnels; a full channel answers 503.
 	slots chan struct{}
+	// logf records refused CONNECTs (log.Printf; tests capture it).
+	logf func(format string, args ...any)
 
 	mu      sync.Mutex
 	tunnels map[*tunnel]struct{}
@@ -369,7 +377,9 @@ func newRelay(cfg config, key string, n *notifier) *relay {
 				if strings.HasPrefix(network, "tcp") {
 					proto = "tcp4"
 				}
-				d := net.Dialer{Timeout: 5 * time.Second, Control: control}
+				// Short per-server timeout: a dropped UDP packet fails over
+				// to the next server instead of eating the dial budget.
+				d := net.Dialer{Timeout: dnsDialTimeout, Control: control}
 				return d.DialContext(ctx, proto, server)
 			},
 		}
@@ -381,6 +391,7 @@ func newRelay(cfg config, key string, n *notifier) *relay {
 	return &relay{
 		key: []byte(key), allowPrivate: cfg.AllowPrivate, dialer: dialer, resolver: resolver, notify: n,
 		slots: make(chan struct{}, maxTunnels), tunnels: make(map[*tunnel]struct{}),
+		logf: log.Printf,
 	}
 }
 
@@ -507,10 +518,43 @@ func proxyStatus(err error) (int, string) {
 }
 
 // proxyError answers with status and a Proxy-Status header naming the relay
-// and the error type, e.g. "freevpn-relay; error=dns_error".
-func proxyError(w http.ResponseWriter, status int, errType string) {
+// and the error type, e.g. "freevpn-relay; error=dns_error", and logs one
+// line naming the target and cause. Nothing from the request but its target
+// is logged: never the Proxy-Authorization or relay key headers.
+func (rl *relay) proxyError(w http.ResponseWriter, target string, status int, errType string, cause error) {
+	if cause != nil {
+		rl.logf("CONNECT %s -> %d (%s): %v", logTarget(target), status, errType, cause)
+	} else {
+		rl.logf("CONNECT %s -> %d (%s)", logTarget(target), status, errType)
+	}
 	w.Header().Set("Proxy-Status", "freevpn-relay; error="+errType)
 	http.Error(w, http.StatusText(status), status)
+}
+
+// logTarget quotes a client-chosen CONNECT target for a log line, so control
+// characters cannot forge log lines, and caps its length.
+func logTarget(target string) string {
+	if len(target) > maxLoggedTarget {
+		target = target[:maxLoggedTarget] + "..."
+	}
+	if target == "" {
+		return `""`
+	}
+	q := strconv.Quote(target)
+	if q[1:len(q)-1] == target {
+		return target // plain host:port needs no quotes
+	}
+	return q
+}
+
+func connectTarget(r *http.Request) string {
+	if r.Host != "" {
+		return r.Host
+	}
+	if r.URL != nil {
+		return r.URL.Host
+	}
+	return ""
 }
 
 func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -519,25 +563,24 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "404 page not found", http.StatusNotFound)
 		return
 	}
+	target := connectTarget(r)
 	if !rl.authorized(r) {
+		// An outdated profile (rotated relay key) shows up here.
+		rl.logf("CONNECT %s -> %d (unauthorized)", logTarget(target), http.StatusProxyAuthRequired)
 		w.Header().Set("Proxy-Authenticate", `Basic realm="FreeVPN"`)
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
 	if r.Header.Get(":protocol") != "" || (r.ProtoMajor == 2 && r.Proto != "HTTP/2.0") {
 		// Extended CONNECT (e.g. connect-udp) is not supported.
-		proxyError(w, http.StatusNotImplemented, "http_protocol_error")
+		rl.proxyError(w, target, http.StatusNotImplemented, "http_protocol_error", nil)
 		return
-	}
-	target := r.Host
-	if target == "" && r.URL != nil {
-		target = r.URL.Host
 	}
 	select {
 	case rl.slots <- struct{}{}:
 		defer func() { <-rl.slots }()
 	default:
-		proxyError(w, http.StatusServiceUnavailable, "connection_limit_reached")
+		rl.proxyError(w, target, http.StatusServiceUnavailable, "connection_limit_reached", nil)
 		return
 	}
 	t := rl.track()
@@ -552,7 +595,7 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		status, errType := proxyStatus(err)
-		proxyError(w, status, errType)
+		rl.proxyError(w, target, status, errType, err)
 		return
 	}
 	rl.notify.send(event{Event: "connect"})

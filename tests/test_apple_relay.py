@@ -27,6 +27,7 @@ from unittest import mock
 from us_proxy import linux_gateway, mobileconfig, web_app
 from us_proxy.web_routes import load_routes
 
+from test_gateway_devices import connect as connect_gateway
 from test_gateway_devices import make_gateway
 
 TOKEN = "relay-test-token"
@@ -160,6 +161,18 @@ class TestMobileconfig(unittest.TestCase):
         for bad in ("", "   ", "abc\r\nX-Evil: 1", "has space", "tab\tkey"):
             with self.subTest(key=bad), self.assertRaises(ValueError):
                 self.build(relay_key=bad)
+
+    def test_lan_router_and_captive_names_stay_direct(self):
+        # These resolve to LAN addresses (or are captive checks) that
+        # freevpn-relay refuses with 403/502, so iOS must go direct.
+        excluded = _relay_payload(self.build())["ExcludedDomains"]
+        for domain in (
+            "home", "corp", "intranet", "localnet", "private", "connectivitycheck.gstatic.com",
+            "plex.direct", "fritz.box", "router.asus.com", "tplinkwifi.net", "mywifiext.net",
+        ):
+            self.assertIn(domain, excluded)
+            self.assertEqual(mobileconfig.clean_hostname(domain, allow_ip=False), domain)
+        self.assertEqual(len(set(mobileconfig.DEFAULT_EXCLUDED_DOMAINS)), len(mobileconfig.DEFAULT_EXCLUDED_DOMAINS))
 
     def test_ip_literals_never_listed_as_excluded_domains(self):
         payload = _relay_payload(self.build(relay_host="203.0.113.9"))
@@ -347,6 +360,205 @@ class TestRelayEvents(RelayGatewayTestCase):
         stats = self.gw.tunnel_stats()
         self.assertEqual((stats["tunnel_rx_bytes"], stats["tunnel_tx_bytes"]), (linux_gateway.RELAY_COUNTER_MAX, 0))
         self.assertEqual(linux_gateway.RELAY_COUNTER_MAX, 2**53)
+
+
+class TestRelayRespectsUserDisconnect(RelayGatewayTestCase):
+    """An iOS relay profile keeps sending CONNECTs after the user turns the VPN off.
+
+    Those must never re-enable the VPN (and arm the kill switch) on their own:
+    only an explicit connect lifts the block, and it survives a restart.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.gw = self._gateway()
+        self.gw.bootstrap()
+        connect_gateway(self.gw)
+
+    def _gateway(self):
+        gw, _ = _relay_gateway(self.tmp, enable_phone_auto_connect=True)
+        return gw
+
+    def _disconnect(self, gw=None, *, use_async: bool = False) -> None:
+        gw = gw or self.gw
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            if use_async:
+                gw.disconnect_async(delay=0)
+                for thread in threading.enumerate():
+                    if thread.name == "freevpn-disconnect":
+                        thread.join(5)
+            else:
+                gw.disconnect()
+        self.assertFalse(gw.status()["disconnecting"])
+
+    def _relay_arrival_after_hold(self, gw) -> mock.Mock:
+        """A relay CONNECT long after the disconnect, with the tunnel quiet."""
+        while gw._tunnel_active_conns:
+            gw.record_tunnel_disconnect()
+        gw._tunnel_last_activity = 0.0
+        gw._last_user_disconnect_at -= linux_gateway.PHONE_AUTOCONNECT_HOLD + 1
+        with mock.patch.object(gw, "connect", return_value={"ok": True}) as conn:
+            gw.record_relay_event("connect")
+            for thread in (gw._phone_ac_thread, gw._async_thread):
+                if thread is not None:
+                    thread.join(5)
+        return conn
+
+    def test_relay_connect_after_disconnect_does_not_auto_connect(self):
+        self._disconnect()
+        self.assertTrue(self.gw._relay_auto_connect_blocked)
+        conn = self._relay_arrival_after_hold(self.gw)
+        conn.assert_not_called()
+        self.assertTrue(self.gw._user_disconnected)
+        self.assertFalse(self.gw.status()["connecting"])
+
+    def test_relay_connect_after_disconnect_async_does_not_auto_connect(self):
+        self._disconnect(use_async=True)
+        self.assertTrue(self.gw._relay_auto_connect_blocked)
+        self._relay_arrival_after_hold(self.gw).assert_not_called()
+        self.assertTrue(self.gw._user_disconnected)
+
+    def test_quick_tunnel_arrival_is_unaffected(self):
+        # A phone turning its Hiddify tunnel on is an explicit act: it still
+        # auto-connects once the cooldown has passed.
+        self._disconnect()
+        self.gw._last_user_disconnect_at -= linux_gateway.PHONE_AUTOCONNECT_HOLD + 1
+        self.gw._tunnel_last_activity = 0.0
+        with mock.patch.object(self.gw, "connect", return_value={"ok": True}) as conn:
+            self.gw.record_tunnel_connect()
+            self.gw._phone_ac_thread.join(5)
+            self.gw._async_thread.join(5)
+        conn.assert_called_once_with(country="US", provider=None, _automatic=True)
+
+    def test_block_survives_restart(self):
+        self._disconnect()
+        saved = json.loads(self.gw.state_file.read_text(encoding="utf-8"))
+        self.assertIs(saved["relay_auto_connect_blocked"], True)
+        restarted = self._gateway()
+        self.assertTrue(restarted._relay_auto_connect_blocked)
+        # Fresh process: no disconnect timestamp, so no cooldown either.
+        self.assertEqual(restarted._last_user_disconnect_at, 0.0)
+        self._relay_arrival_after_hold(restarted).assert_not_called()
+
+    def test_state_without_the_key_follows_user_disconnected(self):
+        for user_disconnected, blocked in ((True, True), (False, False), (None, False)):
+            with self.subTest(user_disconnected=user_disconnected):
+                raw = {"killswitch": True}
+                if user_disconnected is not None:
+                    raw["user_disconnected"] = user_disconnected
+                self.gw.state_file.write_text(json.dumps(raw), encoding="utf-8")
+                self.assertIs(self._gateway()._relay_auto_connect_blocked, blocked)
+
+    def test_explicit_connect_clears_the_block(self):
+        self._disconnect()
+        with mock.patch.object(linux_gateway.vpn_providers, "fetch_all_servers", return_value=([], {})), \
+                mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            self.gw.connect(country="US")
+        self.assertFalse(self.gw._relay_auto_connect_blocked)
+        saved = json.loads(self.gw.state_file.read_text(encoding="utf-8"))
+        self.assertIs(saved["relay_auto_connect_blocked"], False)
+        conn = self._relay_arrival_after_hold(self.gw)
+        conn.assert_called_once_with(country="US", provider=None, _automatic=True)
+
+    def test_only_explicit_connects_clear_the_block(self):
+        self._disconnect()
+        with mock.patch.object(self.gw, "connect", return_value={}):
+            for kwargs in ({"_automatic": True}, {"_resume": True}):
+                with self.subTest(**kwargs):
+                    self.gw.connect_async(country="US", **kwargs)
+                    self.gw._async_thread.join(5)
+                    self.assertTrue(self.gw._relay_auto_connect_blocked)
+            self.gw.connect_async(country="US")
+            self.gw._async_thread.join(5)
+        self.assertFalse(self.gw._relay_auto_connect_blocked)
+
+    def test_prepare_phone_clears_the_block(self):
+        self._disconnect()
+        with mock.patch.object(self.gw, "connect_async", return_value={}):
+            self.gw.prepare_phone(connect=False)
+            self.assertTrue(self.gw._relay_auto_connect_blocked)
+            self.assertEqual(self.gw.prepare_phone(connect=True)["vpn"], "starting")
+        self.assertFalse(self.gw._relay_auto_connect_blocked)
+
+
+class TestPhoneDirectActive(RelayGatewayTestCase):
+    """``phone_direct_active``: a phone going out eth0 while the VPN is off."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.gw, _ = _relay_gateway(self.tmp)
+        self.gw.bootstrap()
+
+    def direct(self) -> bool:
+        return self.gw.status()["phone_direct_active"]
+
+    def _disconnect_closing_tunnels(self) -> None:
+        """Disconnect while a phone is on the relay; SIGHUP then closes its tunnel."""
+        connect_gateway(self.gw)
+        self.gw.record_relay_event("connect")
+        self.gw.record_relay_event("activity", rx=500, tx=5000)
+        self.assertFalse(self.direct())  # the VPN is on
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            self.gw.disconnect()
+        # freevpn-relay flushes the closed tunnel's last bytes, then reports it.
+        self.gw.record_relay_event("activity", rx=10, tx=20)
+        self.gw.record_relay_event("disconnect")
+
+    def _later(self) -> None:
+        """Move everything recorded so far back past DIRECT_TRAFFIC_GRACE."""
+        shift = linux_gateway.DIRECT_TRAFFIC_GRACE + 1
+        self.gw._last_user_disconnect_at -= shift
+        self.gw._tunnel_last_traffic_at -= shift
+        self.gw._tunnel_last_activity -= shift
+
+    def test_fresh_gateway_is_not_direct(self):
+        self.assertFalse(self.direct())
+
+    def test_no_false_positive_right_after_disconnect(self):
+        self._disconnect_closing_tunnels()
+        st = self.gw.status()
+        self.assertFalse(st["phone_direct_active"])
+        # tunnel_connected keeps its old meaning for older UIs.
+        self.assertTrue(st["tunnel_connected"])
+        self.assertEqual(st["tunnel_active_conns"], 0)
+
+    def test_open_tunnel_while_off_is_direct(self):
+        self._disconnect_closing_tunnels()
+        self._later()
+        self.assertFalse(self.direct())
+        self.gw.record_relay_event("connect")
+        self.assertTrue(self.direct())
+        self.gw.record_relay_event("disconnect")
+        # The reconnect itself counts as traffic: still direct for a while.
+        self.assertTrue(self.direct())
+
+    def test_traffic_after_disconnect_is_direct_then_expires(self):
+        self._disconnect_closing_tunnels()
+        self._later()
+        self.gw.record_tunnel_activity(100, 200)
+        self.assertTrue(self.direct())
+        self.gw._tunnel_last_traffic_at -= linux_gateway.DIRECT_TRAFFIC_WINDOW + 0.5
+        self.assertFalse(self.direct())
+        # tunnel_connected would still say True for up to 120 s.
+        self.assertTrue(self.gw.status()["tunnel_connected"])
+
+    def test_empty_activity_and_closes_are_not_traffic(self):
+        self._disconnect_closing_tunnels()
+        self._later()
+        self.gw.record_tunnel_activity(0, 0)
+        self.gw.record_tunnel_disconnect()
+        self.assertFalse(self.direct())
+
+    def test_vpn_running_or_kill_switch_closed_is_not_direct(self):
+        connect_gateway(self.gw)
+        self.gw.record_relay_event("connect")
+        self.assertFalse(self.direct())
+        # VPN dropped with the kill switch armed: the phone is blocked, not direct.
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+            st = self.gw.status()
+        self.assertFalse(st["running"])
+        self.assertFalse(self.gw._user_disconnected)
+        self.assertFalse(st["phone_direct_active"])
 
 
 # -- HTTP ---------------------------------------------------------------------
@@ -674,6 +886,26 @@ class TestRelayUi(unittest.TestCase):
         self.assertIn('id="settingsSteps"', self.html)
         self.assertIn('href="x-apple.systempreferences:com.apple.Profiles-Settings.extension"', self.html)
         self.assertIn("PROFILE_PENDING_MS = 8 * 60 * 1000", self.js)
+
+    def test_gateway_direct_notice_prefers_phone_direct_active(self):
+        # tunnel_connected stays true for 120 s after Disconnect closes the
+        # relay tunnels; phone_direct_active does not count those.
+        self.assertIn("st.phone_direct_active !== undefined", self.js)
+        self.assertIn("const gatewayDirect = !running && !busy && phoneDirect;", self.js)
+        i18n = (STATIC / "i18n.js").read_text(encoding="utf-8")
+        relay = re.search(r'"notice\.gatewayDirectRelay": "([^"]*)"', i18n).group(1)
+        app = re.search(r'"notice\.gatewayDirectApp": "([^"]*)"', i18n).group(1)
+        for text in (relay, app):
+            self.assertNotIn("Unknown server error", text)
+            self.assertIn("VPN is off", text)
+        self.assertIn("Hiddify", relay)
+
+    def test_relay_guide_is_upfront_about_turning_off(self):
+        guide = self.html[self.html.index('id="guideRelay"'):self.html.index("</section>", self.html.index('id="guideRelay"'))]
+        self.assertIn('data-i18n="relay.offNote"', guide)
+        alt = self.html[self.html.index('id="hiddifyAlt"'):self.html.index("</details>", self.html.index('id="hiddifyAlt"'))]
+        self.assertIn('data-i18n="relay.useHiddify"', alt)
+        self.assertIn("1-tap off", alt)
 
 
 class TestInstallPage(unittest.TestCase):
