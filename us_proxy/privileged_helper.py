@@ -53,7 +53,7 @@ __all__ = [
 ]
 
 HELPER_PATH = "/usr/local/libexec/us-proxy-helper"
-HELPER_VERSION = "5"
+HELPER_VERSION = "6"
 SUDOERS_PATH = "/etc/sudoers.d/us-proxy"
 RUNTIME_DIR = "/var/run/us-proxy"
 LAUNCHD_LABEL = "com.usproxy.vpn"
@@ -150,6 +150,10 @@ HELPER_FEATURES = ({STOP_DNS_FEATURE!r},)
 STOP_DNS_RESTORED = {STOP_DNS_RESTORED!r}
 RUNTIME_DIR = Path({RUNTIME_DIR!r})
 LAUNCHD_LABEL = "com.usproxy.vpn"
+#: Each legacy launchd bootout (start and stop alike) gets this long.
+BOOTOUT_TIMEOUT = 1.5
+#: How often ``start`` checks for OpenVPN's pid file and socket.
+START_POLL_INTERVAL = 0.05
 
 ANCHOR = {firewall.ANCHOR!r}
 ANCHOR_PATH = Path({firewall.ANCHOR_PATH!r})
@@ -396,10 +400,10 @@ def _cmd_version(_args: argparse.Namespace) -> int:
 
 def _bootout_legacy_launchd(uid: int) -> None:
     # A bootout of a job that is not loaded returns at once; the short timeout
-    # only bounds a wedged launchd, so a stop never hangs on it.
+    # only bounds a wedged launchd, so neither a start nor a stop hangs on it.
     for target in (f"system/{{LAUNCHD_LABEL}}", f"gui/{{int(uid)}}/{{LAUNCHD_LABEL}}"):
         try:
-            _run([LAUNCHCTL, "bootout", target], timeout=3.0)
+            _run([LAUNCHCTL, "bootout", target], timeout=BOOTOUT_TIMEOUT)
         except subprocess.TimeoutExpired:
             pass
 
@@ -602,7 +606,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
             if cur_pid is not None and _run([KILL, "-0", str(cur_pid)]).returncode != 0:
                 tail = _tail_lines(log_file, 10)
                 _fail(tail or f"OpenVPN process {{cur_pid}} exited before creating management socket")
-        time.sleep(0.15)
+        time.sleep(START_POLL_INTERVAL)
 
     existing: List[str] = []
     for target in (pid_file, log_file, socket_file):

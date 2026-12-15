@@ -28,6 +28,7 @@ from unittest import mock
 
 from us_proxy import cli, geo, pool as pool_module, server as server_module
 from us_proxy import system_proxy, tor_backend, vpngate, vpn_backend
+from us_proxy import latency
 
 
 # ---------------------------------------------------------------------------
@@ -865,7 +866,8 @@ class TestVpnProfileHardening(unittest.TestCase):
         self.assertIn("redirect-gateway def1", lines)
         self.assertIn("dns-updown disable", text)
         self.assertIn("auth-retry nointeract", text)
-        self.assertIn("connect-timeout 10", text)
+        self.assertIn("connect-timeout 5", text)
+        self.assertNotIn("connect-timeout 10", text)
         # Nothing is routed outside the tunnel any more: DNS resolves inside it.
         self.assertNotIn("net_gateway", text)
         for server in ("1.0.0.1", "8.8.8.8", "8.8.4.4", "1.1.1.1", "9.9.9.9"):
@@ -1042,7 +1044,13 @@ class LeakProtectionHarness(unittest.TestCase):
         return vpn_backend.VpnBackend(state_dir=tmp, runner=runner, **kwargs)
 
     def _patch_dns(self, *, previous=("192.168.1.1",), probe=(True, True), resolves=True):
-        """Record every ``system_dns``/``system_proxy`` seam with the scripted verdicts."""
+        """Record every ``system_dns``/``system_proxy`` seam with the scripted verdicts.
+
+        ``probe`` lists one verdict per :data:`vpn_backend.TUNNEL_DNS_SERVERS`
+        entry, in order.  The candidates are probed concurrently, so each
+        verdict is keyed by the resolver asked, not by call order.
+        """
+        verdicts = dict(zip(vpn_backend.TUNNEL_DNS_SERVERS, probe))
         patches = [
             mock.patch.object(
                 vpn_backend.system_proxy,
@@ -1053,7 +1061,9 @@ class LeakProtectionHarness(unittest.TestCase):
                 vpn_backend.system_dns, "get_resolvers", return_value=list(previous)
             ),
             mock.patch.object(
-                vpn_backend.system_dns, "probe", side_effect=list(probe)
+                vpn_backend.system_dns,
+                "probe",
+                side_effect=lambda server, *args, **kwargs: verdicts[server],
             ),
             mock.patch.object(
                 vpn_backend.system_dns, "set_resolvers", return_value=True
@@ -1135,9 +1145,10 @@ class TestVpnLeakProtection(LeakProtectionHarness):
         self.assertEqual(result["service"], self.SERVICE)
         self.assertIs(result["firewall"], True)
         self.assertEqual(result["tunnel_if"], "utun4")
-        # Every candidate is probed first -- a later True outranks an earlier
-        # None -- and only the one that answered is configured.
-        self.assertEqual(
+        # Every candidate is probed first (concurrently, so in any order) --
+        # a later True outranks an earlier None -- and only the one that
+        # answered is configured.
+        self.assertCountEqual(
             [call.args[0] for call in dns.probe.call_args_list],
             ["1.1.1.1", "9.9.9.9"],
         )
@@ -1205,8 +1216,9 @@ class TestVpnLeakProtection(LeakProtectionHarness):
             backend._apply_leak_protection(result)
 
         # ``None`` is "could not ask", not a refusal, so the second candidate is
-        # still probed and, having answered, becomes the resolver.
-        self.assertEqual(
+        # still probed and, having answered, becomes the resolver.  Both are
+        # asked at once, so only the set of calls is fixed, not their order.
+        self.assertCountEqual(
             [call.args[0] for call in dns.probe.call_args_list], ["1.1.1.1", "9.9.9.9"]
         )
         self.assertEqual(result["dns"], "9.9.9.9")
@@ -2248,7 +2260,7 @@ class TestVpnEgress(unittest.TestCase):
                 state_dir=tmp, egress_probe=lambda: US_GEO
             )
 
-        self.assertIs(default._egress_probe, geo.trace_lookup)
+        self.assertIs(default._egress_probe, vpn_backend.default_egress_probe)
         self.assertIsNone(injected._egress_probe)
         self.assertIsNotNone(explicit._egress_probe)
 
@@ -3302,6 +3314,304 @@ class TestVpnLifecycle(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # tor_backend
 # ---------------------------------------------------------------------------
+
+
+def lazy_vpn_server(ip, provider="vpngate-mirror", resolver=None, mergeable=True):
+    """A relay whose profile is fetched on first use, like the VPNGate mirror's."""
+    from us_proxy import vpn_providers
+
+    return vpn_providers.VpnServer(
+        id=f"{provider}:{ip}",
+        provider=provider,
+        provider_name="VPNGate mirror",
+        hostname=f"vpn-{ip}",
+        ip=ip,
+        username="vpn",
+        password="vpn",
+        mergeable=mergeable,
+        _config_resolver=resolver or (lambda timeout, ip=ip: openvpn_config(ip=ip)),
+    )
+
+
+class TestConnectPathSpeed(LeakProtectionHarness):
+    """The connect path's waits, polls and lookups stay short on the live seam."""
+
+    def test_build_profile_fetches_lazy_profiles_of_the_primary_provider_at_once(self):
+        from us_proxy import vpn_providers
+
+        barrier = threading.Barrier(3, timeout=5.0)
+
+        def concurrent(timeout, ip):
+            # Each fetch waits for the other two: a sequential loop would
+            # deadlock here (and fail on the barrier timeout).
+            barrier.wait()
+            return openvpn_config(ip=ip)
+
+        servers = [
+            lazy_vpn_server("10.0.0.1", resolver=lambda t: concurrent(t, "10.0.0.1")),
+            lazy_vpn_server("10.0.0.2", resolver=lambda t: concurrent(t, "10.0.0.2")),
+            lazy_vpn_server("10.0.0.3", resolver=lambda t: concurrent(t, "10.0.0.3")),
+            # Another provider is never merged, so its profile is not fetched.
+            lazy_vpn_server(
+                "10.9.9.9",
+                provider="riseup",
+                resolver=lambda t: self.fail("a non-primary provider was fetched"),
+            ),
+        ]
+        spy = mock.patch.object(
+            vpn_providers,
+            "resolve_configs_parallel",
+            wraps=vpn_providers.resolve_configs_parallel,
+        )
+        with tempfile.TemporaryDirectory() as tmp, spy as parallel:
+            backend = vpn_backend.VpnBackend(state_dir=tmp)
+            text = backend.build_profile(
+                servers, Path(tmp) / "p.ovpn", allow_cert_filter=True
+            ).read_text(encoding="utf-8")
+
+        parallel.assert_called_once()
+        self.assertEqual(
+            [s.ip for s in parallel.call_args.args[0]], ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+        )
+        for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3"):
+            self.assertIn(f"remote {ip} 1194 udp", text)
+        self.assertNotIn("10.9.9.9", text)
+        self.assertEqual(backend.skipped_candidates, [])
+
+    def test_build_profile_reports_failed_lazy_fetches_without_refetching(self):
+        calls = []
+
+        def broken(timeout):
+            calls.append("broken")
+            raise vpn_backend.VpnBackendError("mirror timed out")
+
+        def empty(timeout):
+            calls.append("empty")
+            return ""
+
+        servers = [
+            lazy_vpn_server("10.0.0.1", resolver=broken),
+            lazy_vpn_server("10.0.0.2", resolver=empty),
+            lazy_vpn_server("10.0.0.3"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(state_dir=tmp)
+            text = backend.build_profile(
+                servers, Path(tmp) / "p.ovpn", allow_cert_filter=True
+            ).read_text(encoding="utf-8")
+
+        # The two failures are skipped with the reasons the sequential loop
+        # gave, and neither relay is fetched a second time.
+        self.assertEqual(sorted(calls), ["broken", "empty"])
+        self.assertEqual(
+            backend.skipped_candidates,
+            ["10.0.0.1: mirror timed out", "10.0.0.2: no OpenVPN config"],
+        )
+        self.assertEqual([s.ip for s in backend.usable_candidates], ["10.0.0.3"])
+        self.assertIn("remote 10.0.0.3 1194 udp", text)
+
+    def test_profile_fails_over_after_five_seconds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(state_dir=tmp)
+            text = backend.build_profile([vpn_server()], Path(tmp) / "p.ovpn").read_text("utf-8")
+        self.assertIn("connect-timeout 5", text.splitlines())
+
+    def test_launch_waits_for_launchd_only_while_the_old_job_is_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(state_dir=tmp)
+            remove = backend._launch_commands(FAKE_OPENVPN)[0][2]
+            ownership = backend._ownership_command()[2]
+
+        self.assertNotIn("sleep 1;", remove)
+        self.assertIn(f"/bin/launchctl list {vpn_backend.LAUNCHD_LABEL}", remove)
+        self.assertIn("[ $i -lt 4 ]", remove)
+        self.assertIn("sleep 0.1", remove)
+        self.assertNotIn("sleep 0.5", ownership)
+        self.assertIn("sleep 0.1", ownership)
+        self.assertIn("[ $i -lt 50 ]", ownership)
+
+    def test_default_egress_probe_races_the_fast_sources(self):
+        with mock.patch.object(geo, "fast_egress_probe", return_value=US_GEO) as fast:
+            self.assertIs(vpn_backend.default_egress_probe(), US_GEO)
+        fast.assert_called_once_with(timeout=vpn_backend.LIVE_EGRESS_PROBE_TIMEOUT)
+
+    def test_exit_city_lookup_is_capped_well_under_a_second(self):
+        trace = geo.GeoInfo(ip="47.185.19.135", country_code="US")
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(
+                state_dir=tmp, geo_lookup=lambda **kw: US_GEO, egress_probe=lambda: trace
+            )
+            with mock.patch.object(geo, "ip_location", return_value=None) as lookup:
+                verdict = backend._verify_egress(0.0)
+        self.assertEqual(verdict["egress"], vpn_backend.EGRESS_US)
+        lookup.assert_called_once_with(
+            "47.185.19.135", timeout=vpn_backend.EXIT_LOCATION_TIMEOUT
+        )
+        self.assertLess(vpn_backend.EXIT_LOCATION_TIMEOUT, 1.0)
+
+    def test_live_probe_reuses_the_disk_cache_and_is_capped(self):
+        runner = FakePrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner)
+            with mock.patch.object(latency, "load_disk_cache", return_value=0) as load, \
+                    mock.patch.object(latency, "save_disk_cache", return_value=True) as save, \
+                    mock.patch.object(latency, "probe_servers", return_value={}) as probe:
+                backend._probe_candidates([vpn_server()], {"9.9.9.9"}, live=True)
+
+        load.assert_called_once_with()
+        save.assert_called_once_with()
+        kwargs = probe.call_args.kwargs
+        self.assertIs(kwargs["cache"], latency.DEFAULT_CACHE)
+        self.assertEqual(kwargs["max_wait"], vpn_backend.LIVE_PROBE_MAX_WAIT)
+        self.assertEqual(kwargs["max_wait"], 1.8)
+        self.assertIsInstance(kwargs["cancel_event"], threading.Event)
+        self.assertEqual(kwargs["bad_servers"], {"9.9.9.9"})
+
+    def test_offline_probe_never_touches_the_disk_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(
+                state_dir=tmp, runner=FakePrivilegedRunner(), prober=lambda *a, **k: None
+            )
+            with mock.patch.object(latency, "load_disk_cache") as load, \
+                    mock.patch.object(latency, "save_disk_cache") as save, \
+                    mock.patch.object(latency, "probe_servers", return_value={}) as probe:
+                backend._probe_candidates([vpn_server()], set(), live=False)
+
+        load.assert_not_called()
+        save.assert_not_called()
+        kwargs = probe.call_args.kwargs
+        self.assertNotIn("cache", kwargs)
+        self.assertNotIn("max_wait", kwargs)
+
+    def test_a_stop_request_cancels_the_live_probe(self):
+        runner = FakePrivilegedRunner()
+        seen = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner)
+
+            def probe(servers, **kwargs):
+                backend._request_stop()
+                seen["cancelled"] = kwargs["cancel_event"].wait(2.0)
+                return {}
+
+            with mock.patch.object(latency, "load_disk_cache", return_value=0), \
+                    mock.patch.object(latency, "save_disk_cache", return_value=True), \
+                    mock.patch.object(latency, "probe_servers", side_effect=probe):
+                with backend._cancel_scope(time.time() - 1.0):
+                    backend._probe_candidates([vpn_server()], set(), live=True)
+
+        self.assertTrue(seen["cancelled"])
+
+    def test_live_start_waits_for_the_tunnel_route_before_the_egress_probe(self):
+        runner = SeamPrivilegedRunner()
+        order = []
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(
+                tmp, runner, geo_lookup=lambda **kwargs: US_GEO, openvpn=FAKE_OPENVPN
+            )
+            routes = iter(["", "", "utun4"])
+
+            def tunnel_interface(timeout=3.0):
+                device = next(routes, "utun4")
+                order.append(("route", device))
+                return device
+
+            def verify(timeout=0.0, poll_interval=1.0, target_country=None):
+                order.append(("egress", poll_interval))
+                return {"egress": vpn_backend.EGRESS_NOT_US}
+
+            with mock.patch.object(backend, "_wait_for_pid", return_value=4242) as wait_pid, \
+                    mock.patch.object(backend, "_tunnel_interface", side_effect=tunnel_interface), \
+                    mock.patch.object(backend, "_verify_egress", side_effect=verify), \
+                    mock.patch.object(backend, "_rollback", side_effect=lambda result, *a, **k: result), \
+                    mock.patch.object(vpn_backend.time, "sleep"):
+                backend._launch_and_verify(
+                    [vpn_server()], FAKE_OPENVPN, 0, 30.0, vpn_backend.POLL_INTERVAL, {}, {}
+                )
+
+        # The pid wait polls fast, the route is awaited first, and the egress
+        # check retries at most every quarter second.
+        self.assertEqual(wait_pid.call_args.args[1], vpn_backend.LIVE_LAUNCH_POLL_INTERVAL)
+        self.assertEqual(
+            order,
+            [
+                ("route", ""),
+                ("route", ""),
+                ("route", "utun4"),
+                ("egress", vpn_backend.LIVE_EGRESS_POLL_INTERVAL),
+            ],
+        )
+
+    def test_a_fake_runner_start_keeps_its_own_poll_interval(self):
+        runner = FakePrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(
+                state_dir=tmp, runner=runner, geo_lookup=lambda **kw: US_GEO, openvpn=FAKE_OPENVPN
+            )
+            with mock.patch.object(backend, "_wait_for_pid", return_value=None) as wait_pid, \
+                    mock.patch.object(backend, "_tunnel_interface") as route:
+                backend._launch_and_verify([vpn_server()], FAKE_OPENVPN, 0, 0.0, 0.0, {}, {})
+        self.assertEqual(wait_pid.call_args.args[1], 0.0)
+        route.assert_not_called()
+
+    def test_auto_batches_each_get_a_capped_slice_of_the_timeout(self):
+        from us_proxy import vpn_providers
+
+        def relay(provider, ip):
+            return vpn_providers.VpnServer(
+                id=f"{provider}:{ip}",
+                provider=provider,
+                provider_name=provider,
+                hostname=ip,
+                ip=ip,
+                country_code="US",
+                config_ovpn=openvpn_config(ip=ip),
+            )
+
+        servers = [relay("riseup", "51.15.1.1"), relay("coopvpn", "185.1.1.1")]
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(
+                state_dir=tmp,
+                runner=FakePrivilegedRunner(),
+                geo_lookup=lambda **kw: US_GEO,
+                openvpn=FAKE_OPENVPN,
+                provider="auto",
+                prober=lambda ip, port, proto, **kw: latency.ProbeResult(
+                    ip, port, proto, True, 20, time.time()
+                ),
+            )
+            backend._helper_active = lambda: True
+            timeouts = []
+
+            def attempt(batch, binary, index, timeout, *rest):
+                timeouts.append(timeout)
+                return {"running": False, "egress": vpn_backend.EGRESS_NOT_US}
+
+            with mock.patch.object(vpn_backend.VpnBackend, "list_servers", return_value=servers), \
+                    mock.patch.object(backend, "_launch_and_verify", side_effect=attempt):
+                backend.start(timeout=45.0, poll_interval=0.0)
+
+        self.assertGreaterEqual(len(timeouts), 2)
+        self.assertEqual(timeouts, [vpn_backend.PER_BATCH_TIMEOUT] * len(timeouts))
+        self.assertEqual(vpn_backend.PER_BATCH_TIMEOUT, 18.0)
+
+    def test_dns_candidates_are_probed_concurrently(self):
+        runner = SeamPrivilegedRunner()
+        barrier = threading.Barrier(len(vpn_backend.TUNNEL_DNS_SERVERS), timeout=5.0)
+
+        def probe(server, *args, **kwargs):
+            # Every candidate waits for the others: a sequential loop would
+            # fail on the barrier timeout.
+            barrier.wait()
+            return server == "1.1.1.1"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, killswitch=False)
+            self._patch_dns()
+            with mock.patch.object(vpn_backend.system_dns, "probe", side_effect=probe):
+                result = {"servers": []}
+                backend._apply_leak_protection(result)
+        self.assertEqual(result["dns"], "1.1.1.1")
 
 
 class TestTorBackend(unittest.TestCase):

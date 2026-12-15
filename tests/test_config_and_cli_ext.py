@@ -785,3 +785,58 @@ class VpnStopJsonEmbedsStatusTests(unittest.TestCase):
         code, data = self._run(backend)
         self.assertEqual(code, 0)
         self.assertEqual(set(data), self.STOP_KEYS)
+
+
+class TestProbeListingsReuseTheDiskCache(unittest.TestCase):
+    """``vpn list --probe`` and ``vpn countries --probe`` run as one process each."""
+
+    def _patches(self):
+        from us_proxy import latency
+
+        return (
+            mock.patch.object(latency, "load_disk_cache", return_value=0),
+            mock.patch.object(latency, "save_disk_cache", return_value=True),
+            mock.patch.object(latency, "probe_servers", return_value={}),
+        )
+
+    def test_live_probe_seeds_from_disk_caps_the_wait_and_saves(self):
+        from us_proxy import latency, vpn_backend
+
+        load_p, save_p, probe_p = self._patches()
+        with load_p as load, save_p as save, probe_p as probe, \
+                mock.patch.object(cli, "fetch_all_servers", return_value=([], {})):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["vpn", "list", "--country", "US", "--probe", "--json"])
+        load.assert_called_once_with()
+        save.assert_called_once_with()
+        kwargs = probe.call_args.kwargs
+        self.assertIs(kwargs["cache"], latency.DEFAULT_CACHE)
+        self.assertEqual(kwargs["max_wait"], vpn_backend.LIVE_PROBE_MAX_WAIT)
+
+    def test_countries_probe_uses_the_same_path(self):
+        from us_proxy import latency
+
+        load_p, save_p, probe_p = self._patches()
+        with load_p as load, save_p as save, probe_p as probe, \
+                mock.patch.object(cli, "fetch_all_servers", return_value=([], {})), \
+                mock.patch.object(cli, "list_all_countries", return_value=([], {})):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["vpn", "countries", "--probe", "--json"])
+        load.assert_called_once_with()
+        save.assert_called_once_with()
+        self.assertIs(probe.call_args.kwargs["cache"], latency.DEFAULT_CACHE)
+        self.assertIsNone(probe.call_args.kwargs["max_per_provider"])
+
+    def test_a_patched_prober_stays_off_disk(self):
+        from us_proxy import latency
+
+        load_p, save_p, probe_p = self._patches()
+        with load_p as load, save_p as save, probe_p as probe, \
+                mock.patch.object(latency, "probe_server_latency"), \
+                mock.patch.object(cli, "fetch_all_servers", return_value=([], {})):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["vpn", "list", "--country", "US", "--probe", "--json"])
+        load.assert_not_called()
+        save.assert_not_called()
+        self.assertNotIn("cache", probe.call_args.kwargs)
+        self.assertNotIn("max_wait", probe.call_args.kwargs)
