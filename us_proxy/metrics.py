@@ -487,14 +487,18 @@ def gateway_metrics(gateway: Any, *, now: Optional[float] = None) -> Registry:
         number = _number(value)
         if number is None:
             return
-        metric = reg.get(name) or Gauge(name, doc, tuple(labels or {}), registry=reg)
+        metric = reg.get(name)
+        if not isinstance(metric, Gauge):
+            metric = Gauge(name, doc, tuple(labels or {}), registry=reg)
         (metric.labels(**labels) if labels else metric).set(number)
 
     def counter(name: str, doc: str, value: Any, labels: Optional[Dict[str, str]] = None) -> None:
         number = _number(value)
         if number is None:
             return
-        metric = reg.get(name) or Counter(name, doc, tuple(labels or {}), registry=reg)
+        metric = reg.get(name)
+        if not isinstance(metric, Counter):
+            metric = Counter(name, doc, tuple(labels or {}), registry=reg)
         metric.set_total(number, **(labels or {}))
 
     gauge("usproxy_gateway_up", "1 while the gateway answers status().", 1 if status else 0)

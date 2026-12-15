@@ -3315,8 +3315,8 @@ class LinuxVpnGateway:
                 else []
             )
             try:
-                for outcome in vpn_providers.resolve_configs_parallel(ahead):
-                    resolved[id(outcome.server)] = outcome
+                for prefetched in vpn_providers.resolve_configs_parallel(ahead):
+                    resolved[id(prefetched.server)] = prefetched
             except Exception:
                 resolved = {}
 
@@ -4209,7 +4209,7 @@ class LinuxVpnGateway:
             with self._lock:
                 if self._connect_cancelled(gen):
                     return self.status(check_egress=False)
-                if observed and observed != target:
+                if info is not None and observed and observed != target:
                     egress = EGRESS_NOT_US
                     detail = (
                         f"Egress {info.ip} geolocates to {observed}, not {target}; "

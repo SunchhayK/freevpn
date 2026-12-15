@@ -40,7 +40,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, NoReturn, Optional, Sequence, Set, Tuple
 
 try:  # Python 3.11+
     import tomllib
@@ -809,9 +809,9 @@ def apply_to_namespace(
     path, chain = _selected(parser, namespace)
     actions: Dict[str, argparse.Action] = {}
     for child in chain:
-        for action in child._actions:  # noqa: SLF001
-            if action.option_strings:
-                actions.setdefault(action.dest, action)
+        for candidate in child._actions:  # noqa: SLF001
+            if candidate.option_strings:
+                actions.setdefault(candidate.dest, candidate)
     applied: Dict[str, str] = {}
     for setting in SETTINGS:
         action = actions.get(setting.dest)
@@ -895,13 +895,21 @@ def suggestion_for(
 def install_suggestions(parser: argparse.ArgumentParser) -> None:
     """Make every parser in the tree append did-you-mean hints to its errors."""
     for _path, child in iter_parsers(parser):
-        original = child.error
+        # Overrides this one parser instance's bound method, not the class.
+        setattr(child, "error", _suggesting_error(child, parser))
 
-        def error(message: str, _child=child, _original=original) -> None:
-            hint = suggestion_for(_child, message, parser)
-            _original(f"{message}\n{hint}" if hint else message)
 
-        child.error = error  # type: ignore[method-assign]
+def _suggesting_error(
+    child: argparse.ArgumentParser, root: argparse.ArgumentParser
+) -> Callable[[str], NoReturn]:
+    """``child.error`` that appends a did-you-mean hint before exiting."""
+    original = child.error
+
+    def error(message: str) -> NoReturn:
+        hint = suggestion_for(child, message, root)
+        original(f"{message}\n{hint}" if hint else message)
+
+    return error
 
 
 def warn(message: str) -> None:

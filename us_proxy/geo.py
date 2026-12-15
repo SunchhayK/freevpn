@@ -522,7 +522,8 @@ class _SocksHTTPSConnection(http.client.HTTPSConnection):
         raw = _socks5_connect(
             self._socks_addr or ("127.0.0.1", 9050), self.host, self.port, self.timeout or DEFAULT_TIMEOUT
         )
-        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        # HTTPSConnection sets _context in __init__; typeshed does not declare it.
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)  # type: ignore[attr-defined]
 
 
 class _SocksHTTPHandler(urllib.request.HTTPHandler):

@@ -944,7 +944,10 @@ class VpnBackend:
             return False
         try:
             data = json.loads(self.stop_request_file.read_text(encoding="utf-8"))
-            at = float(data.get("at")) if isinstance(data, dict) else 0.0
+            raw_at = data.get("at") if isinstance(data, dict) else 0.0
+            if raw_at is None:
+                return False
+            at = float(raw_at)
         except (OSError, ValueError, TypeError):
             return False
         return at >= since
@@ -3408,21 +3411,16 @@ class VpnBackend:
 
         live = self._runner is osascript_runner
         teardown = [] if keep_firewall else self._leak_teardown_commands(state)
-        if live and alive and self.running_pid() is not None and (
+        if live and pid and alive and self.running_pid() is not None and (
             teardown or self._launchd_job_loaded() is not False
         ):
             # An armed kill switch needs an administrator prompt anyway, and a
             # launchd job would respawn OpenVPN after a socket SIGTERM, so the
             # socket stop would only add a wait before that same prompt.  One
             # batch removes the job, kills OpenVPN, takes the rules off,
-            # restores the resolvers and flushes DNS.
-            if want_status:
-                counters = _management_bytes(
-                    self._management_query(
-                        MANAGEMENT_STATUS_COMMAND,
-                        timeout=min(HELPER_STOP_STATUS_TIMEOUT, status_timeout),
-                    )
-                )
+            # restores the resolvers and flushes DNS.  manage.sock is not
+            # touched at all here, not even for counters: the interface
+            # sample above is the only byte count this path records.
             self._finish_with_launchd(pid, timeout, state, keep_firewall=keep_firewall)
             self._record_stop(reason, counters, keep_protection=keep_firewall)
             return True

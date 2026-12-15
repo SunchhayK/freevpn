@@ -824,7 +824,9 @@ class RiseupProvider(VpnProvider):
             if not ip and not host:
                 continue
             loc_key = str(gw.get("location") or "").strip()
-            loc_meta = locations.get(loc_key) if isinstance(locations.get(loc_key), dict) else {}
+            loc_meta = locations.get(loc_key)
+            if not isinstance(loc_meta, dict):
+                loc_meta = {}
             code = str(loc_meta.get("country_code") or "").strip().upper()
             if not code:
                 continue

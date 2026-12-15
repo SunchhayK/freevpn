@@ -133,8 +133,9 @@ def _cmd_history(args: argparse.Namespace) -> int:
         ended = entry.get("ended_at")
         duration = entry.get("duration_s")
         if not ended:
+            started = entry.get("started_at")
             try:
-                duration = max(0.0, now - float(entry.get("started_at")))
+                duration = max(0.0, now - float(started)) if started is not None else None
             except (TypeError, ValueError):
                 duration = None
         provider = str(entry.get("provider_name") or entry.get("provider") or "-")
@@ -171,6 +172,7 @@ def _cmd_favorites(args: argparse.Namespace) -> int:
     action = getattr(args, "fav_action", None) or "list"
     store = _favorites(args)
     json_mode = bool(args.json)
+    provider: Optional[str] = None
     if action == "add":
         try:
             country = geo.normalize_country(args.country)
@@ -188,7 +190,7 @@ def _cmd_favorites(args: argparse.Namespace) -> int:
             print(f"Added favorite #{len(rows)}: {_describe(entry)}")
         return 0
     if action == "remove":
-        provider: Optional[str] = None
+        provider = None
         if args.provider is not None:
             try:
                 provider = _normalize_provider(args.provider)

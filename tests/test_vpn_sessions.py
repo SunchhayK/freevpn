@@ -1167,6 +1167,9 @@ class TestReconnectKeepsTheKillSwitch(unittest.TestCase):
         return json.loads((self.tmp / "vpn.state").read_text())
 
     def _offline(self, **kwargs):
+        # A fake binary path: CI runners have no OpenVPN, and the start must
+        # reach list_servers() to fail for the reason this test is about.
+        kwargs.setdefault("openvpn", FAKE_OPENVPN)
         backend = vpn_backend.VpnBackend(runner=self.runner, **kwargs)
 
         def no_relays(*_args, **_kwargs):

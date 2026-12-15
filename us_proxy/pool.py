@@ -266,8 +266,11 @@ def fetch_monosans(
         public = public_proxy_host(host) if isinstance(host, str) else None
         if public is None:
             continue
+        raw_port = item.get("port")
+        if raw_port is None:
+            continue
         try:
-            port = int(item.get("port"))
+            port = int(raw_port)
         except (TypeError, ValueError):
             continue
         if not 1 <= port <= 65535:

@@ -459,14 +459,18 @@ class FetchCachedTests(_TmpDirCase):
         provider_cache.DiskCache(self.tmp).write("doc", "snapshot")
         self._age("doc", 10_000)
         calls: List[str] = []
+        # A fake clock: each hung URL costs exactly 0.15 s, so a loaded CI
+        # runner cannot overshoot the budget on the first URL.
+        now = [1000.0]
 
         def conditional(url: str, timeout: float, **kw: Any) -> provider_cache.FetchResult:
             calls.append(url)
-            time.sleep(0.15)
+            now[0] += 0.15
             raise provider_cache.TransientFetchError("hung")
 
         urls = ["https://a.test", "https://b.test", "https://c.test", "https://d.test"]
-        result = self._call(conditional=conditional, urls=urls, budget=0.2)
+        with mock.patch.object(provider_cache.time, "monotonic", side_effect=lambda: now[0]):
+            result = self._call(conditional=conditional, urls=urls, budget=0.25)
         self.assertEqual((result.source, result.text), ("offline", "snapshot"))
         self.assertEqual(calls, urls[:2])  # c and d never tried
 
