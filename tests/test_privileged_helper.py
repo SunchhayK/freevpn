@@ -578,6 +578,255 @@ class TestHelperManagement(unittest.TestCase):
                     self.assertEqual(st["version"], privileged_helper.HELPER_VERSION)
 
 
+class TestHelperStopRestoresDns(unittest.TestCase):
+    """``stop --dns-service`` restores the resolvers in the same root run."""
+
+    SERVICES = "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nThunderbolt Bridge\n"
+
+    def setUp(self):
+        self.ns = _load_helper_module(privileged_helper.render_helper_script())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name) / "alice"
+        self.state_dir = home / ".us-proxy" / "openvpn"
+        self.state_dir.mkdir(parents=True)
+        fake_pw = SimpleNamespace(pw_dir=str(home), pw_uid=501, pw_gid=20)
+        for patch in (
+            mock.patch.dict(self.ns["os"].__dict__, {"environ": {"SUDO_USER": "alice"}}),
+            mock.patch.object(self.ns["pwd"], "getpwnam", return_value=fake_pw),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.calls = []
+
+    def _fake_run(self, alive_polls=0):
+        polls = {"left": alive_polls}
+
+        def run(argv, **kwargs):
+            argv = list(argv)
+            self.calls.append(argv)
+            if argv[0] == "/bin/ps":
+                return SimpleNamespace(returncode=0, stdout="/opt/homebrew/sbin/openvpn\n", stderr="")
+            if argv[:2] == ["/bin/kill", "-0"]:
+                if polls["left"] > 0:
+                    polls["left"] -= 1
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=1, stdout="", stderr="")
+            if argv[:2] == ["/usr/sbin/networksetup", "-listallnetworkservices"]:
+                return SimpleNamespace(returncode=0, stdout=self.SERVICES, stderr="")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        return run
+
+    def _main(self, *extra):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["stop", "--state-dir", str(self.state_dir), "--user", "alice", "--pid", "4321", *extra]
+        with mock.patch.object(self.ns["subprocess"], "run", side_effect=self._fake_run()):
+            with redirect_stdout(out), mock.patch.object(self.ns["sys"], "stderr", err):
+                code = self.ns["main"](argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_stop_restores_dns_after_the_rules_and_flushes_once(self):
+        code, out, _ = self._main(
+            "--remove-firewall", "--dns-service", "Wi-Fi",
+            "--dns-server", "192.168.1.1", "--dns-server", "fe80::1",
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(out.split(), [privileged_helper.STOP_DNS_RESTORED])
+        set_dns = ["/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "192.168.1.1", "fe80::1"]
+        self.assertIn(set_dns, self.calls)
+        index = self.calls.index
+        first_pfctl = next(i for i, c in enumerate(self.calls) if c[0] == "/sbin/pfctl")
+        kill = index(["/bin/kill", "-TERM", "4321"])
+        flushes = [i for i, c in enumerate(self.calls) if c[0] == "/usr/bin/dscacheutil"]
+        self.assertLess(kill, first_pfctl)
+        self.assertLess(first_pfctl, index(set_dns))
+        self.assertEqual(len(flushes), 1, "one DNS flush per disconnect")
+        self.assertLess(index(set_dns), flushes[0])
+
+    def test_an_empty_server_list_clears_the_service_to_dhcp(self):
+        code, out, _ = self._main("--dns-service", "Wi-Fi")
+        self.assertEqual(code, 0)
+        self.assertIn(["/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "Empty"], self.calls)
+        self.assertIn(privileged_helper.STOP_DNS_RESTORED, out)
+
+    def test_a_bad_resolver_is_refused_before_anything_is_stopped(self):
+        with self.assertRaises(SystemExit):
+            self._main("--dns-service", "Wi-Fi", "--dns-server", "1.1.1.1; rm -rf /")
+        self.assertEqual(self.calls, [])
+
+    def test_an_unknown_service_still_stops_but_reports_no_restore(self):
+        code, out, err = self._main("--dns-service", "Evil; Service")
+        self.assertEqual(code, 0)
+        self.assertNotIn(privileged_helper.STOP_DNS_RESTORED, out)
+        self.assertIn("Unknown network service", err)
+        self.assertIn(["/bin/kill", "-TERM", "4321"], self.calls)
+        self.assertFalse(any(c[:2] == ["/usr/sbin/networksetup", "-setdnsservers"] for c in self.calls))
+
+    def test_dns_set_keeps_its_old_behaviour(self):
+        err = io.StringIO()
+        with mock.patch.object(self.ns["subprocess"], "run", side_effect=self._fake_run()):
+            with mock.patch.object(self.ns["sys"], "stderr", err):
+                self.assertEqual(self.ns["main"](["dns-set", "--service", "Wi-Fi", "--server", "1.1.1.1"]), 0)
+                with self.assertRaises(SystemExit):
+                    self.ns["main"](["dns-set", "--service", "Nope", "--server", "1.1.1.1"])
+        self.assertIn(["/usr/sbin/networksetup", "-setdnsservers", "Wi-Fi", "1.1.1.1"], self.calls)
+        self.assertIn("Unknown network service", err.getvalue())
+
+    def test_a_pid_that_ignores_sigterm_is_killed_after_one_and_a_half_seconds(self):
+        clock = {"now": 0.0}
+        fake_time = SimpleNamespace(
+            monotonic=lambda: clock["now"],
+            sleep=lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
+        )
+        with mock.patch.dict(self.ns, {"time": fake_time}):
+            with mock.patch.object(self.ns["subprocess"], "run", side_effect=self._fake_run(alive_polls=10_000)):
+                self.ns["_stop_verified_pid"](4321)
+        kill9 = self.calls.index(["/bin/kill", "-9", "4321"])
+        polls_before = sum(1 for c in self.calls[:kill9] if c[:2] == ["/bin/kill", "-0"])
+        # 0.05 s polls for 1.5 s, then a short wait for the SIGKILL to land.
+        self.assertGreaterEqual(polls_before, 25)
+        self.assertLessEqual(polls_before, 35)
+        self.assertLessEqual(clock["now"], 1.5 + 0.3 + 0.2)
+
+    def test_rendered_helper_advertises_the_option(self):
+        script = privileged_helper.render_helper_script()
+        self.assertIn(privileged_helper.STOP_DNS_FEATURE, script)
+        with tempfile.TemporaryDirectory() as tmp:
+            new = Path(tmp) / "new"
+            new.write_text(script, encoding="utf-8")
+            old = Path(tmp) / "old"
+            old.write_text(script.replace(privileged_helper.STOP_DNS_FEATURE, "x"), encoding="utf-8")
+            self.assertTrue(privileged_helper.supports_stop_dns(new))
+            self.assertFalse(privileged_helper.supports_stop_dns(old))
+            self.assertFalse(privileged_helper.supports_stop_dns(Path(tmp) / "missing"))
+
+    def test_run_stop_passes_the_dns_options(self):
+        runner = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout="dns-restored\n", stderr=""))
+        out = privileged_helper.run_stop(
+            "/Users/alice/.us-proxy/openvpn", "alice", pid=42, remove_firewall=True,
+            dns_service="Wi-Fi", dns_servers=["192.168.1.1"], runner=runner,
+        )
+        self.assertEqual(out, "dns-restored\n")
+        argv = runner.call_args.args[0]
+        self.assertEqual(
+            argv,
+            [
+                privileged_helper.SUDO, "-n", privileged_helper.HELPER_PATH,
+                "stop", "--state-dir", "/Users/alice/.us-proxy/openvpn", "--user", "alice",
+                "--pid", "42", "--remove-firewall",
+                "--dns-service", "Wi-Fi", "--dns-server", "192.168.1.1",
+            ],
+        )
+        plain = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+        privileged_helper.run_stop("/x", "alice", runner=plain)
+        self.assertNotIn("--dns-service", plain.call_args.args[0])
+
+    def test_an_older_helper_rejects_the_option_before_doing_anything(self):
+        script = privileged_helper.render_helper_script()
+        old = script.replace(
+            '    p_stop.add_argument("--dns-service", default=None)\n'
+            '    p_stop.add_argument("--dns-server", action="append", default=[])\n',
+            "",
+        )
+        self.assertNotEqual(old, script)
+        ns = _load_helper_module(old)
+        err = io.StringIO()
+        with mock.patch.object(ns["subprocess"], "run") as run:
+            with mock.patch.object(ns["sys"], "stderr", err):
+                with self.assertRaises(SystemExit):
+                    ns["main"](["stop", "--state-dir", "/x", "--user", "alice", "--dns-service", "Wi-Fi"])
+        run.assert_not_called()
+        self.assertTrue(privileged_helper.unsupported_option(RuntimeError(err.getvalue())))
+
+
+class TestBackendHelperStopDns(unittest.TestCase):
+    """The backend's helper stop: one run when the helper supports it."""
+
+    STATE = {
+        "running": True, "pid": 4242, "firewall": True, "dns": "1.1.1.1",
+        "service": "Wi-Fi", "dns_previous": ["192.168.1.1"], "tunnel_if": "utun4",
+    }
+
+    def _backend(self, tmp):
+        osascript_mock = mock.Mock(side_effect=AssertionError("osascript must not run"))
+        patches = [
+            mock.patch.object(vpn_backend, "osascript_runner", osascript_mock),
+            mock.patch.object(vpn_backend.sys, "platform", "darwin"),
+            mock.patch.object(vpn_backend, "_pid_alive", return_value=True),
+            mock.patch.object(vpn_backend, "_process_comm", return_value="/opt/homebrew/sbin/openvpn"),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        backend = vpn_backend.VpnBackend(state_dir=tmp, runner=osascript_mock, use_helper=True)
+        backend.pid_file.write_text("4242\n")
+        backend.write_state(dict(self.STATE))
+        return backend
+
+    def _stop(self, backend, *, supported, run_stop):
+        with mock.patch.object(privileged_helper, "supports_stop_dns", return_value=supported), \
+                mock.patch.object(privileged_helper, "run_stop", side_effect=run_stop) as h_stop, \
+                mock.patch.object(privileged_helper, "run_dns_set", return_value=True) as h_dns, \
+                mock.patch.object(backend, "_stop_via_socket", return_value=True), \
+                mock.patch.object(backend, "_wait_for_exit", return_value=True):
+            self.assertTrue(backend.stop())
+        return h_stop, h_dns
+
+    def test_a_current_helper_stops_and_restores_dns_in_one_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._backend(tmp)
+            h_stop, h_dns = self._stop(backend, supported=True, run_stop=lambda *a, **kw: "dns-restored\n")
+            state = backend.read_state()
+        h_stop.assert_called_once()
+        self.assertEqual(h_stop.call_args.kwargs["dns_service"], "Wi-Fi")
+        self.assertEqual(h_stop.call_args.kwargs["dns_servers"], ["192.168.1.1"])
+        self.assertTrue(h_stop.call_args.kwargs["remove_firewall"])
+        h_dns.assert_not_called()
+        self.assertFalse(state["running"])
+        self.assertNotIn("dns", state)
+
+    def test_an_older_helper_falls_back_to_the_plain_stop_and_dns_set(self):
+        calls = []
+
+        def run_stop(*args, **kwargs):
+            calls.append(kwargs)
+            if "dns_service" in kwargs:
+                raise privileged_helper.PrivilegedHelperError(
+                    "us-proxy-helper: error: unrecognized arguments: --dns-service Wi-Fi"
+                )
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._backend(tmp)
+            _, h_dns = self._stop(backend, supported=True, run_stop=run_stop)
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("dns_service", calls[1])
+        self.assertTrue(calls[1]["remove_firewall"])
+        h_dns.assert_called_once_with("Wi-Fi", ["192.168.1.1"])
+
+    def test_a_helper_without_the_feature_is_not_sent_the_option(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._backend(tmp)
+            h_stop, h_dns = self._stop(backend, supported=False, run_stop=lambda *a, **kw: "")
+        h_stop.assert_called_once()
+        self.assertNotIn("dns_service", h_stop.call_args.kwargs)
+        h_dns.assert_called_once_with("Wi-Fi", ["192.168.1.1"])
+
+    def test_a_real_helper_failure_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._backend(tmp)
+            with self.assertRaises(vpn_backend.VpnBackendError):
+                self._stop(
+                    backend,
+                    supported=True,
+                    run_stop=mock.Mock(side_effect=privileged_helper.PrivilegedHelperError("sudo: a password is required")),
+                )
+            state = backend.read_state()
+        # Nothing was recorded as stopped: the next stop retries the teardown.
+        self.assertTrue(state["firewall"])
+
+
 class TestVpnBackendHelperIntegration(unittest.TestCase):
     def test_backend_uses_helper_for_start_dns_killswitch_and_stop_without_osascript(self):
         with tempfile.TemporaryDirectory() as tmp:

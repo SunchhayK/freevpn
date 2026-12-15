@@ -23,6 +23,12 @@ actor MockCLIState {
     /// Artificial latency for `vpn status` after the answer is formed, so a
     /// stale answer can arrive after a transition began.
     var statusDelayNanos: UInt64 = 0
+    /// Newer CLIs embed `vpn status --no-egress --json` in `vpn stop --json`.
+    var embedStatusInStop = false
+
+    func setEmbedStatusInStop(_ embed: Bool) {
+        embedStatusInStop = embed
+    }
 
     func setStatusDelay(nanos: UInt64) {
         statusDelayNanos = nanos
@@ -145,8 +151,11 @@ actor MockCLIState {
             let was = running
             running = false
             firewall = false
+            let embedded = embedStatusInStop
+                ? ", \"status\": " + String(decoding: statusJSON(started: nil, omitEgressIP: true), as: UTF8.self)
+                : ""
             return Data("""
-            {"ok": true, "stopped": true, "was_running": \(was), "firewall": false, "error": null}
+            {"ok": true, "stopped": true, "was_running": \(was), "firewall": false, "error": null\(embedded)}
             """.utf8)
         case "rotate":
             rotateCount += 1
@@ -381,18 +390,26 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertTrue(store.cancelRequested)
         await connect.value
 
-        // The start was allowed to finish, then immediately undone, silently.
+        // The stop went out at once (the backend start gives up when it sees
+        // it), and what the start still brought up was undone, silently.
         XCTAssertFalse(store.cancelRequested)
         XCTAssertFalse(store.status.running)
         XCTAssertEqual(store.phase, .disconnected)
         XCTAssertNil(store.lastError)
         XCTAssertTrue(store.history.sessions.isEmpty, "a cancelled connect must not be recorded")
         let recorded = await cli.state.recordedArgs
+        // The mock records a start only once its delay is over, so a stop
+        // recorded before it was sent while the start was still running.
         let startIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "start"] }
-        let stopIndex = recorded.firstIndex { $0.prefix(2) == ["vpn", "stop"] }
+        let firstStop = recorded.firstIndex { $0.prefix(2) == ["vpn", "stop"] }
+        let lastStop = recorded.lastIndex { $0.prefix(2) == ["vpn", "stop"] }
         XCTAssertNotNil(startIndex)
-        XCTAssertNotNil(stopIndex)
-        if let startIndex, let stopIndex { XCTAssertLessThan(startIndex, stopIndex) }
+        if let startIndex, let firstStop, let lastStop {
+            XCTAssertLessThan(firstStop, startIndex, "Cancel must not wait for the start to return")
+            XCTAssertGreaterThan(lastStop, startIndex, "a tunnel the start still reported up is stopped")
+        } else {
+            XCTFail("expected a stop around the start: \(recorded)")
+        }
 
         // Cancel is a no-op outside of Connecting.
         store.cancelConnect()
@@ -495,6 +512,86 @@ final class VPNStoreTests: XCTestCase {
         XCTAssertEqual(store.history.sessions.first?.endReason, .user)
         let dropped = notifier.events.contains { if case .dropped = $0 { return true } else { return false } }
         XCTAssertFalse(dropped, "\(notifier.events)")
+    }
+
+    func testDisconnectUsesTheStatusTheStopEmbeds() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await store.connect(countryCode: "US")
+        XCTAssertTrue(store.status.running)
+        await cli.state.setEmbedStatusInStop(true)
+
+        let before = await cli.state.recordedArgs.count
+        await store.disconnect()
+
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        let after = Array(await cli.state.recordedArgs.dropFirst(before))
+        XCTAssertEqual(after.map { Array($0.prefix(2)) }, [["vpn", "stop"]],
+                       "the embedded status replaces the second `vpn status` process: \(after)")
+    }
+
+    func testDisconnectAgainstAnOlderCLIStillReadsTheStatus() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await store.connect(countryCode: "US")
+
+        let before = await cli.state.recordedArgs.count
+        await store.disconnect()
+
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        let after = Array(await cli.state.recordedArgs.dropFirst(before))
+        XCTAssertEqual(after.map { Array($0.prefix(2)) }, [["vpn", "stop"], ["vpn", "status"]])
+        XCTAssertTrue(after.last?.contains("--no-egress") == true)
+    }
+
+    func testForceDisconnectUsesTheEmbeddedStatus() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await store.connect(countryCode: "US")
+        await cli.state.setEmbedStatusInStop(true)
+
+        await cli.state.setStartDelay(nanos: 300_000_000)
+        let switchTask = Task { await store.connect(countryCode: "JP") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let before = await cli.state.recordedArgs.count
+        await store.forceDisconnect()
+
+        // Down as soon as the stop returns, with no status call of its own.
+        XCTAssertFalse(store.status.running)
+        let duringForce = Array(await cli.state.recordedArgs.dropFirst(before))
+        XCTAssertEqual(duringForce.map { Array($0.prefix(2)) }, [["vpn", "stop"]])
+        await switchTask.value
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+    }
+
+    func testCancelSendsTheStopWhileTheStartIsStillRunning() async {
+        let cli = MockCLIExecutor()
+        let store = VPNStore(cli: cli, defaults: makeIsolatedDefaults(), isPreviewMode: true)
+        await store.loadInitialData()
+        await cli.state.setStartDelay(nanos: 400_000_000)
+
+        let connect = Task { await store.connect(countryCode: "US") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        store.cancelConnect()
+        store.cancelConnect()   // a second tap sends no second stop
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        // The start has not returned yet, but the stop is already out.
+        XCTAssertEqual(store.phase, .connecting)
+        let early = await cli.state.recordedArgs
+        XCTAssertEqual(early.filter { $0.prefix(2) == ["vpn", "stop"] }.count, 1)
+        XCTAssertFalse(early.contains { $0.prefix(2) == ["vpn", "start"] })
+
+        await connect.value
+        XCTAssertFalse(store.status.running)
+        XCTAssertEqual(store.phase, .disconnected)
+        XCTAssertFalse(store.cancelRequested)
     }
 
     func testCancelWhileConnectingAlsoStopsAutoReconnect() async {

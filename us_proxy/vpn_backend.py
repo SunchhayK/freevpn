@@ -79,7 +79,10 @@ __all__ = [
     "KILLSWITCH_ARMED_DOWN",
     "KILLSWITCH_UNKNOWN",
     "ROLLBACK_INCOMPLETE",
+    "STOP_REQUEST_FILE_NAME",
+    "ERROR_START_CANCELLED",
     "VpnBackendError",
+    "VpnStartCancelled",
     "VpnBackend",
     "extract_inline_block",
     "sanitize_ovpn_config",
@@ -99,6 +102,10 @@ LOG_FILE_NAME = "openvpn.log"
 MANAGEMENT_SOCKET_NAME = "manage.sock"
 STATE_FILE_NAME = "vpn.state"
 LOCK_FILE_NAME = "vpn.lock"
+#: Touched by a user ``vpn stop`` before it waits for the lifecycle lock, so a
+#: start (or rotate) holding that lock gives up at its next check instead of
+#: making the stop wait out relay probing and the egress verdict.
+STOP_REQUEST_FILE_NAME = "stop.requested"
 #: The ``pf`` anchor ruleset written before :func:`firewall.install_commands`
 #: copies it to ``/etc/pf.anchors/com.usproxy``.
 ANCHOR_FILE_NAME = "pf.anchor"
@@ -144,6 +151,28 @@ EGRESS_DOWN = "DOWN"
 START_TIMEOUT = 45.0
 STOP_TIMEOUT = 20.0
 POLL_INTERVAL = 1.0
+#: How often a stop re-checks the pid it is waiting on.
+EXIT_POLL_INTERVAL = 0.1
+#: A socket SIGTERM that has not ended OpenVPN by then is escalated to the
+#: launchd removal and a kill instead of waiting out the whole stop timeout.
+GRACEFUL_EXIT_TIMEOUT = 3.0
+#: Window in which a launchd respawn after a socket stop is looked for.
+RESPAWN_CHECK_TIMEOUT = 1.5
+RESPAWN_POLL_INTERVAL = 0.15
+LAUNCHCTL = "/bin/launchctl"
+NETWORKSETUP = "/usr/sbin/networksetup"
+#: Printed by the privileged batch's resolver step once it succeeded.
+DNS_RESTORED_MARKER = "us-proxy-dns-restored"
+#: How long a helper-mode stop gives the management socket: the helper is
+#: right behind it and kills the verified pid either way.
+HELPER_SOCKET_STOP_TIMEOUT = 1.0
+HELPER_STOP_STATUS_TIMEOUT = 0.4
+#: Seconds a ``privileged_helper.is_ready`` answer is reused (one ``sudo -n``
+#: run per check otherwise, several per stop).
+HELPER_READY_TTL = 10.0
+#: A cancelled start whose OpenVPN has not written its pid yet waits this
+#: long for it, so the stop that runs next can find the process.
+CANCEL_PID_GRACE = 2.0
 #: Relay/exit city lookups never wait longer than this (cached for days after).
 LOCATION_LOOKUP_TIMEOUT = 2.5
 SOCKET_STOP_TIMEOUT = 5.0
@@ -160,6 +189,8 @@ TUNNEL_DNS_SERVERS = ("1.1.1.1", "9.9.9.9")
 LEAK_PROTECTION_KEYS = ("firewall", "dns", "tunnel_if", "service", "dns_previous")
 #: ``error_code`` of a start refused because another country's tunnel is up.
 ERROR_OTHER_TUNNEL_RUNNING = "other_tunnel_running"
+ERROR_START_CANCELLED = "start_cancelled"
+START_CANCELLED = "connect cancelled: a stop was requested"
 
 DEFAULT_REMOTE_PORT = 1194
 DEFAULT_REMOTE_PROTO = "udp"
@@ -220,6 +251,10 @@ KILLSWITCH_UNKNOWN = (
 
 class VpnBackendError(RuntimeError):
     """Raised when the tunnel cannot be built, started, stopped or trusted."""
+
+
+class VpnStartCancelled(VpnBackendError):
+    """A ``vpn stop`` asked a start (or rotate) in progress to give up."""
 
 
 # ---------------------------------------------------------------------------
@@ -755,6 +790,13 @@ class VpnBackend:
         #: threads of one process, so a second thread (the web UI serving two
         #: requests) waits here instead of slipping past as "re-entrant".
         self._thread_lock = threading.RLock()
+        #: Thread that holds :meth:`_lifecycle_lock`, so a stop can tell a
+        #: re-entrant call (a switch, a rotate) from someone else's request.
+        self._lock_owner: Optional[int] = None
+        #: Wall-clock time the running start/rotate was requested; a stop
+        #: request newer than this cancels it (``None`` outside one).
+        self._cancel_since: Optional[float] = None
+        self._helper_ready: Optional[Tuple[float, bool]] = None
 
     # -- cross-process lifecycle lock ------------------------------------------
 
@@ -788,8 +830,12 @@ class VpnBackend:
                 finally:
                     self._lock_depth -= 1
                 return
-            with self._file_lock(timeout, busy_message):
-                yield
+            self._lock_owner = threading.get_ident()
+            try:
+                with self._file_lock(timeout, busy_message):
+                    yield
+            finally:
+                self._lock_owner = None
         finally:
             self._thread_lock.release()
 
@@ -827,6 +873,62 @@ class VpnBackend:
                 with contextlib.suppress(OSError):
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
                 handle.close()
+
+    # -- cooperative cancel of a start ------------------------------------------
+
+    @property
+    def stop_request_file(self) -> Path:
+        return self.state_dir / STOP_REQUEST_FILE_NAME
+
+    def _request_stop(self) -> Optional[str]:
+        """Ask a start that holds the lock to give up; returns the token written."""
+        token = f"{time.time():.6f} {os.getpid()} {threading.get_ident()}"
+        try:
+            self.ensure_state_dir()
+            session_log.atomic_write_json(self.stop_request_file, {"token": token, "at": time.time()})
+        except (OSError, VpnBackendError, TypeError, ValueError):
+            return None
+        return token
+
+    def _clear_stop_request(self, token: Optional[str]) -> None:
+        """Remove the marker this stop wrote (a newer one belongs to another stop)."""
+        if token is None:
+            return
+        try:
+            data = json.loads(self.stop_request_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(data, dict) and data.get("token") == token:
+            with contextlib.suppress(OSError):
+                self.stop_request_file.unlink()
+
+    def _stop_requested(self) -> bool:
+        """True when a stop was asked for after the running start/rotate began."""
+        since = self._cancel_since
+        if since is None:
+            return False
+        try:
+            data = json.loads(self.stop_request_file.read_text(encoding="utf-8"))
+            at = float(data.get("at")) if isinstance(data, dict) else 0.0
+        except (OSError, ValueError, TypeError):
+            return False
+        return at >= since
+
+    @contextlib.contextmanager
+    def _cancel_scope(self, since: float) -> Iterator[None]:
+        """Make stop requests newer than ``since`` cancel the work inside.
+
+        Only the outermost start/rotate sets it, so a rotate's inner start
+        honours a stop that arrived while the rotate was still stopping.
+        """
+        if self._cancel_since is not None:
+            yield
+            return
+        self._cancel_since = since
+        try:
+            yield
+        finally:
+            self._cancel_since = None
 
     # -- connect outcomes and session history ---------------------------------
 
@@ -933,7 +1035,13 @@ class VpnBackend:
             return bool(self._use_helper)
         if getattr(self._runner, "__name__", "") != "osascript_runner":
             return False
-        return privileged_helper.is_ready()
+        cached = self._helper_ready
+        now = time.monotonic()
+        if cached is not None and now - cached[0] < HELPER_READY_TTL:
+            return cached[1]
+        ready = privileged_helper.is_ready()
+        self._helper_ready = (now, ready)
+        return ready
 
     # -- paths ------------------------------------------------------------
 
@@ -1459,12 +1567,128 @@ class VpnBackend:
         return ["/bin/sh", "-c", script]
 
     def _kill_command(self, pid: int) -> List[str]:
+        """SIGTERM, up to 1.5 s for the exit (polled), then SIGKILL."""
+        pid = int(pid)
         script = (
-            f"{KILL} -TERM {int(pid)} 2>/dev/null; sleep 1; "
-            f"{KILL} -0 {int(pid)} 2>/dev/null && {KILL} -9 {int(pid)} 2>/dev/null; "
+            f"{KILL} -TERM {pid} 2>/dev/null; i=0; "
+            f"while [ $i -lt 30 ] && {KILL} -0 {pid} 2>/dev/null; "
+            "do sleep 0.05; i=$((i+1)); done; "
+            f"{KILL} -0 {pid} 2>/dev/null && {KILL} -9 {pid} 2>/dev/null; "
             "exit 0"
         )
         return ["/bin/sh", "-c", script]
+
+    def _dns_restore_args(self, state: Dict[str, Any]) -> Optional[Tuple[str, List[str]]]:
+        """``(service, previous resolvers)`` a teardown must restore, or ``None``.
+
+        ``None`` too when a saved resolver is not an IP address: that state
+        is left to :meth:`_restore_resolvers`, which never runs as root.
+        """
+        service = state.get("service")
+        if not service or not state.get("dns"):
+            return None
+        servers: List[str] = []
+        for raw in state.get("dns_previous") or []:
+            try:
+                servers.append(str(ipaddress.ip_address(str(raw).strip())))
+            except ValueError:
+                return None
+        return str(service), servers
+
+    def _dns_restore_commands(self, state: Dict[str, Any]) -> List[List[str]]:
+        """Privileged step that puts the saved resolvers back (``[]`` when none).
+
+        It rides in the stop's own administrator batch, after the kill switch
+        came off, so a disconnect needs no second prompt and no unprivileged
+        ``networksetup`` call that can stall.  It never fails the batch: a
+        restore that did not print :data:`DNS_RESTORED_MARKER` is retried by
+        :meth:`_restore_resolvers`.
+        """
+        if self._runner is not osascript_runner:
+            return []
+        restore = self._dns_restore_args(state)
+        if restore is None:
+            return []
+        service, servers = restore
+        argv = [NETWORKSETUP, "-setdnsservers", service, *(servers or ["Empty"])]
+        script = (
+            f"{_shell_join(argv)} >/dev/null 2>&1 && echo {DNS_RESTORED_MARKER}; exit 0"
+        )
+        return [["/bin/sh", "-c", script]]
+
+    def _helper_stop(
+        self,
+        pid: Optional[int],
+        state: Dict[str, Any],
+        *,
+        remove_firewall: bool,
+        restore_dns: bool,
+    ) -> bool:
+        """One helper run: stop ``pid``, drop the kill switch, restore DNS, flush.
+
+        Returns True when the resolvers were restored in that same run.  An
+        installed helper older than the ``--dns-service`` option gets the
+        plain stop instead (its caller then restores DNS on its own), so a
+        stop never depends on the helper having been reinstalled.
+        """
+        restore = self._dns_restore_args(state) if restore_dns else None
+        if restore is not None and privileged_helper.supports_stop_dns():
+            service, servers = restore
+            try:
+                out = privileged_helper.run_stop(
+                    self.state_dir,
+                    _current_user(),
+                    pid=pid,
+                    remove_firewall=remove_firewall,
+                    dns_service=service,
+                    dns_servers=servers,
+                )
+            except privileged_helper.PrivilegedHelperError as exc:
+                if not privileged_helper.unsupported_option(exc):
+                    raise VpnBackendError(str(exc)) from exc
+            else:
+                return privileged_helper.STOP_DNS_RESTORED in (out or "").split()
+        try:
+            privileged_helper.run_stop(
+                self.state_dir,
+                _current_user(),
+                pid=pid,
+                remove_firewall=remove_firewall,
+            )
+        except privileged_helper.PrivilegedHelperError as exc:
+            raise VpnBackendError(str(exc)) from exc
+        return False
+
+    def _launchd_job_loaded(self, timeout: float = 1.0) -> Optional[bool]:
+        """Whether the ``launchctl submit`` job that respawns OpenVPN is loaded.
+
+        ``launchctl print`` reads the system domain without root.  ``False``
+        only when every domain answered "no such service" (exit 113); a
+        failure or a timeout is ``None``, unknown, and callers treat it as
+        possibly loaded.
+        """
+        targets = [f"system/{LAUNCHD_LABEL}"]
+        with contextlib.suppress(Exception):
+            targets.append(f"gui/{os.getuid()}/{LAUNCHD_LABEL}")
+        unknown = False
+        for target in targets:
+            try:
+                completed = subprocess.run(
+                    [LAUNCHCTL, "print", target],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=timeout,
+                )
+            except (subprocess.SubprocessError, OSError):
+                unknown = True
+                continue
+            code = getattr(completed, "returncode", 1)
+            if code == 0:
+                return True
+            if code != 113:
+                unknown = True
+        return None if unknown else False
 
     def _flush_dns_command(self) -> List[str]:
         """Shell step that drops the resolver cache after the routes changed."""
@@ -1669,9 +1893,15 @@ class VpnBackend:
                 except privileged_helper.PrivilegedHelperError as exc:
                     raise VpnBackendError(str(exc)) from exc
             else:
-                self._run_privileged(
-                    [*commands, self._flush_dns_command()], "removing the kill switch"
+                # The resolver restore rides in the same prompt, after the
+                # rules came off and before the flush.
+                dns_step = self._dns_restore_commands(state)
+                out = self._run_privileged(
+                    [*commands, *dns_step, self._flush_dns_command()],
+                    "removing the kill switch",
                 )
+                if dns_step and DNS_RESTORED_MARKER in (out or ""):
+                    return
         self._restore_resolvers(state)
 
     def _relay_ips(self, result: Dict[str, Any]) -> List[str]:
@@ -2002,7 +2232,7 @@ class VpnBackend:
             if device:
                 return device
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or self._stop_requested():
                 return ""
             time.sleep(min(poll_interval, remaining))
 
@@ -2121,31 +2351,35 @@ class VpnBackend:
                 if matched:
                     return last
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or self._stop_requested():
                 return last
             time.sleep(min(poll_interval, remaining))
 
     # -- waits -------------------------------------------------------------
 
-    def _wait_for_pid(self, timeout: float, poll_interval: float) -> Optional[int]:
+    def _wait_for_pid(
+        self, timeout: float, poll_interval: float, *, cancellable: bool = True
+    ) -> Optional[int]:
         deadline = time.monotonic() + max(0.0, timeout)
         while True:
             pid = self.read_pid()
             if pid and _pid_alive(pid):
                 return pid
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or (cancellable and self._stop_requested()):
                 return None
             time.sleep(min(poll_interval, remaining))
 
-    def _wait_for_exit(self, pid: Optional[int], timeout: float) -> bool:
+    def _wait_for_exit(
+        self, pid: Optional[int], timeout: float, poll_interval: float = EXIT_POLL_INTERVAL
+    ) -> bool:
         if not pid:
             return True
         deadline = time.monotonic() + max(0.0, timeout)
         while time.monotonic() < deadline:
             if not _pid_alive(pid):
                 return True
-            time.sleep(min(POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(poll_interval, max(0.0, deadline - time.monotonic())))
         return not _pid_alive(pid)
 
     # -- lifecycle ---------------------------------------------------------
@@ -2172,8 +2406,14 @@ class VpnBackend:
         rolled back and the next provider is tried without another prompt.
         ``_rotation`` (internal, from :meth:`rotate`) carries the providers and
         relays already visited so Auto rotation moves across providers.
+
+        A user ``vpn stop`` issued meanwhile cancels it (see :meth:`stop`):
+        before OpenVPN is launched that raises :class:`VpnStartCancelled`;
+        after, the result carries ``cancelled`` and the stop, which runs
+        next, takes the tunnel down.
         """
-        with self._lifecycle_lock():
+        since = time.time()
+        with self._lifecycle_lock(), self._cancel_scope(since):
             return self._start_locked(
                 servers=servers,
                 index=index,
@@ -2203,6 +2443,10 @@ class VpnBackend:
             raise vpngate.OpenVpnNotFoundError(
                 "OpenVPN binary not found. Install it with 'brew install openvpn'."
             )
+        if self._stop_requested():
+            # Asked to stop while this start waited for the lock: nothing has
+            # been touched yet, and the stop runs right after.
+            raise VpnStartCancelled(START_CANCELLED)
 
         running = self.running_pid()
         if running:
@@ -2244,6 +2488,10 @@ class VpnBackend:
                 state = self.status(check_egress=True, timeout=egress_timeout)
                 state["started"] = False
                 state["already_running"] = True
+                if self._stop_requested():
+                    # The verdict was cut short, so it says nothing about the
+                    # relay; the stop that asked for this takes the tunnel down.
+                    return self._mark_cancelled(state)
                 if state.get("egress") != EGRESS_US:
                     return self._rollback(state, self._egress_reason(state))
                 # A tunnel started before this upgrade has no in-tunnel resolver and
@@ -2447,14 +2695,22 @@ class VpnBackend:
         result: Dict[str, Any] = {}
         for attempt_no, batch in enumerate(attempts):
             last = attempt_no == len(attempts) - 1
+            if self._stop_requested():
+                if result:
+                    return self._mark_cancelled(result)
+                raise VpnStartCancelled(START_CANCELLED)
             try:
                 result = self._launch_and_verify(
                     batch, binary, index, timeout, poll_interval, probes, extra
                 )
+            except VpnStartCancelled:
+                raise
             except VpnBackendError:
                 if last:
                     raise
                 continue
+            if result.get("cancelled"):
+                return result
             relay_failed = not result.get("running") and result.get("egress") != EGRESS_US
             if last or not relay_failed:
                 return result
@@ -2498,6 +2754,9 @@ class VpnBackend:
             noun = "server" if len(skipped) == 1 else "servers"
             warning = f"Skipped {len(skipped)} unusable {noun} ({'; '.join(skipped)})"
             print(warning, file=sys.stderr)
+
+        if self._stop_requested():
+            raise VpnStartCancelled(START_CANCELLED)
 
         # A pid file left by an earlier tunnel (a crash, a cancelled stop, a
         # rolled-back batch) must not be mistaken for the new daemon: launchd
@@ -2588,6 +2847,8 @@ class VpnBackend:
 
         deadline = time.monotonic() + max(0.0, timeout)
         pid = self._wait_for_pid(timeout, poll_interval)
+        if self._stop_requested():
+            return self._cancelled_attempt(result, pid, poll_interval)
         if pid is None:
             result["error"] = (
                 f"OpenVPN did not report a pid within {timeout:g}s; "
@@ -2614,6 +2875,8 @@ class VpnBackend:
             device = self._wait_for_tunnel_interface(
                 max(0.0, deadline - time.monotonic()), poll_interval
             )
+            if self._stop_requested():
+                return self._cancelled_attempt(result, pid, poll_interval)
             if device and device != kept_if:
                 try:
                     self._refresh_kept_anchor(device, kept_relays)
@@ -2625,6 +2888,8 @@ class VpnBackend:
         result.update(
             self._verify_egress(max(0.0, deadline - time.monotonic()), poll_interval)
         )
+        if self._stop_requested():
+            return self._cancelled_attempt(result, pid, poll_interval)
         if result.get("egress") == EGRESS_US:
             self._record_outcome(
                 str(result.get("provider") or ""),
@@ -2662,6 +2927,32 @@ class VpnBackend:
             self._open_session(result)
 
         result.update(location_fields(result))
+        self.write_state(result)
+        return result
+
+    def _mark_cancelled(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        result["cancelled"] = True
+        result["error"] = START_CANCELLED
+        result["error_code"] = ERROR_START_CANCELLED
+        return result
+
+    def _cancelled_attempt(
+        self, result: Dict[str, Any], pid: Optional[int], poll_interval: float
+    ) -> Dict[str, Any]:
+        """Record a launched attempt a stop cancelled, and hand it to that stop.
+
+        Nothing is rolled back or demoted here: the cancel says nothing about
+        the relay, and the stop waiting on the lock runs next with the pid
+        and the protection keys this state records.  A pid OpenVPN has not
+        written yet gets a short grace so that stop can find the process.
+        """
+        if pid is None:
+            pid = self._wait_for_pid(
+                CANCEL_PID_GRACE, max(0.05, min(poll_interval, 0.2)), cancellable=False
+            )
+        alive = bool(pid and _pid_alive(pid))
+        result.update({"started": False, "running": alive, "pid": pid if alive else None})
+        self._mark_cancelled(result)
         self.write_state(result)
         return result
 
@@ -2754,10 +3045,10 @@ class VpnBackend:
         counters = self._session_bytes(teardown_state) if (pid and had_session) else (0, 0)
         try:
             if self._runner is osascript_runner and pid:
-                self._stop_with_launchd(
+                dns_restored = self._stop_with_launchd(
                     pid, SOCKET_STOP_TIMEOUT, teardown_state, keep_firewall=keep_firewall
                 )
-                if not keep_firewall:
+                if not keep_firewall and not dns_restored:
                     self._restore_resolvers(teardown_state)
             else:
                 self._teardown_leak_protection(teardown_state, keep_firewall=keep_firewall)
@@ -2842,9 +3133,20 @@ class VpnBackend:
         ``reason`` ends the open history session ("stopped", "rotated",
         "switched", "watch-reconnect", ...); a tunnel that was already gone
         ends it as "lost" instead.
+
+        A user stop ("stopped") that has to wait for another command's lock
+        first leaves a request (:data:`STOP_REQUEST_FILE_NAME`) that makes a
+        start or rotate in progress give up at its next check, so cancelling
+        a slow connect takes about a second instead of the whole connect.
         """
-        with self._lifecycle_lock():
-            return self._stop_locked(timeout, reason=reason, keep_firewall=keep_firewall)
+        token = None
+        if reason == "stopped" and self._lock_owner != threading.get_ident():
+            token = self._request_stop()
+        try:
+            with self._lifecycle_lock():
+                return self._stop_locked(timeout, reason=reason, keep_firewall=keep_firewall)
+        finally:
+            self._clear_stop_request(token)
 
     def _stop_locked(
         self,
@@ -2867,9 +3169,13 @@ class VpnBackend:
         status_timeout = min(MANAGEMENT_STOP_STATUS_TIMEOUT, max(0.1, timeout))
         if self._helper_active():
             status_out: List[str] = []
+            # The helper kills the verified pid right after this, so a wedged
+            # socket only gets a short budget instead of stalling the stop.
             socket_stopped = self._stop_via_socket(
-                SOCKET_STOP_TIMEOUT,
-                status_timeout=status_timeout if want_status else None,
+                HELPER_SOCKET_STOP_TIMEOUT,
+                status_timeout=(
+                    min(HELPER_STOP_STATUS_TIMEOUT, status_timeout) if want_status else None
+                ),
                 status_out=status_out,
             )
             if want_status:
@@ -2882,19 +3188,18 @@ class VpnBackend:
                     )
                     self._teardown_leak_protection(state, keep_firewall=keep_firewall)
                     raise error
-                try:
-                    privileged_helper.run_stop(
-                        self.state_dir,
-                        _current_user(),
-                        pid=pid,
-                        remove_firewall=(
-                            not keep_firewall and bool(self._leak_teardown_commands(state))
-                        ),
-                    )
-                except privileged_helper.PrivilegedHelperError as exc:
-                    raise VpnBackendError(str(exc)) from exc
+                # One helper run stops OpenVPN, removes the kill switch and
+                # puts the resolvers back, with a single DNS flush.
+                dns_restored = self._helper_stop(
+                    pid,
+                    state,
+                    remove_firewall=(
+                        not keep_firewall and bool(self._leak_teardown_commands(state))
+                    ),
+                    restore_dns=not keep_firewall,
+                )
                 self._wait_for_exit(pid, timeout)
-                if not keep_firewall:
+                if not keep_firewall and not dns_restored:
                     self._restore_resolvers(state)
                 self._forget_pid()
                 self._record_stop(reason, counters, keep_protection=keep_firewall)
@@ -2902,6 +3207,27 @@ class VpnBackend:
             self._teardown_leak_protection(state, keep_firewall=keep_firewall)
             self._record_stop("lost", keep_protection=keep_firewall)
             return False
+
+        live = self._runner is osascript_runner
+        teardown = [] if keep_firewall else self._leak_teardown_commands(state)
+        if live and alive and self.running_pid() is not None and (
+            teardown or self._launchd_job_loaded() is not False
+        ):
+            # An armed kill switch needs an administrator prompt anyway, and a
+            # launchd job would respawn OpenVPN after a socket SIGTERM, so the
+            # socket stop would only add a wait before that same prompt.  One
+            # batch removes the job, kills OpenVPN, takes the rules off,
+            # restores the resolvers and flushes DNS.
+            if want_status:
+                counters = _management_bytes(
+                    self._management_query(
+                        MANAGEMENT_STATUS_COMMAND,
+                        timeout=min(HELPER_STOP_STATUS_TIMEOUT, status_timeout),
+                    )
+                )
+            self._finish_with_launchd(pid, timeout, state, keep_firewall=keep_firewall)
+            self._record_stop(reason, counters, keep_protection=keep_firewall)
+            return True
 
         status_out = []
         socket_stopped = self._stop_via_socket(
@@ -2912,19 +3238,20 @@ class VpnBackend:
         if want_status:
             counters = _management_bytes("".join(status_out))
         if socket_stopped:
-            self._wait_for_exit(pid, timeout)
+            exited = self._wait_for_exit(pid, min(GRACEFUL_EXIT_TIMEOUT, max(0.0, timeout)))
             # OpenVPN runs under a launchd job, so the management socket's
             # SIGTERM can be followed by launchd respawning the same config and
             # holding the pid file again.  Only then is the privileged batch
-            # needed; a tunnel that is really gone stays untouched.
-            respawned = self._respawned_pid(timeout)
-            if respawned is not None:
-                self._stop_with_launchd(respawned, timeout, state, keep_firewall=keep_firewall)
-                if not keep_firewall:
-                    self._restore_resolvers(state)
+            # needed; a tunnel that is really gone stays untouched.  A pid
+            # that ignored the SIGTERM is escalated to the same batch.
+            target = self._respawned_pid(timeout) if exited else None
+            if target is None and not exited and live and pid and self.running_pid() == pid:
+                target = pid
+            if target is not None:
+                self._finish_with_launchd(target, timeout, state, keep_firewall=keep_firewall)
             else:
                 self._teardown_leak_protection(state, keep_firewall=keep_firewall)
-            self._forget_pid()
+                self._forget_pid()
             self._record_stop(reason, counters, keep_protection=keep_firewall)
             return True
 
@@ -2945,12 +3272,23 @@ class VpnBackend:
             self._teardown_leak_protection(state, keep_firewall=keep_firewall)
             raise error
 
-        self._stop_with_launchd(pid, timeout, state, keep_firewall=keep_firewall)
-        self._forget_pid()
-        if not keep_firewall:
-            self._restore_resolvers(state)
+        self._finish_with_launchd(pid, timeout, state, keep_firewall=keep_firewall)
         self._record_stop(reason, counters, keep_protection=keep_firewall)
         return True
+
+    def _finish_with_launchd(
+        self,
+        pid: int,
+        timeout: float,
+        state: Dict[str, Any],
+        *,
+        keep_firewall: bool = False,
+    ) -> None:
+        """:meth:`_stop_with_launchd`, then forget the pid and settle the resolvers."""
+        dns_restored = self._stop_with_launchd(pid, timeout, state, keep_firewall=keep_firewall)
+        self._forget_pid()
+        if not keep_firewall and not dns_restored:
+            self._restore_resolvers(state)
 
     def _stop_with_launchd(
         self,
@@ -2959,29 +3297,29 @@ class VpnBackend:
         state: Optional[Dict[str, Any]] = None,
         *,
         keep_firewall: bool = False,
-    ) -> None:
-        """Remove the launchd job, kill ``pid``, drop the kill switch, flush DNS.
+    ) -> bool:
+        """Remove the launchd job, kill ``pid``, drop the kill switch, restore DNS, flush.
 
-        The leak teardown joins this batch so a stop stays one administrator
-        prompt, and it is ordered after the kill so the tunnel is already gone
-        when the anchor comes off.  ``_wait_for_exit`` then runs outside it:
+        The leak teardown and the resolver restore join this batch so a stop
+        stays one administrator prompt, ordered after the kill so the tunnel
+        is already gone when the anchor comes off, and the rules are off
+        before the resolvers move.  ``_wait_for_exit`` then runs outside it:
         the wait happens only once the privileged batch has returned.  With
-        ``keep_firewall`` the teardown step is left out of the batch.
+        ``keep_firewall`` both steps are left out of the batch.
+
+        Returns True when the resolvers were restored here; otherwise the
+        caller still owes :meth:`_restore_resolvers`.
         """
-        teardown = [] if keep_firewall else self._leak_teardown_commands(state or {})
+        state = state or {}
+        teardown = [] if keep_firewall else self._leak_teardown_commands(state)
         if self._helper_active():
-            try:
-                privileged_helper.run_stop(
-                    self.state_dir,
-                    _current_user(),
-                    pid=pid,
-                    remove_firewall=bool(teardown),
-                )
-            except privileged_helper.PrivilegedHelperError as exc:
-                raise VpnBackendError(str(exc)) from exc
+            dns_restored = self._helper_stop(
+                pid, state, remove_firewall=bool(teardown), restore_dns=not keep_firewall
+            )
             self._wait_for_exit(pid, timeout)
-            return
-        self._run_privileged(
+            return dns_restored
+        dns_step = [] if keep_firewall else self._dns_restore_commands(state)
+        out = self._run_privileged(
             [
                 [
                     "/bin/sh",
@@ -2990,26 +3328,31 @@ class VpnBackend:
                 ],
                 self._kill_command(pid),
                 *teardown,
+                *dns_step,
                 self._flush_dns_command(),
             ],
             "stopping OpenVPN",
         )
         self._wait_for_exit(pid, timeout)
+        return bool(dns_step) and DNS_RESTORED_MARKER in (out or "")
 
     def _respawned_pid(
-        self, timeout: float, poll_interval: float = 0.5
+        self, timeout: float, poll_interval: float = RESPAWN_POLL_INTERVAL
     ) -> Optional[int]:
         """Pid still holding the tunnel after a socket stop, or ``None``.
 
-        launchd can bring the job back seconds after the socket SIGTERM, so the
-        check polls for the whole (capped) budget instead of trusting one
-        sample.  An injected fake runner is the offline seam: it never reaches
-        launchd, so the socket path must stay free of privileged calls and of
-        any wait.
+        launchd can bring the job back shortly after the socket SIGTERM, so
+        the check polls a short window instead of trusting one sample, and
+        only while the job is (or may be) loaded: with no job there is
+        nothing that could respawn.  An injected fake runner is the offline
+        seam: it never reaches launchd, so the socket path must stay free of
+        privileged calls and of any wait.
         """
         if self._runner is not osascript_runner:
             return None
-        deadline = time.monotonic() + min(4.0, max(0.5, timeout))
+        if self._launchd_job_loaded() is False:
+            return self.running_pid()
+        deadline = time.monotonic() + min(RESPAWN_CHECK_TIMEOUT, max(0.5, timeout))
         while True:
             pid = self.running_pid()
             if pid is not None:
@@ -3226,7 +3569,8 @@ class VpnBackend:
         rotation moves to the next fastest provider and wraps around once
         every provider has had a turn.
         """
-        with self._lifecycle_lock():
+        since = time.time()
+        with self._lifecycle_lock(), self._cancel_scope(since):
             return self._rotate_locked(
                 index_next=index_next,
                 count=count,
@@ -3300,6 +3644,8 @@ class VpnBackend:
                 timeout=timeout,
                 poll_interval=poll_interval,
             )
+        except VpnStartCancelled:
+            raise
         except VpnBackendError:
             if not index_next:
                 raise

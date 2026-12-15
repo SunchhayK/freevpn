@@ -718,3 +718,70 @@ class CompletionTests(_TempConfig):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VpnStopJsonEmbedsStatusTests(unittest.TestCase):
+    """``vpn stop --json`` carries the status so the app skips ``vpn status``."""
+
+    STOP_KEYS = {"ok", "stopped", "was_running", "firewall", "stop_reason", "stopped_at", "error"}
+
+    def _run(self, backend) -> Tuple[int, Dict]:
+        out = io.StringIO()
+        with mock.patch.object(cli.sys, "platform", "darwin"), \
+                mock.patch.object(cli, "VpnBackend", return_value=backend), \
+                contextlib.redirect_stdout(out):
+            code = cli.main(["vpn", "stop", "--json"])
+        return code, json.loads(out.getvalue())
+
+    def _backend(self, tmp: str):
+        from us_proxy import vpn_backend
+
+        def refuse(commands):  # pragma: no cover - only reached on a regression
+            raise AssertionError(f"no privileged command expected: {commands}")
+
+        return vpn_backend.VpnBackend(state_dir=tmp, runner=refuse)
+
+    def test_a_stop_embeds_the_status_and_keeps_every_stop_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._backend(tmp)
+            backend.write_state({"running": True, "pid": None, "provider": "vpngate"})
+            code, data = self._run(backend)
+
+        self.assertEqual(code, 0)
+        self.assertTrue(self.STOP_KEYS <= set(data))
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["stopped"])
+        self.assertFalse(data["was_running"])
+        self.assertIsNone(data["error"])
+        status = data["status"]
+        # The same payload ``vpn status --no-egress --json`` prints.
+        self.assertTrue(status["ok"])
+        self.assertFalse(status["running"])
+        self.assertEqual(status["egress"], "DOWN")
+        self.assertEqual(status["stop_reason"], data["stop_reason"])
+        self.assertEqual(status["country"], "US")
+
+    def test_a_failed_stop_still_embeds_the_status(self):
+        from us_proxy import vpn_backend
+
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._backend(tmp)
+            with mock.patch.object(
+                backend, "stop", side_effect=vpn_backend.VpnBackendError("prompt cancelled")
+            ):
+                code, data = self._run(backend)
+
+        self.assertEqual(code, 1)
+        self.assertTrue(self.STOP_KEYS <= set(data))
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["error"], "prompt cancelled")
+        self.assertFalse(data["status"]["running"])
+
+    def test_a_status_that_cannot_be_read_is_left_out(self):
+        backend = mock.Mock()
+        backend.stop.return_value = True
+        backend.read_state.return_value = {"stop_reason": "stopped"}
+        backend.status.side_effect = RuntimeError("boom")
+        code, data = self._run(backend)
+        self.assertEqual(code, 0)
+        self.assertEqual(set(data), self.STOP_KEYS)

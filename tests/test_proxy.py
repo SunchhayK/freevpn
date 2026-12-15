@@ -7,6 +7,7 @@ Everything here runs offline: network entry points are replaced with fakes and
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import base64
 import errno
 import io
@@ -1024,10 +1025,20 @@ class LeakProtectionHarness(unittest.TestCase):
     RELAYS = ["1.1.1.1", "203.0.113.9"]
 
     def _seam(self, tmp, runner, **kwargs):
-        """A backend whose runner *is* ``osascript_runner``, so the seam opens."""
+        """A backend whose runner *is* ``osascript_runner``, so the seam opens.
+
+        The launchd probe is pinned to "no job loaded" so a tunnel the
+        developer happens to run never changes which stop path a test takes;
+        a test that wants the job loaded patches the instance.
+        """
         patched = mock.patch.object(vpn_backend, "osascript_runner", runner)
         patched.start()
         self.addCleanup(patched.stop)
+        launchd = mock.patch.object(
+            vpn_backend.VpnBackend, "_launchd_job_loaded", return_value=False
+        )
+        launchd.start()
+        self.addCleanup(launchd.stop)
         return vpn_backend.VpnBackend(state_dir=tmp, runner=runner, **kwargs)
 
     def _patch_dns(self, *, previous=("192.168.1.1",), probe=(True, True), resolves=True):
@@ -1774,7 +1785,7 @@ class TestVpnLeakTeardown(LeakProtectionHarness):
         listener.listen(1)
         return listener
 
-    def test_stop_on_the_socket_path_removes_the_kill_switch(self):
+    def test_stop_of_an_armed_tunnel_skips_the_socket_and_needs_one_batch(self):
         runner = SeamPrivilegedRunner()
         with tempfile.TemporaryDirectory() as tmp:
             backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN)
@@ -1782,27 +1793,82 @@ class TestVpnLeakTeardown(LeakProtectionHarness):
             backend.write_state(self._armed_state())
             dns = self._patch_dns()
             listener = self._listen_on_the_management_socket(backend)
-            expected_batch = [
-                *vpn_backend.firewall.remove_commands(str(tmp)),
-                backend._flush_dns_command(),
-            ]
+            listener.setblocking(False)
             with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
-                # No launchd respawn, so the socket stop alone ends the tunnel
-                # and the teardown is the only privileged work left.
-                with mock.patch.object(backend, "_respawned_pid", return_value=None):
-                    stopped = backend.stop(timeout=0.0)
-            accepted, _ = listener.accept()
-            accepted.close()
+                with mock.patch.object(
+                    vpn_backend, "_process_comm", return_value="/opt/homebrew/sbin/openvpn"
+                ):
+                    with mock.patch.object(backend, "_respawned_pid") as respawn:
+                        started = time.monotonic()
+                        stopped = backend.stop(timeout=0.0)
+                        elapsed = time.monotonic() - started
+            # The kill switch needs the administrator batch anyway, so the
+            # socket stop (and its wait for a launchd respawn) is skipped.
+            with self.assertRaises(BlockingIOError):
+                listener.accept()
             state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+            expected_dns = backend._dns_restore_commands(self._armed_state())
 
         self.assertTrue(stopped)
-        self.assertEqual(runner.calls, [expected_batch])
+        respawn.assert_not_called()
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(len(runner.calls), 1)
+        remove, kill, rules, dns_step, flush = runner.calls[0]
+        self.assertIn(f"/bin/launchctl remove {vpn_backend.LAUNCHD_LABEL}", remove[2])
+        self.assertIn("/bin/kill -TERM 4242", kill[2])
+        self.assertEqual(rules, vpn_backend.firewall.remove_commands(str(tmp))[0])
+        self.assertEqual([dns_step], expected_dns)
+        self.assertIn("/usr/sbin/networksetup -setdnsservers Wi-Fi 192.168.1.1", dns_step[2])
+        self.assertIn("/usr/bin/dscacheutil -flushcache", flush[2])
+        # The fake batch printed no restore marker, so the resolvers are
+        # repointed once more without root, after the batch.
         dns.set_resolvers.assert_called_once_with(self.SERVICE, ["192.168.1.1"])
-        dns.flush.assert_called_once_with()
         self.assertFalse(state["running"])
         self.assertFalse(state["started"])
         for key in self.LEAK_KEYS:
             self.assertNotIn(key, state)
+
+    def test_a_resolver_restore_inside_the_batch_needs_no_second_call(self):
+        class RestoringRunner(SeamPrivilegedRunner):
+            def __call__(self, commands):
+                completed = super().__call__(commands)
+                if any("-setdnsservers" in " ".join(step) for step in commands):
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=f"{vpn_backend.DNS_RESTORED_MARKER}\n",
+                        stderr="",
+                    )
+                return completed
+
+        runner = RestoringRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN)
+            backend.pid_file.write_text("4242\n")
+            backend.write_state(self._armed_state())
+            dns = self._patch_dns()
+            with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                with mock.patch.object(
+                    vpn_backend, "_process_comm", return_value="/opt/homebrew/sbin/openvpn"
+                ):
+                    stopped = backend.stop(timeout=0.0)
+            state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+
+        self.assertTrue(stopped)
+        self.assertEqual(len(runner.calls), 1)
+        dns.set_resolvers.assert_not_called()
+        dns.flush.assert_not_called()
+        for key in self.LEAK_KEYS:
+            self.assertNotIn(key, state)
+
+    def test_a_dns_restore_step_is_never_built_from_a_bad_resolver(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = self._seam(tmp, SeamPrivilegedRunner(), openvpn=FAKE_OPENVPN)
+            hostile = self._armed_state(dns_previous=["1.1.1.1; rm -rf /"])
+            cleared = self._armed_state(dns_previous=[])
+            self.assertEqual(backend._dns_restore_commands(hostile), [])
+            (step,) = backend._dns_restore_commands(cleared)
+            self.assertIn("-setdnsservers Wi-Fi Empty", step[2])
+            self.assertEqual(backend._dns_restore_commands({"service": "Wi-Fi"}), [])
 
     def test_stop_without_a_pid_removes_the_kill_switch(self):
         runner = SeamPrivilegedRunner()
@@ -1812,8 +1878,10 @@ class TestVpnLeakTeardown(LeakProtectionHarness):
             dns = self._patch_dns()
             expected_batch = [
                 *vpn_backend.firewall.remove_commands(str(tmp)),
+                *backend._dns_restore_commands(self._armed_state()),
                 backend._flush_dns_command(),
             ]
+            self.assertEqual(len(expected_batch), 3)
             stopped = backend.stop(timeout=0.0)
             state = json.loads(backend.state_file.read_text(encoding="utf-8"))
 
@@ -1833,8 +1901,10 @@ class TestVpnLeakTeardown(LeakProtectionHarness):
             dns = self._patch_dns()
             expected_batch = [
                 *vpn_backend.firewall.remove_commands(str(tmp)),
+                *backend._dns_restore_commands(self._armed_state()),
                 backend._flush_dns_command(),
             ]
+            self.assertEqual(len(expected_batch), 3)
             with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
                 with mock.patch.object(
                     vpn_backend, "_process_comm", return_value="/usr/bin/python3"
@@ -1857,9 +1927,12 @@ class TestVpnLeakTeardown(LeakProtectionHarness):
         order = []
         runner = SeamPrivilegedRunner(on_run=lambda batch: order.append("teardown"))
         with tempfile.TemporaryDirectory() as tmp:
+            # No kill switch, so the socket stop is tried first; OpenVPN is
+            # still there afterwards (a respawn, or a SIGTERM it ignored), so
+            # the one privileged batch finishes the job.
             backend = self._seam(tmp, runner, openvpn=FAKE_OPENVPN)
             backend.pid_file.write_text("4242\n")
-            backend.write_state(self._armed_state())
+            backend.write_state(self._armed_state(firewall=False))
             dns = self._patch_dns()
             dns.set_resolvers.side_effect = (
                 lambda *args, **kwargs: order.append("resolvers") or True
@@ -1879,16 +1952,17 @@ class TestVpnLeakTeardown(LeakProtectionHarness):
             state = json.loads(backend.state_file.read_text(encoding="utf-8"))
 
         self.assertTrue(stopped)
-        # One prompt: the job removal, the kill, the rules and the flush all
-        # travel in a single batch, in that order.
+        # One prompt: the job removal, the kill, the resolver restore and the
+        # flush all travel in a single batch, in that order.
         self.assertEqual(len(runner.calls), 1)
         self.assertEqual(len(batch), 4)
-        remove, kill, rules, flush = batch
+        self.assertNotIn(teardown, batch)
+        remove, kill, dns_step, flush = batch
         self.assertEqual(remove[:2], ["/bin/sh", "-c"])
         self.assertIn(f"/bin/launchctl remove {vpn_backend.LAUNCHD_LABEL}", remove[2])
         self.assertTrue(remove[2].endswith("exit 0"))
         self.assertIn("/bin/kill -TERM 4242", kill[2])
-        self.assertEqual(rules, teardown)
+        self.assertIn("-setdnsservers Wi-Fi 192.168.1.1", dns_step[2])
         self.assertIn("/usr/bin/dscacheutil -flushcache", flush[2])
         self.assertIn("mDNSResponder", flush[2])
         # The resolvers are repointed only after the batch that took the rules
@@ -2394,6 +2468,110 @@ class TestVpnLifecycle(unittest.TestCase):
         self.assertIn("did not report a pid", result["error"])
         self.assertEqual(lookups, [])
 
+    def test_a_stop_request_cancels_a_start_waiting_for_its_pid(self):
+        runner = FakePrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(
+                state_dir=tmp, runner=runner, geo_lookup=lambda **kw: US_GEO,
+                openvpn=FAKE_OPENVPN,
+            )
+            # A second backend on the same state dir stands in for the
+            # ``vpn stop`` process: it only leaves its request here.
+            other = vpn_backend.VpnBackend(state_dir=tmp, runner=busy_runner)
+            timer = threading.Timer(0.2, other._request_stop)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            started = time.monotonic()
+            with mock.patch.object(vpn_backend, "CANCEL_PID_GRACE", 0.05):
+                result = backend.start(servers=[vpn_server()], timeout=10.0, poll_interval=0.05)
+            elapsed = time.monotonic() - started
+            state = json.loads(backend.state_file.read_text(encoding="utf-8"))
+
+        self.assertLess(elapsed, 2.0, "the start must give up instead of waiting 10 s")
+        self.assertTrue(result["cancelled"])
+        self.assertEqual(result["error_code"], vpn_backend.ERROR_START_CANCELLED)
+        self.assertFalse(result["running"])
+        # A cancel says nothing about the relay: it is not demoted.
+        self.assertNotIn("1.1.1.1", result.get("bad_servers") or [])
+        self.assertTrue(state["cancelled"])
+        self.assertEqual(len(runner.calls), 1)
+
+    def test_a_stop_request_older_than_the_start_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(state_dir=tmp, runner=FakePrivilegedRunner())
+            backend._request_stop()
+            self.assertFalse(backend._stop_requested(), "outside a start nothing is cancelled")
+            with backend._cancel_scope(time.time() + 1.0):
+                self.assertFalse(backend._stop_requested())
+            with backend._cancel_scope(time.time() - 60.0):
+                self.assertTrue(backend._stop_requested())
+                # A rotate's inner start keeps the outer (older) scope.
+                with backend._cancel_scope(time.time() + 60.0):
+                    self.assertTrue(backend._stop_requested())
+
+    def test_a_cancelled_start_before_launch_raises_and_launches_nothing(self):
+        runner = FakePrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(
+                state_dir=tmp, runner=runner, geo_lookup=lambda **kw: US_GEO,
+                openvpn=FAKE_OPENVPN,
+            )
+            original = backend._lifecycle_lock
+
+            @contextlib.contextmanager
+            def lock_then_request(*args, **kwargs):
+                with original(*args, **kwargs):
+                    # The stop arrived while this start waited for the lock.
+                    vpn_backend.VpnBackend(state_dir=tmp, runner=busy_runner)._request_stop()
+                    yield
+
+            with mock.patch.object(backend, "_lifecycle_lock", lock_then_request):
+                with self.assertRaises(vpn_backend.VpnStartCancelled):
+                    backend.start(servers=[vpn_server()], timeout=5.0, poll_interval=0.05)
+
+        self.assertEqual(runner.calls, [])
+
+    def test_user_stop_asks_a_running_start_to_give_up_and_clears_its_request(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            holder = vpn_backend.VpnBackend(state_dir=tmp, runner=FakePrivilegedRunner())
+            stopper = vpn_backend.VpnBackend(state_dir=tmp, runner=FakePrivilegedRunner())
+            entered = threading.Event()
+            seen = []
+
+            def hold_the_lock():
+                with holder._lifecycle_lock(), holder._cancel_scope(time.time()):
+                    entered.set()
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline and not holder._stop_requested():
+                        time.sleep(0.02)
+                    seen.append(holder._stop_requested())
+
+            thread = threading.Thread(target=hold_the_lock)
+            thread.start()
+            self.assertTrue(entered.wait(5.0))
+            started = time.monotonic()
+            stopped = stopper.stop(timeout=0.0)
+            elapsed = time.monotonic() - started
+            thread.join(5.0)
+            marker_left = stopper.stop_request_file.exists()
+
+        self.assertFalse(stopped)
+        self.assertEqual(seen, [True])
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(marker_left)
+
+    def test_a_reentrant_or_internal_stop_never_cancels_its_own_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            backend = vpn_backend.VpnBackend(state_dir=tmp, runner=FakePrivilegedRunner())
+            with mock.patch.object(backend, "_request_stop") as request:
+                with backend._lifecycle_lock():
+                    backend.stop(timeout=0.0)  # a switch's stop, same thread
+                backend.stop(timeout=0.0, reason="rotated")
+            request.assert_not_called()
+            with mock.patch.object(backend, "_request_stop", return_value=None) as request:
+                backend.stop(timeout=0.0)
+            request.assert_called_once_with()
+
     def test_start_does_not_restart_a_running_tunnel(self):
         runner = FakePrivilegedRunner()
         with tempfile.TemporaryDirectory() as tmp:
@@ -2839,13 +3017,44 @@ class TestVpnLifecycle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(vpn_backend, "osascript_runner", runner):
                 backend = vpn_backend.VpnBackend(state_dir=tmp, runner=runner)
-                with mock.patch.object(
-                    backend, "running_pid", side_effect=[None, 4242]
-                ) as probe:
-                    pid = backend._respawned_pid(0.0, poll_interval=0.0)
+                with mock.patch.object(backend, "_launchd_job_loaded", return_value=True):
+                    with mock.patch.object(
+                        backend, "running_pid", side_effect=[None, 4242]
+                    ) as probe:
+                        pid = backend._respawned_pid(0.0, poll_interval=0.0)
 
         self.assertEqual(pid, 4242)
         self.assertEqual(probe.call_count, 2)
+
+    def test_respawn_check_does_not_wait_when_no_launchd_job_is_loaded(self):
+        runner = FakePrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(vpn_backend, "osascript_runner", runner):
+                backend = vpn_backend.VpnBackend(state_dir=tmp, runner=runner)
+                with mock.patch.object(backend, "_launchd_job_loaded", return_value=False):
+                    with mock.patch.object(backend, "running_pid", return_value=None) as probe:
+                        started = time.monotonic()
+                        pid = backend._respawned_pid(20.0)
+                        elapsed = time.monotonic() - started
+
+        self.assertIsNone(pid)
+        self.assertEqual(probe.call_count, 1)
+        self.assertLess(elapsed, 0.5)
+
+    def test_respawn_window_is_short_even_with_a_long_stop_timeout(self):
+        runner = FakePrivilegedRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(vpn_backend, "osascript_runner", runner):
+                backend = vpn_backend.VpnBackend(state_dir=tmp, runner=runner)
+                with mock.patch.object(backend, "_launchd_job_loaded", return_value=None):
+                    with mock.patch.object(backend, "running_pid", return_value=None):
+                        started = time.monotonic()
+                        pid = backend._respawned_pid(20.0, poll_interval=0.05)
+                        elapsed = time.monotonic() - started
+
+        self.assertIsNone(pid)
+        self.assertLess(elapsed, vpn_backend.RESPAWN_CHECK_TIMEOUT + 0.5)
+        self.assertGreaterEqual(elapsed, vpn_backend.RESPAWN_CHECK_TIMEOUT - 0.1)
 
     def test_respawned_pid_returns_none_for_an_injected_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
