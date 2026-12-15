@@ -34,8 +34,21 @@ PROFILE_IDENTIFIER = "com.freevpn.relay.profile"
 RELAY_PAYLOAD_IDENTIFIER = "com.freevpn.relay.managed"
 #: Basic auth user name ``freevpn-relay`` expects with the relay key.
 RELAY_BASIC_USER = "freevpn"
-#: Always reached directly, never through the relay.
-DEFAULT_EXCLUDED_DOMAINS = ("localhost", "local")
+#: Always reached directly, never through the relay. freevpn-relay refuses
+#: private, link-local and CGNAT destinations, so names that resolve there
+#: (mDNS ``.local``, home-router suffixes, Tailscale's ``ts.net``) would only
+#: fail through it. ``captive.apple.com`` stays direct so iOS can detect and
+#: log in to captive Wi-Fi portals while the relay is on.
+DEFAULT_EXCLUDED_DOMAINS = (
+    "localhost",
+    "local",
+    "lan",
+    "home.arpa",
+    "internal",
+    "localdomain",
+    "captive.apple.com",
+    "ts.net",
+)
 
 _LABEL = re.compile(r"^(?!-)[a-z0-9-]{1,63}(?<!-)$")
 _UUID_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://freevpn.invalid/apple-relay")
@@ -104,8 +117,13 @@ def build_apple_relay_mobileconfig(
 
     ``MatchDomains`` is left out on purpose so every domain not listed in
     ``ExcludedDomains`` goes through the relay. The relay host itself,
-    ``localhost``, ``.local`` and ``excluded_domains`` (e.g. the gateway's own
-    PWA host) stay direct.
+    :data:`DEFAULT_EXCLUDED_DOMAINS` and ``excluded_domains`` (e.g. the
+    gateway's own PWA host) stay direct.
+
+    ``AllowDNSFailover`` (iOS/macOS 26+, ignored by older systems) lets a DNS
+    lookup that fails through the relay fall back to the system resolver,
+    so a relay that is down or tearing down never breaks name resolution
+    for Wi-Fi logins and local hosts.
     """
     host = clean_hostname(relay_host)
     key = str(relay_key or "").strip()
@@ -123,6 +141,7 @@ def build_apple_relay_mobileconfig(
         "PayloadUUID": _payload_uuid(host, "relay"),
         "PayloadDisplayName": name,
         "UIToggleEnabled": True,
+        "AllowDNSFailover": True,
         "ExcludedDomains": _excluded(host, excluded_domains),
         "Relays": [
             {

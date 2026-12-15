@@ -9,6 +9,20 @@
   };
   const POLL_IDLE_MS = 2500;
   const POLL_BUSY_MS = 1000;
+  // First polls after Disconnect: the gateway usually settles within a second.
+  const POLL_DISCONNECT_MS = [350, 500];
+  // Every API call gives up after these. A keep-alive socket that died with
+  // tun0 would otherwise hang Safari or Chrome for about a minute.
+  const API_TIMEOUT_MS = 15000;
+  const API_TIMEOUTS_MS = {
+    "/api/status": 8000,
+    "/api/disconnect": 8000,
+    "/api/countries": 30000,
+    "/api/servers": 30000,
+    "/api/ovpn/profile": 30000,
+    "/api/speedtest": 45000,
+    "/api/probe": 60000,
+  };
   const TRANSITION_TIMEOUT_MS = 120000;
   // One-tap countries next to the power button (filtered to what is available).
   const QUICK_COUNTRIES = ["US", "GB", "JP", "SG", "DE"];
@@ -208,10 +222,32 @@
 
   class UnauthorizedError extends Error {}
 
+  // fetch() with an AbortController deadline picked per endpoint. A caller's
+  // own signal wins.
+  async function apiFetch(path, options, headers) {
+    const route = String(path).split("?")[0];
+    const ms = API_TIMEOUTS_MS[route] || API_TIMEOUT_MS;
+    const ctrl = !options.signal && typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : null;
+    try {
+      return await fetch(path, {
+        cache: "no-store",
+        ...options,
+        headers,
+        ...(ctrl ? { signal: ctrl.signal } : {}),
+      });
+    } catch (err) {
+      if (ctrl && ctrl.signal.aborted) throw new Error(t("err.timeout"));
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function api(path, options = {}) {
     const headers = { "Content-Type": "application/json" };
     if (state.token) headers.Authorization = "Bearer " + state.token;
-    const res = await fetch(path, { cache: "no-store", ...options, headers });
+    const res = await apiFetch(path, options, headers);
     if (res.status === 401) {
       showTokenModal(Boolean(state.token));
       throw new UnauthorizedError("Gateway token required");
@@ -275,7 +311,7 @@
   async function apiOptional(path, options = {}) {
     const headers = { "Content-Type": "application/json" };
     if (state.token) headers.Authorization = "Bearer " + state.token;
-    const res = await fetch(path, { cache: "no-store", ...options, headers });
+    const res = await apiFetch(path, options, headers);
     if (res.status === 404 || res.status === 405 || res.status === 501) return null;
     if (res.status === 401) {
       showTokenModal(Boolean(state.token));
@@ -772,6 +808,11 @@
     }
 
     const noticeEl = $("deviceNotice");
+    // VPN off while a phone still sends traffic through the gateway (Apple
+    // Network Relay profile or a Quick Tunnel app left on): it now goes out
+    // directly, and only the phone can stop that.
+    const gatewayDirect = !running && !busy && Boolean(st.tunnel_connected);
+    $("noticeRecheckBtn").hidden = gatewayDirect && !deviceBypassed && !checkFailed;
     if (deviceBypassed) {
       $("deviceNoticeText").textContent = t(onPhone ? "notice.bypassedPhone" : "notice.bypassedDevice", {
         device: state.verify.ip,
@@ -788,6 +829,13 @@
       $("noticeSetupBtn").hidden = true;
       // The Home Server exit has no other server to rotate to.
       $("noticeRotateBtn").hidden = homeMode;
+      noticeEl.hidden = false;
+    } else if (gatewayDirect) {
+      $("deviceNoticeText").textContent = t(st.relay_enabled ? "notice.gatewayDirectRelay" : "notice.gatewayDirectApp");
+      noticeEl.className = "device-notice";
+      // Phone Setup reinstalls the profile when iOS reports "Unknown server error".
+      $("noticeSetupBtn").hidden = false;
+      $("noticeRotateBtn").hidden = true;
       noticeEl.hidden = false;
     } else {
       noticeEl.hidden = true;
@@ -1473,11 +1521,15 @@
 
   // Poll fast until the gateway finishes connecting/disconnecting. Each poll is a
   // short request, so mobile Safari never hits a long-request timeout.
-  async function waitForTransition() {
+  // A disconnect polls sooner at first so the UI settles as soon as it is done.
+  async function waitForTransition(disconnecting = false) {
     const deadline = Date.now() + TRANSITION_TIMEOUT_MS;
     let failures = 0;
+    let polls = 0;
     while (Date.now() < deadline) {
-      await sleep(POLL_BUSY_MS);
+      const early = disconnecting ? POLL_DISCONNECT_MS[polls] : undefined;
+      polls += 1;
+      await sleep(early || POLL_BUSY_MS);
       try {
         state.status = await api("/api/status");
         failures = 0;
@@ -1506,7 +1558,7 @@
         if (err instanceof UnauthorizedError) return;
         // The request may have landed even if the response was lost.
       }
-      const settled = await waitForTransition();
+      const settled = await waitForTransition(action === "disconnecting");
       const st = state.status;
       if (st.error) showError(st.error);
       else if (!settled) showError(t("err.slow"));

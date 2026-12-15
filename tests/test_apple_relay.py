@@ -91,11 +91,15 @@ class TestMobileconfig(unittest.TestCase):
         self.assertEqual(payload["PayloadVersion"], 1)
         self.assertEqual(payload["PayloadIdentifier"], "com.freevpn.relay.managed")
         self.assertIs(payload["UIToggleEnabled"], True)
+        self.assertIs(payload["AllowDNSFailover"], True)
         self.assertNotIn("MatchDomains", payload)  # all domains go via the relay
         self.assertEqual(
             payload["ExcludedDomains"],
-            sorted(["freevpn.labyrinth.buzz", "local", "localhost", RELAY_HOST]),
+            sorted({"freevpn.labyrinth.buzz", RELAY_HOST, *mobileconfig.DEFAULT_EXCLUDED_DOMAINS}),
         )
+        # Destinations freevpn-relay refuses or cannot serve stay direct.
+        for domain in ("local", "lan", "home.arpa", "internal", "captive.apple.com", "ts.net"):
+            self.assertIn(domain, payload["ExcludedDomains"])
         (relay,) = payload["Relays"]
         self.assertEqual(relay["HTTP2RelayURL"], f"https://{RELAY_HOST}/")
         headers = relay["AdditionalHTTPHeaderFields"]
@@ -160,7 +164,7 @@ class TestMobileconfig(unittest.TestCase):
     def test_ip_literals_never_listed_as_excluded_domains(self):
         payload = _relay_payload(self.build(relay_host="203.0.113.9"))
         self.assertEqual(payload["Relays"][0]["HTTP2RelayURL"], "https://203.0.113.9/")
-        self.assertEqual(payload["ExcludedDomains"], ["local", "localhost"])
+        self.assertEqual(payload["ExcludedDomains"], sorted(mobileconfig.DEFAULT_EXCLUDED_DOMAINS))
         with self.assertRaises(ValueError):
             self.build(excluded_domains=["192.168.1.5"])
 
@@ -276,7 +280,8 @@ class TestRelayGateway(RelayGatewayTestCase):
         data = gw.render_apple_relay_mobileconfig("http://gateway.lan:8787", "http://192.168.1.5:8787")
         excluded = _relay_payload(data)["ExcludedDomains"]
         self.assertEqual(
-            excluded, sorted(["freevpn.labyrinth.buzz", "gateway.lan", "local", "localhost", RELAY_HOST])
+            excluded,
+            sorted({"freevpn.labyrinth.buzz", "gateway.lan", RELAY_HOST, *mobileconfig.DEFAULT_EXCLUDED_DOMAINS}),
         )
         relay = _relay_payload(data)["Relays"][0]
         self.assertEqual(relay["AdditionalHTTPHeaderFields"]["X-FreeVPN-Relay-Key"], gw.ensure_relay_key())
