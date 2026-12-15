@@ -13,9 +13,13 @@ import json
 import os
 import stat
 import tempfile
+import threading
+import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from unittest import mock
 
 from us_proxy import geo, netio, provider_cache, share, vpn_providers, vpngate
@@ -492,6 +496,113 @@ class ShareTokenTests(unittest.TestCase):
         ):
             probe.path = path
             self.assertIs(probe._allowed(), expected, path)
+
+
+class _Trace:
+    """Context-manager response carrying a Cloudflare trace body."""
+
+    def __init__(self, ip: str, loc: str) -> None:
+        self.body = f"fl=1\nip={ip}\nloc={loc}\n".encode()
+
+    def __enter__(self) -> "_Trace":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        return None
+
+    def read(self, size: int = -1) -> bytes:
+        return self.body
+
+
+class TraceHedgeTests(unittest.TestCase):
+    def test_stalled_primary_is_hedged_to_the_second_address(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+        seen: List[str] = []
+
+        def urlopen(request: Any, timeout: float) -> _Trace:
+            seen.append(request.full_url)
+            if request.full_url == geo.TRACE_URL:
+                release.wait(5)
+                raise urllib.error.URLError("stalled")
+            return _Trace("203.0.113.9", "de")
+
+        started = time.monotonic()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=urlopen):
+            info = geo.trace_lookup(timeout=5.0, hedge_delay=0.05)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual((info.ip, info.country_code, info.source), ("203.0.113.9", "DE", "cloudflare-trace"))
+        self.assertEqual(seen, [geo.TRACE_URL, geo.TRACE_FALLBACK_URL])
+        self.assertTrue(geo.TRACE_FALLBACK_URL.startswith("https://1.0.0.1/"))
+
+    def test_fast_primary_never_touches_the_fallback(self) -> None:
+        seen: List[str] = []
+
+        def urlopen(request: Any, timeout: float) -> _Trace:
+            seen.append(request.full_url)
+            return _Trace("198.51.100.1", "us")
+
+        with mock.patch.object(urllib.request, "urlopen", side_effect=urlopen):
+            self.assertEqual(geo.trace_lookup().country_code, "US")
+        self.assertEqual(seen, [geo.TRACE_URL])
+
+    def test_whole_lookup_respects_the_timeout(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def urlopen(request: Any, timeout: float) -> _Trace:
+            release.wait(5)
+            raise urllib.error.URLError("stalled")
+
+        started = time.monotonic()
+        with mock.patch.object(urllib.request, "urlopen", side_effect=urlopen):
+            with self.assertRaises(geo.GeoLookupError) as caught:
+                geo.trace_lookup(timeout=0.3, hedge_delay=0.05)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertIn(geo.TRACE_URL, str(caught.exception))
+        self.assertIn(geo.TRACE_FALLBACK_URL, str(caught.exception))
+
+
+class FastEgressProbeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        geo.clear_cache()
+        self.addCleanup(geo.clear_cache)
+
+    def test_first_tls_answer_wins_and_plain_http_is_never_asked(self) -> None:
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_ipinfo(ip: Any, opener: Any, timeout: float) -> geo.GeoInfo:
+            release.wait(5)
+            raise geo.GeoLookupError("late")
+
+        def urlopen(request: Any, timeout: float) -> _Trace:
+            return _Trace("192.0.2.7", "us")
+
+        with mock.patch.object(geo, "_lookup_ipinfo", side_effect=slow_ipinfo), \
+                mock.patch.object(geo, "_lookup_ip_api", side_effect=AssertionError("plain HTTP")) as plain, \
+                mock.patch.object(geo, "_lookup_httpbin", side_effect=AssertionError("httpbin")), \
+                mock.patch.object(urllib.request, "urlopen", side_effect=urlopen):
+            started = time.monotonic()
+            info = geo.fast_egress_probe(timeout=3.0)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual((info.ip, info.country_code), ("192.0.2.7", "US"))
+        plain.assert_not_called()
+
+    def test_all_sources_failing_raises_and_caches_only_on_request(self) -> None:
+        with mock.patch.object(geo, "_lookup_ipinfo", side_effect=geo.GeoLookupError("down")), \
+                mock.patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("refused")):
+            with self.assertRaises(geo.GeoLookupError) as caught:
+                geo.fast_egress_probe(timeout=1.0)
+        self.assertIn("all egress probes failed", str(caught.exception))
+
+        answer = geo.GeoInfo(ip="192.0.2.8", country_code="NL", source="ipinfo.io")
+        with mock.patch.object(geo, "_lookup_ipinfo", return_value=answer), \
+                mock.patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("x")):
+            self.assertEqual(geo.fast_egress_probe(), answer)
+            self.assertIsNone(geo._cache_get(("", "")))
+            self.assertEqual(geo.fast_egress_probe(use_cache=True), answer)
+        self.assertEqual(geo._cache_get(("", "")), answer)
 
 
 if __name__ == "__main__":

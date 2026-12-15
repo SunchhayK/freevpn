@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import base64
+import json
+import os
 import socket
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from us_proxy import latency, vpn_providers, vpngate
@@ -310,6 +314,167 @@ class TestSummaries(unittest.TestCase):
         self.assertEqual(unprobed[0]["best_ping_ms"], 40)
         self.assertFalse(unprobed[0]["latency_measured"])
         self.assertEqual(unprobed[0]["best_provider"], "vpngate")
+
+
+class SlowProber:
+    """``{ip: (delay_s, latency_ms | False)}``; sleeps ``delay_s`` before answering."""
+
+    def __init__(self, table):
+        self.table = table
+
+    def __call__(self, ip, port, proto, *, timeout, source_ip, has_tls_key):
+        delay, value = self.table[ip]
+        time.sleep(delay)
+        if value is False:
+            return result(ip, port, proto, False, None)
+        return result(ip, port, proto, True, value)
+
+
+class TestProbeEarlyExit(unittest.TestCase):
+    def setUp(self):
+        self.servers = [
+            make_server("riseup", "10.0.0.1"),
+            make_server("coopvpn", "10.0.0.2"),
+            make_server("vpngate", "10.0.0.3"),
+        ]
+        self.prober = SlowProber({
+            "10.0.0.1": (0.0, 30),
+            "10.0.0.2": (0.0, 40),
+            "10.0.0.3": (1.5, False),  # a dead relay that hangs to its timeout
+        })
+
+    def test_max_wait_returns_without_the_hung_relay(self):
+        cache = latency.LatencyCache()
+        started = time.monotonic()
+        res = latency.probe_servers(self.servers, prober=self.prober, cache=cache, max_wait=0.3)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(sorted(k[0] for k in res), ["10.0.0.1", "10.0.0.2"])
+        # Unfinished probes are not cached as dead.
+        self.assertIsNone(cache.get("10.0.0.3", 1194, "udp"))
+
+    def test_min_reachable_returns_once_enough_relays_answer(self):
+        started = time.monotonic()
+        res = latency.probe_servers(self.servers, prober=self.prober, min_reachable=2)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual({k[0] for k, v in res.items() if v.reachable}, {"10.0.0.1", "10.0.0.2"})
+
+    def test_min_reachable_counts_cached_hits(self):
+        cache = latency.LatencyCache()
+        cache.put(result("10.0.0.1", ms=30))
+        cache.put(result("10.0.0.2", ms=40))
+        prober = mock.Mock(side_effect=AssertionError("probe started"))
+        res = latency.probe_servers(
+            self.servers[:2] + [make_server("vpngate", "10.0.0.3")],
+            cache=cache, prober=prober, min_reachable=2,
+        )
+        self.assertEqual(sorted(k[0] for k in res), ["10.0.0.1", "10.0.0.2"])
+        prober.assert_not_called()
+
+    def test_cancel_event_aborts_promptly(self):
+        cancel = threading.Event()
+        threading.Timer(0.1, cancel.set).start()
+        prober = SlowProber({ip: (1.5, 20) for ip in ("10.0.0.1", "10.0.0.2", "10.0.0.3")})
+        started = time.monotonic()
+        res = latency.probe_servers(self.servers, prober=prober, cancel_event=cancel)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(res, {})
+
+    def test_already_cancelled_probes_nothing(self):
+        cancel = threading.Event()
+        cancel.set()
+        prober = mock.Mock(side_effect=AssertionError("probe started"))
+        self.assertEqual(latency.probe_servers(self.servers, prober=prober, cancel_event=cancel), {})
+
+    def test_without_limits_every_relay_is_reported(self):
+        prober = SlowProber({"10.0.0.1": (0.0, 30), "10.0.0.2": (0.0, 40), "10.0.0.3": (0.05, False)})
+        res = latency.probe_servers(self.servers, prober=prober, max_wait=5.0)
+        self.assertEqual(len(res), 3)
+        self.assertFalse(res[("10.0.0.3", 1194, "udp")].reachable)
+
+
+class TestLatencyDiskCache(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "sub" / "latency_cache.json"
+
+    def test_round_trip_keeps_fresh_entries_only(self):
+        cache = latency.LatencyCache()
+        cache.put(result("1.1.1.1", 443, "tcp", True, 20))
+        cache.put(result("2.2.2.2", 1194, "udp", False, None))
+        cache.put(latency.ProbeResult("3.3.3.3", 1194, "udp", True, 9, time.time() - 500))
+        self.assertTrue(latency.save_disk_cache(cache, self.path))
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+        fresh = latency.LatencyCache()
+        self.assertEqual(latency.load_disk_cache(fresh, self.path), 2)
+        self.assertEqual(fresh.get("1.1.1.1", 443, "tcp").latency_ms, 20)
+        self.assertFalse(fresh.get("2.2.2.2", 1194, "udp").reachable)
+        self.assertIsNone(fresh.get("3.3.3.3", 1194, "udp"))
+
+    def test_save_merges_other_processes_entries_newest_wins(self):
+        older = latency.LatencyCache()
+        older.put(latency.ProbeResult("1.1.1.1", 443, "tcp", True, 80, time.time() - 30))
+        older.put(result("4.4.4.4", 443, "tcp", True, 15))
+        latency.save_disk_cache(older, self.path)
+
+        newer = latency.LatencyCache()
+        newer.put(result("1.1.1.1", 443, "tcp", True, 25))
+        latency.save_disk_cache(newer, self.path)
+
+        merged = latency.LatencyCache()
+        merged.load(self.path)
+        self.assertEqual(merged.get("1.1.1.1", 443, "tcp").latency_ms, 25)
+        self.assertEqual(merged.get("4.4.4.4", 443, "tcp").latency_ms, 15)
+
+    def test_load_never_overwrites_a_newer_in_memory_result(self):
+        disk = latency.LatencyCache()
+        disk.put(latency.ProbeResult("1.1.1.1", 443, "tcp", True, 80, time.time() - 30))
+        latency.save_disk_cache(disk, self.path)
+        live = latency.LatencyCache()
+        live.put(result("1.1.1.1", 443, "tcp", True, 25))
+        self.assertEqual(live.load(self.path), 0)
+        self.assertEqual(live.get("1.1.1.1", 443, "tcp").latency_ms, 25)
+
+    def test_bad_files_and_entries_are_ignored(self):
+        cache = latency.LatencyCache()
+        self.assertEqual(latency.load_disk_cache(cache, self.path), 0)  # missing
+        self.path.parent.mkdir(parents=True)
+        for text in ("not json", "[]", '{"entries": 5}'):
+            self.path.write_text(text)
+            self.assertEqual(latency.load_disk_cache(cache, self.path), 0)
+        now = time.time()
+        rows = [
+            {"ip": "", "port": 1, "proto": "tcp", "reachable": True, "latency_ms": 5, "measured_at": now},
+            {"ip": "1.1.1.1", "port": "x", "proto": "tcp", "reachable": True, "latency_ms": 5, "measured_at": now},
+            {"ip": "1.1.1.1", "port": 1, "proto": "tcp", "reachable": "yes", "latency_ms": 5, "measured_at": now},
+            {"ip": "1.1.1.1", "port": 1, "proto": "tcp", "reachable": True, "latency_ms": None, "measured_at": now},
+            {"ip": "1.1.1.1", "port": 1, "proto": "tcp", "reachable": True, "latency_ms": 5, "measured_at": now + 3600},
+            {"ip": "5.5.5.5", "port": 443, "proto": "TCP", "reachable": True, "latency_ms": 7, "measured_at": now},
+        ]
+        self.path.write_text(json.dumps({"entries": rows}))
+        self.assertEqual(latency.load_disk_cache(cache, self.path), 1)
+        self.assertEqual(cache.get("5.5.5.5", 443, "tcp").latency_ms, 7)
+
+    def test_unwritable_target_is_swallowed(self):
+        blocker = Path(self._tmp.name) / "file"
+        blocker.write_text("x")
+        cache = latency.LatencyCache()
+        cache.put(result("1.1.1.1", 443, "tcp", True, 20))
+        self.assertFalse(latency.save_disk_cache(cache, blocker / "latency_cache.json"))
+
+    def test_path_resolution_and_no_implicit_disk_access(self):
+        with mock.patch.dict(os.environ, {latency.LATENCY_CACHE_ENV: str(self.path)}):
+            self.assertEqual(latency.disk_cache_path(), self.path)
+        with mock.patch.dict(os.environ, {latency.LATENCY_CACHE_ENV: ""}):
+            self.assertEqual(latency.disk_cache_path(), latency.DEFAULT_DISK_CACHE_PATH)
+        # probe_servers and LatencyCache never touch the disk on their own.
+        with mock.patch.object(latency, "_read_disk_entries", side_effect=AssertionError("read")), \
+                mock.patch.object(latency, "_write_atomic", side_effect=AssertionError("write")):
+            cache = latency.LatencyCache()
+            latency.probe_servers([make_server("riseup", "10.0.0.1")], cache=cache,
+                                  prober=FakeProber({"10.0.0.1": 5}))
+            self.assertEqual(len(cache), 1)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import concurrent.futures
 import http.client
 import json
 import os
@@ -28,7 +29,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from . import netio
 from .geo import country_name, normalize_country
@@ -94,6 +95,8 @@ ENV_CSV_URLS = "US_PROXY_VPNGATE_CSV_URLS"
 #: Set to ``1`` to append the plain-HTTP vpngate.net copy as the last resort.
 ENV_ALLOW_HTTP = "US_PROXY_VPNGATE_ALLOW_HTTP"
 DEFAULT_CACHE_PATH = Path.home() / ".us-proxy" / "vpngate.csv"
+#: Parallel config downloads in :func:`fetch_mirror_pool_servers`.
+MIRROR_CONFIG_WORKERS = 8
 USER_AGENT = "us-proxy/1.0 (VPNGate CSV client)"
 
 COLUMNS = [
@@ -357,23 +360,38 @@ def fetch_mirror_pool_servers(
         )
     )
 
-    servers: List[VpnGateServer] = []
+    picked: List[Tuple[Dict[str, Any], str]] = []
     for row in matching[: max(1, int(limit))]:
         config = row.get("config")
         cfg_path = (
             (config.get("path") or "").strip() if isinstance(config, dict) else ""
         )
-        if not cfg_path:
-            continue
+        if cfg_path:
+            picked.append((row, cfg_path))
+
+    def _config(cfg_path: str) -> Any:
         try:
-            cfg_data = json.loads(
+            return json.loads(
                 fetch(
                     VPNGATE_MIRROR_CONFIG_URL.format(path=cfg_path.lstrip("/")),
                     timeout,
                 )
             )
         except Exception:
-            continue
+            return None
+
+    # One document per relay: fetch them side by side, keep the ranked order.
+    if len(picked) > 1:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(MIRROR_CONFIG_WORKERS, len(picked)),
+            thread_name_prefix="us-proxy-mirror-config",
+        ) as pool:
+            documents = list(pool.map(_config, [path for _row, path in picked]))
+    else:
+        documents = [_config(path) for _row, path in picked]
+
+    servers: List[VpnGateServer] = []
+    for (row, _cfg_path), cfg_data in zip(picked, documents):
         b64 = ""
         if isinstance(cfg_data, dict):
             b64 = (cfg_data.get("openvpn_config_base64") or "").strip()

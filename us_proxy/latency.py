@@ -6,7 +6,10 @@ CLI so every surface picks the same lowest-latency provider for a country:
 * :func:`probe_server_latency` times one TCP connect, or one OpenVPN
   ``P_CONTROL_HARD_RESET_CLIENT_V2`` datagram round trip for UDP relays.
 * :func:`probe_servers` samples a few relays per provider in parallel and
-  memoizes results in a :class:`LatencyCache`.
+  memoizes results in a :class:`LatencyCache`.  ``max_wait``, ``cancel_event``
+  and ``min_reachable`` let a connect stop waiting on dead relays.
+* :func:`load_disk_cache` / :func:`save_disk_cache` carry measurements across
+  short-lived CLI processes (opt-in; nothing touches the disk otherwise).
 * :func:`rank_servers_by_latency` orders candidates by health, rotation
   history, then measured (or reported) latency.
 * :func:`build_provider_batches` spreads connect attempts across providers.
@@ -23,12 +26,14 @@ import binascii
 import concurrent.futures
 import dataclasses
 import inspect
+import json
 import os
 import re
 import socket
 import threading
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 __all__ = [
@@ -41,6 +46,11 @@ __all__ = [
     "ProbeResult",
     "LatencyCache",
     "DEFAULT_CACHE",
+    "DEFAULT_DISK_CACHE_PATH",
+    "LATENCY_CACHE_ENV",
+    "disk_cache_path",
+    "load_disk_cache",
+    "save_disk_cache",
     "server_probe_key",
     "server_has_tls_key",
     "probe_server_latency",
@@ -57,7 +67,14 @@ __all__ = [
 DEFAULT_PROBE_TIMEOUT = 1.5
 DEFAULT_CACHE_TTL = 90.0
 DEFAULT_MAX_PER_PROVIDER = 4
-DEFAULT_MAX_WORKERS = 16
+#: Probes are pure socket waits, not CPU work, so a wide pool costs little.
+DEFAULT_MAX_WORKERS = 24
+#: Where :func:`save_disk_cache` keeps measurements between CLI runs.
+DEFAULT_DISK_CACHE_PATH = Path.home() / ".us-proxy" / "latency_cache.json"
+#: Overrides :data:`DEFAULT_DISK_CACHE_PATH`.
+LATENCY_CACHE_ENV = "US_PROXY_LATENCY_CACHE"
+#: Most entries written to disk; the newest measurements are kept.
+DISK_CACHE_MAX_ENTRIES = 1024
 #: Width of the latency buckets inside which connect history breaks ties
 #: when ``rank_servers_by_latency(reputation=...)`` is enabled.
 REPUTATION_TIE_MS = 20
@@ -154,8 +171,161 @@ class LatencyCache:
         with self._lock:
             return len(self._items)
 
+    def merge(self, results: Iterable[ProbeResult]) -> int:
+        """Add ``results`` where they are newer than what is held; returns the count."""
+        added = 0
+        with self._lock:
+            for res in results:
+                key = _cache_key(res.ip, res.port, res.proto)
+                held = self._items.get(key)
+                if held is None or res.measured_at > held.measured_at:
+                    self._items[key] = res
+                    added += 1
+        return added
+
+    def load(self, path: Optional[Path | str] = None, ttl: float = DEFAULT_CACHE_TTL) -> int:
+        """Merge measurements younger than ``ttl`` from ``path``; never raises.
+
+        Returns how many entries were added.  A missing, unreadable or
+        malformed file adds nothing.
+        """
+        return self.merge(_read_disk_entries(disk_cache_path(path), ttl))
+
+    def save(self, path: Optional[Path | str] = None, ttl: float = DEFAULT_CACHE_TTL) -> bool:
+        """Atomically write fresh measurements to ``path``; never raises.
+
+        Fresh entries already on disk (another process's probes) are kept
+        unless this cache holds a newer measurement of the same relay.
+        """
+        target = disk_cache_path(path)
+        merged: Dict[ProbeKey, ProbeResult] = {}
+        for res in _read_disk_entries(target, ttl):
+            merged[_cache_key(res.ip, res.port, res.proto)] = res
+        for key, res in self.snapshot(ttl).items():
+            held = merged.get(key)
+            if held is None or res.measured_at >= held.measured_at:
+                merged[key] = res
+        newest = sorted(merged.values(), key=lambda r: r.measured_at, reverse=True)
+        payload = {
+            "version": 1,
+            "saved_at": time.time(),
+            "entries": [r.to_dict() for r in newest[:DISK_CACHE_MAX_ENTRIES]],
+        }
+        return _write_atomic(target, json.dumps(payload, separators=(",", ":")))
+
 
 DEFAULT_CACHE = LatencyCache()
+
+
+# ---------------------------------------------------------------------------
+# disk persistence (opt-in)
+# ---------------------------------------------------------------------------
+
+
+def disk_cache_path(path: Optional[Path | str] = None) -> Path:
+    """``path``, else ``$US_PROXY_LATENCY_CACHE``, else the default location."""
+    if path is not None and str(path).strip():
+        return Path(path).expanduser()
+    env = os.environ.get(LATENCY_CACHE_ENV, "").strip()
+    if env:
+        return Path(env).expanduser()
+    return DEFAULT_DISK_CACHE_PATH
+
+
+def _entry_from_dict(raw: Any) -> Optional[ProbeResult]:
+    if not isinstance(raw, dict):
+        return None
+    try:
+        ip = str(raw.get("ip") or "").strip()
+        port = int(raw["port"])
+        proto = _normalize_proto(raw.get("proto"))
+        measured_at = float(raw["measured_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    reachable = raw.get("reachable")
+    if reachable is not None and not isinstance(reachable, bool):
+        return None
+    latency_ms = raw.get("latency_ms")
+    if latency_ms is not None:
+        if isinstance(latency_ms, bool) or not isinstance(latency_ms, (int, float)):
+            return None
+        latency_ms = max(1, int(latency_ms))
+    if not ip or port <= 0 or measured_at != measured_at:
+        return None
+    if reachable is True and latency_ms is None:
+        return None
+    return ProbeResult(ip, port, proto, reachable, latency_ms if reachable else None, measured_at)
+
+
+def _read_disk_entries(path: Path, ttl: float) -> List[ProbeResult]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return []
+    rows = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return []
+    now = time.time()
+    fresh: List[ProbeResult] = []
+    for raw in rows:
+        res = _entry_from_dict(raw)
+        if res is None:
+            continue
+        age = now - res.measured_at
+        # A future timestamp (clock skew, a forged file) is not trusted either.
+        if age < -5 or (ttl is not None and ttl >= 0 and age > ttl):
+            continue
+        fresh.append(res)
+    return fresh
+
+
+def _write_atomic(path: Path, text: str) -> bool:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, text.encode("utf-8"))
+        finally:
+            os.close(fd)
+        os.replace(str(tmp), str(path))
+        return True
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def load_disk_cache(
+    cache: Optional[LatencyCache] = None,
+    path: Optional[Path | str] = None,
+    ttl: float = DEFAULT_CACHE_TTL,
+) -> int:
+    """Seed ``cache`` (default :data:`DEFAULT_CACHE`) from disk; never raises.
+
+    For short-lived processes such as one ``us-proxy vpn start``: a relay
+    probed by the previous run inside ``ttl`` is not probed again.
+    """
+    store = DEFAULT_CACHE if cache is None else cache
+    try:
+        return store.load(path, ttl)
+    except Exception:
+        return 0
+
+
+def save_disk_cache(
+    cache: Optional[LatencyCache] = None,
+    path: Optional[Path | str] = None,
+    ttl: float = DEFAULT_CACHE_TTL,
+) -> bool:
+    """Persist ``cache`` (default :data:`DEFAULT_CACHE`) to disk; never raises."""
+    store = DEFAULT_CACHE if cache is None else cache
+    try:
+        return store.save(path, ttl)
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -376,12 +546,25 @@ def probe_servers(
     cache_ttl: float = DEFAULT_CACHE_TTL,
     force: bool = False,
     prober: Optional[Prober] = None,
+    max_wait: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
+    min_reachable: Optional[int] = None,
 ) -> Dict[ProbeKey, ProbeResult]:
     """Probe up to ``max_per_provider`` relays per provider in parallel.
 
     Healthy relays are sampled before ``bad_servers``.  Cached results inside
     ``cache_ttl`` are reused unless ``force``; fresh results are written back
-    into ``cache``.  Returns results for every selected relay.
+    into ``cache``.  Returns results for every selected relay, unless one of
+    these stops the wait early:
+
+    * ``max_wait``: wall-clock seconds for the whole call;
+    * ``cancel_event``: set it (on disconnect, say) to return at once;
+    * ``min_reachable``: return once that many relays (cached hits included)
+      have answered, since the fastest answer first.
+
+    Relays still in flight at that point are left out of the result and the
+    cache, so they rank as unmeasured rather than dead; their sockets close
+    on their own ``timeout``.
     """
     selected = _select_probe_candidates(
         servers, max_per_provider=max_per_provider, bad_servers=bad_servers
@@ -396,6 +579,8 @@ def probe_servers(
                 continue
         misses.append((key, srv))
     if not misses:
+        return results
+    if cancel_event is not None and cancel_event.is_set():
         return results
 
     fn: Prober = prober if prober is not None else probe_server_latency
@@ -420,11 +605,51 @@ def probe_servers(
         return key, _coerce_result(key, raw)
 
     workers = max(1, min(DEFAULT_MAX_WORKERS, len(misses)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        for key, res in pool.map(_run, misses):
-            results[key] = res
-            if cache is not None:
-                cache.put(res)
+    early_exit = max_wait is not None or cancel_event is not None or bool(min_reachable)
+    if not early_exit:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for key, res in pool.map(_run, misses):
+                results[key] = res
+                if cache is not None:
+                    cache.put(res)
+        return results
+
+    deadline = None if max_wait is None else time.monotonic() + max(0.0, float(max_wait))
+    wanted_live = int(min_reachable) if min_reachable and min_reachable > 0 else 0
+    live = sum(1 for r in results.values() if r.reachable is True)
+    if wanted_live and live >= wanted_live:
+        return results  # cached hits already answer the question
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="us-proxy-probe"
+    )
+    try:
+        pending = {pool.submit(_run, item) for item in misses}
+        while pending:
+            if wanted_live and live >= wanted_live:
+                break
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            wait_for: Optional[float] = None
+            if deadline is not None:
+                wait_for = deadline - time.monotonic()
+                if wait_for <= 0:
+                    break
+            if cancel_event is not None:
+                # Poll so a cancel is noticed within ~50 ms.
+                wait_for = 0.05 if wait_for is None else min(wait_for, 0.05)
+            finished, pending = concurrent.futures.wait(
+                pending, timeout=wait_for, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            for future in finished:
+                key, res = future.result()
+                results[key] = res
+                if cache is not None:
+                    cache.put(res)
+                if res.reachable is True:
+                    live += 1
+    finally:
+        # Queued probes are dropped; running ones end on their own timeout.
+        pool.shutdown(wait=False, cancel_futures=True)
     return results
 
 
