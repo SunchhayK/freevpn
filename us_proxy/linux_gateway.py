@@ -178,6 +178,13 @@ PROFILE_ROUTE_DIRECTIVES = ("route-nopull", "redirect-gateway def1")
 #: while the process behind it is still OpenVPN (pids are reused after a
 #: container restart).
 OPENVPN_COMM = "openvpn"
+#: Seconds OpenVPN gets to exit after SIGTERM before it is SIGKILLed.
+OPENVPN_STOP_GRACE = 1.5
+#: Seconds disconnect() waits for a cancelled connect to let go of _op_lock.
+#: A connect stuck in one slow network call (server list fetch, egress
+#: probe) cannot be interrupted; past this the disconnect goes ahead, and
+#: the connect cleans up after itself at its next checkpoint.
+DISCONNECT_LOCK_WAIT = 2.0
 PROC_ROOT = Path("/proc")
 #: A relay host allowed into a ``remote`` line: an IP literal or a plain
 #: hostname. Anything else (whitespace, newlines) could inject directives.
@@ -603,6 +610,20 @@ class LinuxVpnGateway:
         # status, retried by the watchdog) and the arguments to retry it with.
         self._firewall_error = ""
         self._firewall_last: Tuple[bool, bool] = (False, False)
+        # (vpn_running, home, passthrough) of the last refresh that succeeded,
+        # so disconnect() can skip re-installing the rules disconnect_async()
+        # just installed.
+        self._firewall_applied: Optional[Tuple[bool, bool, bool]] = None
+        # Bumped by every user disconnect. A connect() that started under an
+        # older generation is cancelled at its next checkpoint, so Disconnect
+        # never waits behind a minute of server fetches and dial attempts.
+        self._connect_gen = 0
+        # Wakes a cancelled connect() out of its per-attempt wait at once.
+        self._cancel_wake = threading.Event()
+        # Called when tun0 goes down or a new route replaces it, so open
+        # phone tunnels (freevpn-relay, /ws splices) reconnect instead of
+        # hanging on sockets bound to the old route.
+        self._route_change_hooks: List[Callable[[], None]] = []
         self._eth_if = "eth0"
         self._eth_ip = ""
         self._eth_gw = ""
@@ -1347,6 +1368,8 @@ class LinuxVpnGateway:
         the watchdog retries the refresh.
         """
         self._firewall_last = (bool(vpn_running), bool(home))
+        self._firewall_applied = None
+        key = self._firewall_key(vpn_running=vpn_running, home=home)
         try:
             self._install_firewall(vpn_running=vpn_running, home=home)
         except (OSError, subprocess.SubprocessError, LinuxGatewayError) as exc:
@@ -1360,6 +1383,23 @@ class LinuxVpnGateway:
             self._firewall_error = error
             return
         self._firewall_error = ""
+        self._firewall_applied = key
+
+    def _firewall_key(self, *, vpn_running: bool, home: bool) -> Tuple[bool, bool, bool]:
+        """What a refresh installs: (vpn_running, home, passthrough)."""
+        passthrough = bool(home) or (
+            not vpn_running and (not self._killswitch or self._user_disconnected)
+        )
+        return (bool(vpn_running), bool(home), passthrough)
+
+    def _apply_firewall_if_changed(self, *, vpn_running: bool, home: bool = False) -> None:
+        """``_apply_firewall`` unless the same rules are already installed."""
+        if (
+            not self._firewall_error
+            and self._firewall_applied == self._firewall_key(vpn_running=vpn_running, home=home)
+        ):
+            return
+        self._apply_firewall(vpn_running=vpn_running, home=home)
 
     def _retry_firewall(self) -> bool:
         """Re-run the last failed refresh (watchdog); True once it succeeded."""
@@ -2488,6 +2528,34 @@ class LinuxVpnGateway:
         except subprocess.TimeoutExpired:
             proc.kill()
 
+    def reset_relay_tunnels(self) -> bool:
+        """SIGHUP freevpn-relay: it closes every open tunnel and keeps serving.
+
+        Tunnels opened over the old tun0 would otherwise hang until the
+        relay's 10-minute idle timeout. True when a signal was sent.
+        """
+        proc = self._relay_proc
+        if proc is None or proc.poll() is not None:
+            return False
+        try:
+            proc.send_signal(signal.SIGHUP)
+        except OSError:
+            return False
+        return True
+
+    def add_route_change_hook(self, hook: Callable[[], None]) -> None:
+        """Run ``hook`` whenever tun0 goes down or a new route replaces it."""
+        self._route_change_hooks.append(hook)
+
+    def _route_changed(self) -> None:
+        """Close phone tunnels bound to the old route so they reconnect now."""
+        self.reset_relay_tunnels()
+        for hook in list(self._route_change_hooks):
+            try:
+                hook()
+            except Exception as exc:  # a hook must never break a disconnect
+                print(f"route change hook failed: {exc}", flush=True)
+
     def close(self) -> None:
         """Stop background helpers started by this process (relay, threads)."""
         self.stop_relay()
@@ -3356,26 +3424,65 @@ class LinuxVpnGateway:
                 bad_list.append(relay)
             self._state["bad_servers"] = bad_list[-20:]
 
-    def _stop_openvpn_process(self) -> None:
+    def _stop_openvpn_process(self) -> bool:
+        """Stop OpenVPN: SIGTERM, then SIGKILL after 1.5 s. True if one was running.
+
+        Callers run it outside ``_lock`` so status polls keep answering
+        while OpenVPN exits.
+        """
         pid = self._read_pid()
+        stopped = False
         # Only ever signal a pid that still belongs to OpenVPN.
         if pid and self._openvpn_alive(pid):
+            stopped = True
             try:
                 os.kill(pid, signal.SIGTERM)
             except OSError:
                 pass
-            deadline = time.monotonic() + 3.0
+            deadline = time.monotonic() + OPENVPN_STOP_GRACE
             while time.monotonic() < deadline and self._openvpn_alive(pid):
-                time.sleep(0.1)
+                time.sleep(0.05)
             if self._openvpn_alive(pid):
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
+                # Give the kernel a moment to reap it and drop tun0.
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and self._openvpn_alive(pid):
+                    time.sleep(0.05)
         try:
             self.pid_file.unlink()
         except OSError:
             pass
+        return stopped
+
+    # -- connect cancellation -----------------------------------------------
+
+    def _cancel_connects(self) -> None:
+        """Cancel every connect() in flight; call before waiting on ``_op_lock``."""
+        with self._lock:
+            self._connect_gen += 1
+        self._cancel_wake.set()
+
+    def _connect_cancelled(self, gen: int) -> bool:
+        return self._connect_gen != gen
+
+    def _abort_connect(self) -> Dict[str, Any]:
+        """End a cancelled connect: kill the OpenVPN it started, touch no state."""
+        if self._stop_openvpn_process():
+            self._route_changed()
+        return self.status(check_egress=False)
+
+    def _wait_unless_cancelled(self, seconds: float, gen: int) -> bool:
+        """Sleep up to ``seconds``; False as soon as the connect is cancelled."""
+        end = time.monotonic() + seconds
+        while not self._connect_cancelled(gen):
+            left = end - time.monotonic()
+            if left <= 0:
+                return True
+            self._cancel_wake.wait(min(0.1, left))
+        return False
 
     def _probe_egress(self) -> Optional[geo.GeoInfo]:
         if self._egress_probe is not None:
@@ -3419,7 +3526,13 @@ class LinuxVpnGateway:
 
         ``provider="home"``, or Auto mode for the home server's own country,
         uses the Home Server exit (:meth:`_connect_home`) instead of OpenVPN.
+
+        A user disconnect cancels a connect in flight (see
+        :meth:`_cancel_connects`): it stops at its next checkpoint, kills any
+        OpenVPN it started and returns without touching the state that
+        :meth:`disconnect` then settles.
         """
+        gen = self._connect_gen
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
         if (
@@ -3431,9 +3544,15 @@ class LinuxVpnGateway:
                 explicit=prov == HOME_PROVIDER_ID,
                 killswitch=killswitch,
                 _end_reason=_end_reason,
+                _gen=gen,
             )
         with self._op_lock:
+            if self._connect_cancelled(gen) or (self._wd_reconnecting and self._user_disconnected):
+                # The user disconnected while this connect waited its turn.
+                return self.status(check_egress=False)
+            self._cancel_wake.clear()
             with self._lock:
+                was_home = self._home_mode() and bool(self._state.get("running"))
                 if killswitch is not None:
                     self._killswitch = bool(killswitch)
                 was_running = self._is_openvpn_running()
@@ -3459,7 +3578,6 @@ class LinuxVpnGateway:
                 )
                 self._state["mode"] = ""
                 self._state["region"] = ""
-                self._stop_openvpn_process()
                 if _resume:
                     self._resume_country = None
                 elif _automatic:
@@ -3469,14 +3587,22 @@ class LinuxVpnGateway:
                     # keeps the kill switch armed; a user connect from an idle
                     # gateway keeps passthrough while dialing.
                     self._user_disconnected = not was_running
-                self._apply_firewall(vpn_running=False)
                 bad = set(self._state.get("bad_servers") or [])
+            # Outside _lock: status polls keep answering while OpenVPN exits.
+            if self._stop_openvpn_process() or was_home:
+                self._route_changed()
+            with self._lock:
+                self._apply_firewall(vpn_running=False)
 
             servers, _errors = vpn_providers.fetch_all_servers(
                 country=target, provider=prov
             )
+            if self._connect_cancelled(gen):
+                return self.status(check_egress=False)
             if not servers:
                 with self._lock:
+                    if self._connect_cancelled(gen):
+                        return self.status(check_egress=False)
                     self._state["connecting"] = False
                     self._state["status_detail"] = ""
                     self._state["running"] = False
@@ -3488,6 +3614,8 @@ class LinuxVpnGateway:
                 matched = [s for s in servers if s.id == server_id]
                 if not matched:
                     with self._lock:
+                        if self._connect_cancelled(gen):
+                            return self.status(check_egress=False)
                         self._state["connecting"] = False
                         self._state["status_detail"] = ""
                         self._state["running"] = False
@@ -3520,6 +3648,8 @@ class LinuxVpnGateway:
                         )
                     # Visited relays are sampled last so the next hop gets measured.
                     probes.update(self._probe(servers, bad_servers=set(bad) | set(dep_relays)))
+                    if self._connect_cancelled(gen):
+                        return self.status(check_egress=False)
                 ordered = self._order_candidates(
                     servers,
                     bad,
@@ -3541,6 +3671,8 @@ class LinuxVpnGateway:
             self._enrich_locations(
                 [batch[0] for batch in candidate_batches if batch], network=True
             )
+            if self._connect_cancelled(gen):
+                return self.status(check_egress=False)
 
             per_attempt_timeout = (
                 max(5.0, float(timeout))
@@ -3550,6 +3682,8 @@ class LinuxVpnGateway:
             last_error = f"Could not connect to {target}."
 
             for attempt_idx, batch in enumerate(candidate_batches, start=1):
+                if self._connect_cancelled(gen):
+                    return self.status(check_egress=False)
                 try:
                     primary, requires_auth = self._build_profile(batch)
                 except LinuxGatewayError as exc:
@@ -3600,6 +3734,8 @@ class LinuxVpnGateway:
                     cmd.extend(["--data-ciphers-fallback", "AES-128-CBC"])
 
                 res = self._runner(cmd, timeout=15.0)
+                if self._connect_cancelled(gen):
+                    return self._abort_connect()
                 if res.returncode != 0:
                     detail = (res.stderr or res.stdout or self._tail_log(5)).strip()
                     last_error = detail or f"OpenVPN exited with code {res.returncode}"
@@ -3626,59 +3762,33 @@ class LinuxVpnGateway:
                             egress_info = info
                             if info.country_code.upper() == target:
                                 break
-                    time.sleep(0.5)
+                    if not self._wait_unless_cancelled(0.5, gen):
+                        break
+                if self._connect_cancelled(gen):
+                    return self._abort_connect()
 
                 if pid and self._openvpn_alive(pid) and tun_up and egress_info and egress_info.country_code.upper() == target:
                     egress_city, egress_region = self._egress_location(egress_info)
                     with self._lock:
-                        self._user_disconnected = False
-                        self._wd_last_rx = 0
-                        self._wd_last_rx_change = time.monotonic()
-                        self._wd_probe_failures = 0
-                        if not self._wd_reconnecting:
-                            self._wd_retries = 0
-                        self._apply_firewall(vpn_running=True)
-                        self._state.update(
-                            {
-                                "running": True,
-                                "connecting": False,
-                                "status_detail": "",
-                                "pid": pid,
-                                "country": target,
-                                "country_name": geo.country_name(target),
-                                "provider": primary.provider,
-                                "provider_name": primary.provider_name,
-                                "server": primary.ip or primary.hostname,
-                                "hostname": primary.hostname or primary.ip,
-                                "ip": egress_info.ip,
-                                "city": egress_city,
-                                "region": egress_region,
-                                "server_city": primary.city,
-                                "server_region": primary.region,
-                                "egress": EGRESS_US,
-                                "ping_ms": measured_rtt
-                                or getattr(primary, "ping_ms", None)
-                                or getattr(primary, "ping", None),
-                                "measured_ping_ms": measured_rtt,
-                                "requested_provider": prov or "",
-                                "auto_provider": prov is None,
-                                "speed_mbps": primary.speed_mbps,
-                                "tunnel_if": TUN_INTERFACE,
-                                "connected_at": time.time(),
-                                "killswitch": self._killswitch,
-                                "error": None,
-                                "index": int(index) + (attempt_idx - 1),
-                                "mode": "vpn",
-                            }
-                        )
-                        self._save_state()
-                        self._start_session(
-                            target,
-                            primary.provider,
-                            primary.ip or primary.hostname,
-                            city=egress_city or primary.city,
-                            region=egress_region if egress_city else primary.region,
-                        )
+                        # Checked under _lock: disconnect_async() bumps the
+                        # generation under it, so a disconnect is never lost.
+                        cancelled = self._connect_cancelled(gen)
+                        if not cancelled:
+                            self._finish_connect(
+                                pid=pid,
+                                target=target,
+                                prov=prov,
+                                primary=primary,
+                                egress_info=egress_info,
+                                egress_city=egress_city,
+                                egress_region=egress_region,
+                                measured_rtt=measured_rtt,
+                                index=int(index) + (attempt_idx - 1),
+                            )
+                    if cancelled:
+                        return self._abort_connect()
+                    # Tunnels opened before tun0 existed used another route.
+                    self._route_changed()
                     return self.status(check_egress=False)
 
                 self._stop_openvpn_process()
@@ -3695,6 +3805,8 @@ class LinuxVpnGateway:
                     last_error = f"Egress was {observed}, expected {target}. Try another server."
 
             with self._lock:
+                if self._connect_cancelled(gen):
+                    return self.status(check_egress=False)
                 self._state.update(
                     {
                         "running": False,
@@ -3712,21 +3824,90 @@ class LinuxVpnGateway:
                 self._save_state()
             return self.status(check_egress=False)
 
+    def _finish_connect(
+        self,
+        *,
+        pid: int,
+        target: str,
+        prov: Optional[str],
+        primary: vpn_providers.VpnServer,
+        egress_info: geo.GeoInfo,
+        egress_city: str,
+        egress_region: str,
+        measured_rtt: Optional[int],
+        index: int,
+    ) -> None:
+        """Record a verified tunnel as running. Caller holds ``_lock``."""
+        self._user_disconnected = False
+        self._wd_last_rx = 0
+        self._wd_last_rx_change = time.monotonic()
+        self._wd_probe_failures = 0
+        if not self._wd_reconnecting:
+            self._wd_retries = 0
+        self._apply_firewall(vpn_running=True)
+        self._state.update(
+            {
+                "running": True,
+                "connecting": False,
+                "status_detail": "",
+                "pid": pid,
+                "country": target,
+                "country_name": geo.country_name(target),
+                "provider": primary.provider,
+                "provider_name": primary.provider_name,
+                "server": primary.ip or primary.hostname,
+                "hostname": primary.hostname or primary.ip,
+                "ip": egress_info.ip,
+                "city": egress_city,
+                "region": egress_region,
+                "server_city": primary.city,
+                "server_region": primary.region,
+                "egress": EGRESS_US,
+                "ping_ms": measured_rtt
+                or getattr(primary, "ping_ms", None)
+                or getattr(primary, "ping", None),
+                "measured_ping_ms": measured_rtt,
+                "requested_provider": prov or "",
+                "auto_provider": prov is None,
+                "speed_mbps": primary.speed_mbps,
+                "tunnel_if": TUN_INTERFACE,
+                "connected_at": time.time(),
+                "killswitch": self._killswitch,
+                "error": None,
+                "index": index,
+                "mode": "vpn",
+            }
+        )
+        self._save_state()
+        self._start_session(
+            target,
+            primary.provider,
+            primary.ip or primary.hostname,
+            city=egress_city or primary.city,
+            region=egress_region if egress_city else primary.region,
+        )
+
     def _connect_home(
         self,
         *,
         explicit: bool,
         killswitch: Optional[bool] = None,
         _end_reason: Optional[str] = None,
+        _gen: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Route clients straight out this gateway's eth0 (the Home Server exit).
 
         Ends any OpenVPN session, opens the firewall for client -> eth0 (the
         kill switch does not apply: eth0 is the chosen exit) and opens a
         history session. ``explicit`` pins ``provider="home"``; otherwise the
-        user stays in Auto mode for the home country.
+        user stays in Auto mode for the home country. A user disconnect
+        while it probes the egress cancels it, like :meth:`connect`.
         """
+        gen = self._connect_gen if _gen is None else _gen
         with self._op_lock:
+            if self._connect_cancelled(gen):
+                return self.status(check_egress=False)
+            self._cancel_wake.clear()
             with self._lock:
                 if killswitch is not None:
                     self._killswitch = bool(killswitch)
@@ -3767,14 +3948,18 @@ class LinuxVpnGateway:
                     }
                 )
                 self._end_session(_end_reason or "switch")
-                self._stop_openvpn_process()
                 # eth0 is the exit now, so the kill switch has nothing to guard:
                 # treat it like an intentional VPN-off for the watchdog.
                 self._user_disconnected = True
                 self._wd_retries = 0
                 self._wd_probe_failures = 0
                 self._state["mode"] = "home"
+            # Outside _lock: status polls keep answering while OpenVPN exits.
+            stopped = self._stop_openvpn_process()
+            with self._lock:
                 self._apply_firewall(vpn_running=False, home=True)
+            if stopped:
+                self._route_changed()
 
             # Network probe outside _lock so status() stays responsive.
             info = self._probe_egress()
@@ -3783,6 +3968,8 @@ class LinuxVpnGateway:
                 self._remember_home_egress(info)
             home = self._home_info()
             with self._lock:
+                if self._connect_cancelled(gen):
+                    return self.status(check_egress=False)
                 if observed and observed != target:
                     egress = EGRESS_NOT_US
                     detail = (
@@ -3835,40 +4022,58 @@ class LinuxVpnGateway:
             return self.status(check_egress=False)
 
     def disconnect(self) -> Dict[str, Any]:
-        with self._op_lock:
-            with self._lock:
-                self._user_disconnected = True
-                self._mark_user_disconnect()
-                self._wd_retries = 0
-                self._wd_probe_failures = 0
-                self._state["disconnecting"] = True
-                self._state["running"] = False
-                self._state["status_detail"] = "Stopping VPN tunnel..."
-                self._end_session("disconnect")
-                self._stop_openvpn_process()
-                self._state["mode"] = ""
-                self._apply_firewall(vpn_running=False)
-                self._state.update(
-                    {
-                        "running": False,
-                        "connecting": False,
-                        "disconnecting": False,
-                        "status_detail": "",
-                        "pid": None,
-                        "tunnel_if": "",
-                        "ip": "",
-                        "city": "",
-                        "region": "",
-                        "server_city": "",
-                        "server_region": "",
-                        "egress_detail": "",
-                        "egress": EGRESS_DOWN,
-                        "connected_at": None,
-                        "error": None,
-                    }
-                )
-                self._save_state()
-            return self.status(check_egress=False)
+        # Cancel a connect in flight first, or this waits on _op_lock until
+        # every one of its dial attempts has run.
+        self._cancel_connects()
+        locked = self._op_lock.acquire(timeout=DISCONNECT_LOCK_WAIT)
+        try:
+            return self._disconnect_now()
+        finally:
+            if locked:
+                self._op_lock.release()
+
+    def _disconnect_now(self) -> Dict[str, Any]:
+        """Tear the tunnel down. Callers cancelled connects first."""
+        with self._lock:
+            self._user_disconnected = True
+            self._mark_user_disconnect()
+            self._wd_retries = 0
+            self._wd_probe_failures = 0
+            self._state["disconnecting"] = True
+            self._state["running"] = False
+            self._state["connecting"] = False
+            self._state["status_detail"] = "Stopping VPN tunnel..."
+            self._end_session("disconnect")
+            was_vpn = self._state.get("mode") == "vpn"
+            self._state["mode"] = ""
+        # Outside _lock: status polls keep answering while OpenVPN exits.
+        if self._stop_openvpn_process() or was_vpn:
+            # Phone tunnels bound to tun0 would hang until they time out.
+            self._route_changed()
+        with self._lock:
+            # disconnect_async() usually installed these rules already.
+            self._apply_firewall_if_changed(vpn_running=False)
+            self._state.update(
+                {
+                    "running": False,
+                    "connecting": False,
+                    "disconnecting": False,
+                    "status_detail": "",
+                    "pid": None,
+                    "tunnel_if": "",
+                    "ip": "",
+                    "city": "",
+                    "region": "",
+                    "server_city": "",
+                    "server_region": "",
+                    "egress_detail": "",
+                    "egress": EGRESS_DOWN,
+                    "connected_at": None,
+                    "error": None,
+                }
+            )
+            self._save_state()
+        return self.status(check_egress=False)
 
     def disconnect_async(self, *, delay: float = 0.25) -> Dict[str, Any]:
         """Return clean disconnecting status immediately, then stop OpenVPN.
@@ -3878,7 +4083,9 @@ class LinuxVpnGateway:
         flushing the HTTP 200 response severs the response TCP socket and
         triggers a spurious network error in Safari. Delaying the OpenVPN
         teardown by ~250ms lets the HTTP response arrive cleanly first.
+        A connect in flight is cancelled now, not after the delay.
         """
+        self._cancel_connects()
         with self._lock:
             self._user_disconnected = True
             self._mark_user_disconnect()
@@ -3983,8 +4190,11 @@ class LinuxVpnGateway:
                 self._state["country"] = target
                 self._state["country_name"] = geo.country_name(target)
             snapshot = self.status(check_egress=False)
+            gen = self._connect_gen
 
             def _worker() -> None:
+                if self._connect_cancelled(gen):
+                    return  # the user disconnected before this thread ran
                 try:
                     fn()
                 except Exception as exc:  # surface unexpected failures to the UI
@@ -4381,7 +4591,15 @@ class LinuxVpnGateway:
             "country_code": info.country_code if info else self._state.get("country", ""),
         }
 
+    def _status_tailscale(self) -> Dict[str, Any]:
+        """Tailscale fields for status(); no subprocess while Tailscale is off."""
+        if self._ts_proc is None and not self._tailscale_enabled():
+            return {"ts_installed": False, "ts_running": False, "ts_state": "Disabled"}
+        return self.tailscale_status()
+
     def status(self, *, check_egress: bool = False) -> Dict[str, Any]:
+        # `tailscale status` can take seconds: never run it under _lock.
+        ts = self._status_tailscale()
         with self._lock:
             connecting = bool(self._state.get("connecting"))
             disconnecting = bool(self._state.get("disconnecting"))
@@ -4431,7 +4649,6 @@ class LinuxVpnGateway:
             else:
                 mode = "idle"
             wg = self.wireguard_stats()
-            ts = self.tailscale_status()
             return {
                 "ok": True,
                 "running": alive,

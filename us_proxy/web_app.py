@@ -261,9 +261,14 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         self.ws_per_client = WS_MAX_PER_CLIENT
         self._ws_clients: Dict[str, int] = {}
         self._ws_clients_lock = threading.Lock()
+        # sing-box side of every live /ws splice, for reset_ws_splices().
+        self._ws_upstreams: Set[socket.socket] = set()
         self._rotate_lock = threading.Lock()
         self.claim_limiter = _RateLimiter()
         super().__init__(server_address, GatewayRequestHandler)
+        add_hook = getattr(gateway, "add_route_change_hook", None)
+        if callable(add_hook):
+            add_hook(self.reset_ws_splices)
 
     def ws_client_acquire(self, key: str) -> bool:
         """Take one of ``ws_per_client`` splice slots for ``key``; False when full."""
@@ -285,6 +290,32 @@ class GatewayHTTPServer(ThreadingHTTPServer):
     def ws_clients(self) -> Dict[str, int]:
         with self._ws_clients_lock:
             return dict(self._ws_clients)
+
+    def ws_track(self, upstream: socket.socket) -> None:
+        with self._ws_clients_lock:
+            self._ws_upstreams.add(upstream)
+
+    def ws_untrack(self, upstream: socket.socket) -> None:
+        with self._ws_clients_lock:
+            self._ws_upstreams.discard(upstream)
+
+    def reset_ws_splices(self) -> int:
+        """End every /ws splice now; returns how many were open.
+
+        sing-box's outbound sockets are pinned to tun0. When tun0 goes away
+        (or is replaced) the phone's streams through them would hang until
+        WS_IDLE_LIMIT, so the gateway calls this on every route change and
+        the phone reconnects at once. Shutting down the sing-box side wakes
+        the splice loop, which then closes both ends itself.
+        """
+        with self._ws_clients_lock:
+            upstreams = list(self._ws_upstreams)
+        for sock in upstreams:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return len(upstreams)
 
     def rotate_token(self) -> str:
         """Replace the bearer token in place and in ``token_file``; return the new one."""
@@ -800,7 +831,14 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             self._send_json({"ok": False, "error": "Quick Tunnel is not running"}, HTTPStatus.BAD_GATEWAY)
             return
+        srv = self.server
+        srv.ws_track(upstream)
+        try:
+            self._splice_ws_loop(gw, upstream)
+        finally:
+            srv.ws_untrack(upstream)
 
+    def _splice_ws_loop(self, gw: linux_gateway.LinuxVpnGateway, upstream: socket.socket) -> None:
         client = self.connection
         for sock in (client, upstream):
             try:

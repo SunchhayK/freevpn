@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -18,9 +20,11 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -93,9 +97,17 @@ func echoServer(t *testing.T) string {
 type testRelay struct {
 	addr  string
 	roots *x509.CertPool
+	rl    *relay
 }
 
 func startRelay(t *testing.T, allowPrivate bool, n *notifier) testRelay {
+	t.Helper()
+	return startRelayWith(t, allowPrivate, n, nil)
+}
+
+// startRelayWith lets a test adjust the relay (e.g. its resolver) before it
+// starts serving.
+func startRelayWith(t *testing.T, allowPrivate bool, n *notifier, adjust func(*relay)) testRelay {
 	t.Helper()
 	dir := t.TempDir()
 	certFile, keyFile := filepath.Join(dir, "relay.crt"), filepath.Join(dir, "relay.key")
@@ -105,7 +117,11 @@ func startRelay(t *testing.T, allowPrivate bool, n *notifier) testRelay {
 		t.Fatal(err)
 	}
 	cfg := config{Fwmark: 0, AllowPrivate: allowPrivate, MaxTunnels: testMaxTunnels}
-	srv := newServer(newRelay(cfg, testKey, n), certs)
+	rl := newRelay(cfg, testKey, n)
+	if adjust != nil {
+		adjust(rl)
+	}
+	srv := newServer(rl, certs)
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +130,7 @@ func startRelay(t *testing.T, allowPrivate bool, n *notifier) testRelay {
 	t.Cleanup(func() { srv.Close() })
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
-	return testRelay{addr: ln.Addr().String(), roots: roots}
+	return testRelay{addr: ln.Addr().String(), roots: roots, rl: rl}
 }
 
 func (tr testRelay) h2Client(t *testing.T) *http.Client {
@@ -167,6 +183,9 @@ func TestTunnelCapAnswers503(t *testing.T) {
 	resp, _ := tr.h2Connect(t, echo, keyHeaders())
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("over-cap tunnel: status %d, want 503", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Proxy-Status"); got != "freevpn-relay; error=connection_limit_reached" {
+		t.Fatalf("over-cap Proxy-Status %q", got)
 	}
 	for _, pw := range writers {
 		pw.Close()
@@ -373,6 +392,9 @@ func TestPrivateDestinationsBlocked(t *testing.T) {
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("%s: status %d, want 403", target, resp.StatusCode)
 		}
+		if got := resp.Header.Get("Proxy-Status"); got != "freevpn-relay; error=destination_ip_prohibited" {
+			t.Fatalf("%s: Proxy-Status %q", target, got)
+		}
 	}
 }
 
@@ -515,5 +537,235 @@ func TestParseConfig(t *testing.T) {
 	}
 	if _, err := parseConfig([]string{"--fwmark", "zz"}); err == nil {
 		t.Fatal("bad fwmark accepted")
+	}
+}
+
+// waitTunnels waits until the relay tracks want open tunnels.
+func waitTunnels(t *testing.T, rl *relay, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rl.mu.Lock()
+		n := len(rl.tunnels)
+		rl.mu.Unlock()
+		if n == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay tracks %d tunnels, want %d", n, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// readEnds reads r until it fails or ends and reports how long that took.
+func readEnds(t *testing.T, r io.Reader) time.Duration {
+	t.Helper()
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, r)
+		close(done)
+	}()
+	select {
+	case <-done:
+		return time.Since(start)
+	case <-time.After(3 * time.Second):
+		t.Fatal("tunnel still open after reset")
+		return 0
+	}
+}
+
+func TestResetTunnelsClosesH2AndH1(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	resp, pw := tr.h2Connect(t, echo, keyHeaders())
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("h2 status %d", resp.StatusCode)
+	}
+	roundTrip(t, pw, resp.Body, "before reset")
+	conn, br, h1resp := tr.h1Connect(t, echo, keyHeader+": "+testKey+"\r\n")
+	if h1resp.StatusCode != http.StatusOK {
+		t.Fatalf("h1 status %d", h1resp.StatusCode)
+	}
+	roundTrip(t, conn, br, "h1 before reset")
+	waitTunnels(t, tr.rl, 2)
+
+	if n := tr.rl.resetTunnels(); n != 2 {
+		t.Fatalf("resetTunnels closed %d, want 2", n)
+	}
+	readEnds(t, resp.Body)
+	readEnds(t, br)
+	waitTunnels(t, tr.rl, 0)
+
+	// The relay keeps serving: a new tunnel works right away.
+	resp2, pw2 := tr.h2Connect(t, echo, keyHeaders())
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("after reset: status %d", resp2.StatusCode)
+	}
+	roundTrip(t, pw2, resp2.Body, "after reset")
+}
+
+func TestResetTunnelsH2IsStreamError(t *testing.T) {
+	echo := echoServer(t)
+	tr := startRelay(t, true, nil)
+	resp, pw := tr.h2Connect(t, echo, keyHeaders())
+	roundTrip(t, pw, resp.Body, "x")
+	waitTunnels(t, tr.rl, 1)
+	tr.rl.resetTunnels()
+	// A reset must not look like the server closing the connection cleanly.
+	if _, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatal("reset tunnel ended with a clean EOF, want a stream error")
+	}
+}
+
+func TestSIGHUPResetsTunnels(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "relay.crt"), filepath.Join(dir, "relay.key")
+	cert := writeCert(t, certFile, keyFile, 1)
+	keyFilePath := filepath.Join(dir, "relay_key")
+	if err := os.WriteFile(keyFilePath, []byte(testKey+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Pick a free port, then let run() listen on it.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+	errc := make(chan error, 1)
+	go func() {
+		errc <- run([]string{"--listen", addr, "--cert", certFile, "--key", keyFile,
+			"--key-file", keyFilePath, "--fwmark", "0", "--dns", "", "--allow-private"})
+	}()
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	tr := testRelay{addr: addr, roots: roots}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c, err := net.Dial("tcp4", addr)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay did not start: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	echo := echoServer(t)
+	resp, pw := tr.h2Connect(t, echo, keyHeaders())
+	roundTrip(t, pw, resp.Body, "before hup")
+	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+		t.Fatal(err)
+	}
+	readEnds(t, resp.Body)
+
+	resp2, pw2 := tr.h2Connect(t, echo, keyHeaders())
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("after SIGHUP: status %d", resp2.StatusCode)
+	}
+	roundTrip(t, pw2, resp2.Body, "after hup")
+	select {
+	case err := <-errc:
+		t.Fatalf("relay exited on SIGHUP: %v", err)
+	default:
+	}
+	resp2.Body.Close()
+	pw2.Close()
+	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errc:
+		if err != nil {
+			t.Fatalf("relay exit: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not stop on SIGTERM")
+	}
+	signal.Reset(syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+}
+
+func TestProxyStatusOnErrors(t *testing.T) {
+	refused := func() string {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := ln.Addr().String()
+		ln.Close()
+		return addr
+	}()
+	failingDNS := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("no DNS in this test")
+	}}
+	open := startRelayWith(t, true, nil, func(rl *relay) { rl.resolver = failingDNS })
+	strict := startRelayWith(t, false, nil, func(rl *relay) { rl.resolver = failingDNS })
+	cases := []struct {
+		name   string
+		tr     testRelay
+		target string
+		status int
+		errTyp string
+	}{
+		{"ipv6 literal", strict, "[2606:4700::1111]:443", http.StatusBadGateway, "destination_ip_unroutable"},
+		{"ipv6 loopback", strict, "[::1]:443", http.StatusForbidden, "destination_ip_prohibited"},
+		{"tailscale cgnat", strict, "100.100.100.100:443", http.StatusForbidden, "destination_ip_prohibited"},
+		{"dns failure", open, "no-such-host.example:443", http.StatusBadGateway, "dns_error"},
+		{"refused", open, refused, http.StatusBadGateway, "connection_refused"},
+		{"bad port", open, "1.1.1.1:0", http.StatusBadRequest, "http_request_error"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp, _ := c.tr.h2Connect(t, c.target, keyHeaders())
+			if resp.StatusCode != c.status {
+				t.Fatalf("status %d, want %d", resp.StatusCode, c.status)
+			}
+			if got, want := resp.Header.Get("Proxy-Status"), "freevpn-relay; error="+c.errTyp; got != want {
+				t.Fatalf("Proxy-Status %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestProxyStatusClassification(t *testing.T) {
+	cases := []struct {
+		err    error
+		status int
+		errTyp string
+	}{
+		{&net.DNSError{Err: "timeout", IsTimeout: true}, http.StatusGatewayTimeout, "dns_timeout"},
+		{&net.DNSError{Err: "no such host", IsNotFound: true}, http.StatusBadGateway, "dns_error"},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout, "connection_timeout"},
+		{&net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded}, http.StatusGatewayTimeout, "connection_timeout"},
+		{&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, http.StatusBadGateway, "connection_refused"},
+		{&net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.EHOSTUNREACH)}, http.StatusBadGateway, "destination_unavailable"},
+		{context.Canceled, http.StatusBadGateway, "destination_unavailable"},
+	}
+	for _, c := range cases {
+		status, errTyp := proxyStatus(c.err)
+		if status != c.status || errTyp != c.errTyp {
+			t.Errorf("%v: got %d %s, want %d %s", c.err, status, errTyp, c.status, c.errTyp)
+		}
+	}
+}
+
+func TestExtendedConnectIs501(t *testing.T) {
+	rl := newRelay(config{AllowPrivate: true, MaxTunnels: 1}, testKey, nil)
+	req := httptest.NewRequest(http.MethodConnect, "https://relay.example", nil)
+	req.Host = "1.1.1.1:443"
+	req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
+	req.Header.Set(keyHeader, testKey)
+	req.Header[":protocol"] = []string{"connect-udp"}
+	rec := httptest.NewRecorder()
+	rl.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("status %d, want 501", rec.Code)
+	}
+	if got := rec.Header().Get("Proxy-Status"); got != "freevpn-relay; error=http_protocol_error" {
+		t.Fatalf("Proxy-Status %q", got)
 	}
 }

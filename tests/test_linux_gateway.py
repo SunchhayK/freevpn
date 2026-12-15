@@ -1213,6 +1213,30 @@ class TestTunnelWebEndpoints(unittest.TestCase):
         self.assertGreater(stats["tunnel_tx_bytes"], len(hello) + len(ping) + 10)
         self.assertTrue(stats["tunnel_connected"])  # recent activity window
 
+    def test_route_change_closes_live_ws_splices(self):
+        early = base64.urlsafe_b64encode(vless_header(uuid.UUID(self.gw.tunnel_uuid()).bytes)).rstrip(b"=")
+        hello = ws_frame(b"HELLO")
+        client = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            client.sendall(
+                b"GET /ws HTTP/1.1\r\nHost: vpn.example.com\r\nUpgrade: websocket\r\n"
+                b"Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: " + early + b"\r\n\r\n" + hello
+            )
+            self.assertIn(b"ECHO:" + hello, recv_until(client, b"ECHO:" + hello))
+            self.assertEqual(len(self.srv._ws_upstreams), 1)
+            self.gw._route_changed()
+            # The splice ends now, not after WS_IDLE_LIMIT.
+            client.settimeout(3)
+            while client.recv(4096):
+                pass
+        finally:
+            client.close()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline and self.srv._ws_upstreams:
+            time.sleep(0.02)
+        self.assertEqual(self.srv._ws_upstreams, set())
+
         # Phone on Quick Tunnel reaches the PWA outside the tunnel: no false warning.
         self.gw._state.update({"running": True, "ip": "47.153.119.84"})
         self.runner.tun_up = True
@@ -1858,3 +1882,177 @@ class TestHomeServerExit(unittest.TestCase):
         hist = gw.history(limit=5)["sessions"]
         self.assertEqual(hist[0]["provider"], "home")
         self.assertEqual(hist[0]["city"], "Phnom Penh")
+
+
+class TestDisconnectIsFast(unittest.TestCase):
+    """Disconnect cancels a connect in flight instead of queueing behind it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.srv = make_server("riseup", "198.51.100.10")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _wait_idle(self, gw, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            st = gw.status()
+            if not st["disconnecting"] and not st["connecting"]:
+                return st
+            time.sleep(0.01)
+        self.fail(f"gateway still busy: {gw.status()}")
+
+    def test_disconnect_does_not_wait_for_a_slow_server_fetch(self):
+        gw, runner = make_gateway(self._tmp.name)
+        gw.bootstrap()
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_fetch(**_kw):
+            entered.set()
+            release.wait(10)
+            return [self.srv], {}
+
+        with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=slow_fetch), \
+                mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                mock.patch.object(linux_gateway, "DISCONNECT_LOCK_WAIT", 0.2), \
+                mock.patch.object(gw, "_stop_openvpn_process", return_value=False):
+            gw.connect_async(country="US")
+            self.assertTrue(entered.wait(2))
+            t0 = time.monotonic()
+            st = gw.disconnect()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertFalse(st["running"])
+            self.assertFalse(st["disconnecting"])
+            # The fetch finishes later: the cancelled connect must not dial or
+            # turn the VPN back on.
+            release.set()
+            gw._async_thread.join(5)
+            st = gw.status()
+        self.assertFalse(st["running"])
+        self.assertFalse(st["connecting"])
+        self.assertTrue(gw._user_disconnected)
+        self.assertFalse([c for c in runner.commands if c[0].endswith("openvpn")])
+
+    def test_disconnect_async_cancels_a_dial_attempt_at_once(self):
+        # Egress never verifies, so the attempt would wait out its full timeout.
+        gw, runner = make_gateway(self._tmp.name, geo_lookup=lambda **kw: None)
+        gw.bootstrap()
+        stop = mock.Mock(return_value=True)
+        with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([self.srv], {})), \
+                mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                mock.patch.object(gw, "_stop_openvpn_process", stop):
+            gw.connect_async(country="US")
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not [c for c in runner.commands if c[0].endswith("openvpn")]:
+                time.sleep(0.01)
+            stop.reset_mock()
+            t0 = time.monotonic()
+            snap = gw.disconnect_async(delay=0)
+            self.assertTrue(snap["disconnecting"])
+            st = self._wait_idle(gw)
+            self.assertLess(time.monotonic() - t0, 1.5)
+            gw._async_thread.join(2)
+            self.assertFalse(gw._async_thread.is_alive())
+        self.assertFalse(st["running"])
+        self.assertTrue(gw._user_disconnected)
+        self.assertIsNone(st["error"])
+        # The cancelled attempt killed the OpenVPN it had started.
+        self.assertTrue(stop.called)
+        self.assertEqual(len([c for c in runner.commands if c[0].endswith("openvpn")]), 1)
+
+    def test_disconnect_after_disconnect_async_skips_the_same_firewall(self):
+        gw, runner = make_gateway(self._tmp.name)
+        gw.bootstrap()
+        gw._state.update({"running": True, "mode": "vpn"})
+        gw._user_disconnected = False
+        runner.commands.clear()
+        with mock.patch.object(gw, "_stop_openvpn_process", return_value=True):
+            gw.disconnect_async(delay=0)
+            self._wait_idle(gw)
+        flushes = [c for c in runner.commands if c == ["iptables", "-F", "FORWARD"]]
+        self.assertEqual(len(flushes), 1, runner.commands)
+        self.assertIn(["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "eth0", "-j", "ACCEPT"], runner.commands)
+
+    def test_disconnect_reapplies_after_a_failed_refresh(self):
+        gw, runner = make_gateway(self._tmp.name)
+        gw.bootstrap()
+        gw._firewall_error = "firewall refresh failed: boom"
+        runner.commands.clear()
+        gw.disconnect()
+        self.assertIn(["iptables", "-F", "FORWARD"], runner.commands)
+
+    def test_stop_openvpn_escalates_to_sigkill_quickly(self):
+        gw, _runner = make_gateway(self._tmp.name)
+        gw.pid_file.parent.mkdir(parents=True, exist_ok=True)
+        gw.pid_file.write_text("4242\n", encoding="utf-8")
+        signals = []
+        with mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                mock.patch.object(linux_gateway, "OPENVPN_STOP_GRACE", 0.1), \
+                mock.patch.object(os, "kill", side_effect=lambda pid, sig: signals.append(sig)):
+            t0 = time.monotonic()
+            self.assertTrue(gw._stop_openvpn_process())
+            self.assertLess(time.monotonic() - t0, 1.5)
+        self.assertEqual(signals, [linux_gateway.signal.SIGTERM, linux_gateway.signal.SIGKILL])
+        self.assertFalse(gw.pid_file.exists())
+
+    def test_status_polls_skip_tailscale_while_it_is_off(self):
+        gw, runner = make_gateway(self._tmp.name, enable_tailscale=False)
+        gw.bootstrap()
+        runner.commands.clear()
+        st = gw.status()
+        self.assertFalse([c for c in runner.commands if c[0] == "tailscale"])
+        self.assertFalse(st["ts_running"])
+        on, on_runner = make_gateway(self._tmp.name, enable_tailscale=True)
+        on_runner.commands.clear()
+        self.assertEqual(on.status()["ts_state"], "NeedsLogin")
+        self.assertTrue([c for c in on_runner.commands if c[0] == "tailscale"])
+
+
+class TestRouteChangeResetsPhoneTunnels(unittest.TestCase):
+    def test_reset_relay_tunnels_sends_sighup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            self.assertFalse(gw.reset_relay_tunnels())  # no relay process
+            proc = mock.Mock()
+            proc.poll.return_value = None
+            gw._relay_proc = proc
+            self.assertTrue(gw.reset_relay_tunnels())
+            proc.send_signal.assert_called_once_with(linux_gateway.signal.SIGHUP)
+            proc.poll.return_value = 0  # exited: nothing to signal
+            self.assertFalse(gw.reset_relay_tunnels())
+
+    def test_disconnect_from_vpn_resets_tunnels_and_survives_a_bad_hook(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            gw.bootstrap()
+            calls = []
+            gw.add_route_change_hook(lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+            gw.add_route_change_hook(lambda: calls.append("reset"))
+            gw._state.update({"running": True, "mode": "vpn"})
+            with mock.patch.object(gw, "_stop_openvpn_process", return_value=False), \
+                    mock.patch.object(gw, "reset_relay_tunnels") as sighup:
+                st = gw.disconnect()
+            self.assertFalse(st["running"])
+            self.assertEqual(calls, ["reset"])
+            sighup.assert_called_once()
+            # Idle -> disconnect changes no route: open tunnels are left alone.
+            calls.clear()
+            with mock.patch.object(gw, "_stop_openvpn_process", return_value=False):
+                gw.disconnect()
+            self.assertEqual(calls, [])
+
+    def test_connect_resets_tunnels_once_tun0_is_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _ = make_gateway(tmp)
+            gw.bootstrap()
+            calls = []
+            gw.add_route_change_hook(lambda: calls.append("reset"))
+            with mock.patch.object(vpn_providers, "fetch_all_servers",
+                                   return_value=([make_server("riseup", "198.51.100.10")], {})), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                    mock.patch.object(gw, "_stop_openvpn_process", return_value=False):
+                st = gw.connect(country="US", timeout=5.0)
+            self.assertTrue(st["running"])
+            self.assertEqual(calls, ["reset"])
+

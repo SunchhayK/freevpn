@@ -7,6 +7,13 @@
 // gateway's policy routing pins them to tun0 and its FREEVPN_OUT kill switch
 // applies, exactly like the Quick Tunnel's sing-box sockets.
 //
+// SIGHUP closes every open tunnel without stopping the server. The gateway
+// sends it when tun0 goes down or changes, so phones reconnect at once over
+// the new route instead of waiting on sockets bound to the old one.
+//
+// Error responses carry an RFC 9209 Proxy-Status header. Without it iOS
+// reports any non-2xx answer as "Unknown server error" on the relay.
+//
 // Standard library only.
 package main
 
@@ -266,6 +273,83 @@ type relay struct {
 	notify       *notifier
 	// slots bounds concurrent tunnels; a full channel answers 503.
 	slots chan struct{}
+
+	mu      sync.Mutex
+	tunnels map[*tunnel]struct{}
+}
+
+// tunnel tracks one CONNECT stream so resetTunnels can tear it down: first
+// the dial's cancel func, then the sockets once they exist.
+type tunnel struct {
+	mu      sync.Mutex
+	closers []func()
+	reset   bool
+}
+
+// onReset registers f to run when the tunnel is reset. If the reset already
+// happened, f runs now and onReset reports false.
+func (t *tunnel) onReset(f func()) bool {
+	t.mu.Lock()
+	if t.reset {
+		t.mu.Unlock()
+		f()
+		return false
+	}
+	t.closers = append(t.closers, f)
+	t.mu.Unlock()
+	return true
+}
+
+func (t *tunnel) wasReset() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.reset
+}
+
+func (t *tunnel) fire() {
+	t.mu.Lock()
+	if t.reset {
+		t.mu.Unlock()
+		return
+	}
+	t.reset = true
+	closers := t.closers
+	t.closers = nil
+	t.mu.Unlock()
+	for _, f := range closers {
+		f()
+	}
+}
+
+func (rl *relay) track() *tunnel {
+	t := &tunnel{}
+	rl.mu.Lock()
+	rl.tunnels[t] = struct{}{}
+	rl.mu.Unlock()
+	return t
+}
+
+func (rl *relay) untrack(t *tunnel) {
+	rl.mu.Lock()
+	delete(rl.tunnels, t)
+	rl.mu.Unlock()
+}
+
+// resetTunnels closes every open tunnel and cancels every dial in progress.
+// Sockets bound to a tun0 that no longer exists would otherwise blackhole
+// until tunnelIdle. The server keeps accepting new tunnels. It returns the
+// number of tunnels it closed.
+func (rl *relay) resetTunnels() int {
+	rl.mu.Lock()
+	open := make([]*tunnel, 0, len(rl.tunnels))
+	for t := range rl.tunnels {
+		open = append(open, t)
+	}
+	rl.mu.Unlock()
+	for _, t := range open {
+		t.fire()
+	}
+	return len(open)
 }
 
 func newRelay(cfg config, key string, n *notifier) *relay {
@@ -296,7 +380,7 @@ func newRelay(cfg config, key string, n *notifier) *relay {
 	}
 	return &relay{
 		key: []byte(key), allowPrivate: cfg.AllowPrivate, dialer: dialer, resolver: resolver, notify: n,
-		slots: make(chan struct{}, maxTunnels),
+		slots: make(chan struct{}, maxTunnels), tunnels: make(map[*tunnel]struct{}),
 	}
 }
 
@@ -322,17 +406,21 @@ func (rl *relay) authorized(r *http.Request) bool {
 	return userOK&passOK == 1
 }
 
-var errBlocked = errors.New("destination not allowed")
+var (
+	errBlocked    = errors.New("destination not allowed")
+	errUnroutable = errors.New("destination has no IPv4 address")
+	errBadTarget  = errors.New("malformed CONNECT target")
+)
 
 // dial resolves target (IPv4 only: the OpenVPN egress has no IPv6) and
 // connects to the first allowed address that answers.
 func (rl *relay) dial(ctx context.Context, target string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", errBadTarget, err)
 	}
 	if p, err := strconv.Atoi(port); err != nil || p <= 0 || p > 65535 {
-		return nil, fmt.Errorf("bad port %q", port)
+		return nil, fmt.Errorf("%w: bad port %q", errBadTarget, port)
 	}
 	var addrs []netip.Addr
 	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
@@ -340,24 +428,41 @@ func (rl *relay) dial(ctx context.Context, target string) (net.Conn, error) {
 	} else {
 		ips, err := rl.resolver.LookupNetIP(ctx, "ip4", host)
 		if err != nil {
-			return nil, err
+			// A name with only AAAA records is not a DNS failure: say the
+			// destination is unroutable so iOS does not blame the relay.
+			var dnsErr *net.DNSError
+			if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+				if v6, err6 := rl.resolver.LookupNetIP(ctx, "ip6", host); err6 == nil && len(v6) > 0 {
+					for _, ip := range v6 {
+						addrs = append(addrs, ip.Unmap())
+					}
+				}
+			}
+			if len(addrs) == 0 {
+				return nil, err
+			}
 		}
 		for _, ip := range ips {
 			addrs = append(addrs, ip.Unmap())
 		}
 	}
 	var allowed []netip.Addr
+	blocked := false
 	for _, ip := range addrs {
-		if !ip.Is4() {
+		if !rl.allowPrivate && blockedIP(ip) {
+			blocked = true
 			continue
 		}
-		if !rl.allowPrivate && blockedIP(ip) {
+		if !ip.Is4() {
 			continue
 		}
 		allowed = append(allowed, ip)
 	}
 	if len(allowed) == 0 {
-		return nil, errBlocked
+		if blocked {
+			return nil, errBlocked
+		}
+		return nil, errUnroutable
 	}
 	var lastErr error
 	for _, ip := range allowed {
@@ -373,6 +478,41 @@ func (rl *relay) dial(ctx context.Context, target string) (net.Conn, error) {
 	return nil, lastErr
 }
 
+// proxyStatus maps a dial error to an HTTP status and an RFC 9209
+// Proxy-Status error type.
+func proxyStatus(err error) (int, string) {
+	var dnsErr *net.DNSError
+	var netErr net.Error
+	switch {
+	case errors.Is(err, errBlocked):
+		return http.StatusForbidden, "destination_ip_prohibited"
+	case errors.Is(err, errUnroutable):
+		return http.StatusBadGateway, "destination_ip_unroutable"
+	case errors.Is(err, errBadTarget):
+		return http.StatusBadRequest, "http_request_error"
+	case errors.As(err, &dnsErr):
+		if dnsErr.IsTimeout {
+			return http.StatusGatewayTimeout, "dns_timeout"
+		}
+		return http.StatusBadGateway, "dns_error"
+	case errors.Is(err, context.DeadlineExceeded),
+		errors.As(err, &netErr) && netErr.Timeout():
+		return http.StatusGatewayTimeout, "connection_timeout"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return http.StatusBadGateway, "connection_refused"
+	default:
+		// Unreachable network or host, or a dial cancelled by a reset.
+		return http.StatusBadGateway, "destination_unavailable"
+	}
+}
+
+// proxyError answers with status and a Proxy-Status header naming the relay
+// and the error type, e.g. "freevpn-relay; error=dns_error".
+func proxyError(w http.ResponseWriter, status int, errType string) {
+	w.Header().Set("Proxy-Status", "freevpn-relay; error="+errType)
+	http.Error(w, http.StatusText(status), status)
+}
+
 func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect {
 		// Nothing to see for scanners hitting the public URL.
@@ -384,9 +524,9 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
-	if r.ProtoMajor == 2 && r.Proto != "HTTP/2.0" {
+	if r.Header.Get(":protocol") != "" || (r.ProtoMajor == 2 && r.Proto != "HTTP/2.0") {
 		// Extended CONNECT (e.g. connect-udp) is not supported.
-		http.Error(w, "unsupported protocol", http.StatusNotImplemented)
+		proxyError(w, http.StatusNotImplemented, "http_protocol_error")
 		return
 	}
 	target := r.Host
@@ -397,18 +537,22 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rl.slots <- struct{}{}:
 		defer func() { <-rl.slots }()
 	default:
-		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		proxyError(w, http.StatusServiceUnavailable, "connection_limit_reached")
 		return
 	}
+	t := rl.track()
+	defer rl.untrack(t)
 	ctx, cancel := context.WithTimeout(r.Context(), dialTimeout)
+	t.onReset(cancel)
 	upstream, err := rl.dial(ctx, target)
 	cancel()
+	if conn := upstream; err == nil && !t.onReset(func() { conn.Close() }) {
+		// Reset while the dial finished: the route it used is gone.
+		err = errors.New("tunnel reset during dial")
+	}
 	if err != nil {
-		status := http.StatusBadGateway
-		if errors.Is(err, errBlocked) {
-			status = http.StatusForbidden
-		}
-		http.Error(w, http.StatusText(status), status)
+		status, errType := proxyStatus(err)
+		proxyError(w, status, errType)
 		return
 	}
 	rl.notify.send(event{Event: "connect"})
@@ -417,9 +561,9 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// deadline on every read and write is a full idle timeout for the tunnel.
 	upstream = &idleConn{Conn: upstream, idle: tunnelIdle}
 	if r.ProtoMajor >= 2 {
-		rl.serveH2(w, r, upstream)
+		rl.serveH2(w, r, upstream, t)
 	} else {
-		rl.serveH1(w, upstream)
+		rl.serveH1(w, upstream, t)
 	}
 }
 
@@ -484,7 +628,7 @@ func (c *idleConn) CloseWrite() error {
 func (rl *relay) addRX(n int64) { rl.notify.addBytes(n, 0) }
 func (rl *relay) addTX(n int64) { rl.notify.addBytes(0, n) }
 
-func (rl *relay) serveH2(w http.ResponseWriter, r *http.Request, upstream net.Conn) {
+func (rl *relay) serveH2(w http.ResponseWriter, r *http.Request, upstream net.Conn, t *tunnel) {
 	defer upstream.Close()
 	rc := http.NewResponseController(w)
 	w.WriteHeader(http.StatusOK)
@@ -504,10 +648,15 @@ func (rl *relay) serveH2(w http.ResponseWriter, r *http.Request, upstream net.Co
 	}()
 	buf := make([]byte, copyBufferSize)
 	_, _ = io.CopyBuffer(countingWriter{flushWriter{w, rc}, rl.addTX}, upstream, buf)
+	if t.wasReset() {
+		// RST_STREAM rather than END_STREAM: the client must see an error,
+		// not a clean end of the connection it was proxying.
+		panic(http.ErrAbortHandler)
+	}
 	// Returning ends the response stream (END_STREAM) and closes r.Body.
 }
 
-func (rl *relay) serveH1(w http.ResponseWriter, upstream net.Conn) {
+func (rl *relay) serveH1(w http.ResponseWriter, upstream net.Conn, t *tunnel) {
 	defer upstream.Close()
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -519,6 +668,9 @@ func (rl *relay) serveH1(w http.ResponseWriter, upstream net.Conn) {
 		return
 	}
 	defer client.Close()
+	if raw := client; !t.onReset(func() { raw.Close() }) {
+		return
+	}
 	// The hijacked socket inherits the header-read deadline; replace it with
 	// the same rolling idle deadline the upstream side has.
 	_ = client.SetDeadline(time.Time{})
@@ -614,6 +766,11 @@ func parseConfig(args []string) (config, error) {
 }
 
 func run(args []string) error {
+	// Catch SIGHUP before anything else: its default action would kill a
+	// relay the gateway signals while it is still starting up.
+	hups := make(chan os.Signal, 1)
+	signal.Notify(hups, syscall.SIGHUP)
+	defer signal.Stop(hups)
 	cfg, err := parseConfig(args)
 	if err != nil {
 		return err
@@ -639,11 +796,17 @@ func run(args []string) error {
 		}
 		n = newNotifier(cfg.NotifyURL, secret)
 	}
-	srv := newServer(newRelay(cfg, key, n), certs)
+	rl := newRelay(cfg, key, n)
+	srv := newServer(rl, certs)
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}
+	go func() {
+		for range hups {
+			log.Printf("SIGHUP: closed %d open tunnels", rl.resetTunnels())
+		}
+	}()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 	go func() {
