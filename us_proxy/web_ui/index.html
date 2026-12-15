@@ -8,7 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="FreeVPN">
   <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#0b1017">
+  <meta name="theme-color" content="#0D1117">
   <title>FreeVPN</title>
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
@@ -25,23 +25,24 @@
         <span class="brand-icon" id="brandIcon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path class="brand-half" d="M12 2v20s-8-4-8-10V5z" fill="currentColor" stroke="none"/>
           </svg>
         </span>
         <div class="brand-text">
           <h1 class="brand-name">FreeVPN</h1>
-          <span class="status-pill" id="statusPill"><span class="dot" aria-hidden="true"></span><span id="statusText" data-i18n="status.unprotected">Unprotected</span></span>
+          <span class="status-pill" id="statusPill"><span class="dot" aria-hidden="true"></span><span id="statusText" data-i18n="status.unprotected">Not protected</span></span>
         </div>
       </div>
       <div class="top-actions">
         <button class="icon-btn accent setup-pill" id="setupBtn" type="button" title="Connect your phone" data-i18n="top.setupPhone" data-i18n-title="top.phoneTitle">Set up phone</button>
         <button class="icon-btn round" id="settingsBtn" type="button" title="Settings" aria-label="Settings" data-i18n-title="top.settings" data-i18n-aria-label="top.settings">
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="3"/>
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
           </svg>
         </button>
         <button class="icon-btn round" id="refreshBtn" type="button" title="Refresh" aria-label="Refresh" data-i18n-title="top.refresh" data-i18n-aria-label="top.refresh">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
           </svg>
         </button>
@@ -54,48 +55,82 @@
     </div>
 
     <main class="content" id="main">
-      <section class="card hero-card" aria-label="VPN status">
-        <div class="hero-row">
-          <div class="power-wrap">
-            <button class="power-btn" id="powerBtn" type="button" aria-label="Connect or disconnect VPN" aria-pressed="false">
-              <svg class="power-icon" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
-                <line x1="12" y1="2" x2="12" y2="12"/>
-              </svg>
-              <span class="spinner" id="powerSpinner" hidden aria-hidden="true"></span>
-            </button>
-            <span class="power-label" id="powerLabel" aria-hidden="true"></span>
-          </div>
+      <!-- Mirrors the Mac app's HeroConnectionCard: status ring and words on top,
+           one full-width action (plus New Server while connected), then a quiet
+           line of speeds and the copyable VPN IP. -->
+      <section class="card hero-card" id="heroCard" data-state="off" aria-label="VPN status">
+        <div class="hero-status">
+          <span class="status-ring" id="statusRing" aria-hidden="true">
+            <svg class="ring-glyph glyph-off" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19.7 14.4A10.6 10.6 0 0 0 20 12V5l-8-3-3.2 1.2"/><path d="M4.7 4.9 4 5v7c0 6 8 10 8 10a19.6 19.6 0 0 0 5.4-4.3"/><line x1="2" y1="2" x2="22" y2="22"/></svg>
+            <svg class="ring-glyph glyph-on" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" fill="currentColor" fill-opacity="0.18"/><rect x="9" y="11" width="6" height="5" rx="1"/><path d="M10.2 11V9.6a1.8 1.8 0 0 1 3.6 0V11"/></svg>
+            <svg class="ring-glyph glyph-warn" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+            <span class="ring-arc"></span>
+          </span>
 
           <div class="hero-info">
             <div class="hero-title-row">
+              <h2 class="hero-title" id="heroTitle" data-i18n="status.unprotected">Not protected</h2>
+              <span class="hero-badge" id="heroBadge" hidden>
+                <svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4" fill="none" stroke="currentColor" stroke-width="2.6"/></svg>
+                <span id="heroBadgeText" data-i18n="tele.ksOn">Kill switch on</span>
+              </span>
+            </div>
+            <div class="hero-detail" id="heroDetail" hidden>
               <span class="flag" id="activeFlag" aria-hidden="true">🇺🇸</span>
               <span class="country-name" id="activeCountry">United States</span>
+              <span class="hero-location" id="activeLocation" hidden>
+                <span class="hero-location-text" id="activeLocationText"></span>
+                <span class="hero-location-tag" id="activeLocationTag"></span>
+              </span>
+              <button class="provider-badge" id="activeProvider" type="button">Auto</button>
             </div>
-            <div class="hero-location" id="activeLocation" hidden>
-              <svg class="hero-location-pin" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0z"/><circle cx="12" cy="10" r="3"/></svg>
-              <span class="hero-location-text" id="activeLocationText"></span>
-              <span class="hero-location-tag" id="activeLocationTag"></span>
-            </div>
+            <div class="hero-idle" id="heroIdle" data-i18n="hero.exposed">Your IP address and location are visible</div>
             <div class="hero-sub" id="activeSubtitle"></div>
           </div>
         </div>
 
-        <div class="hero-meta ip-row">
-          <span class="ip-label" id="ipLabel" data-i18n="hero.status">Status</span>
-          <span class="ip-value" id="ipValue" data-i18n="hero.ready">Ready to connect</span>
-          <button class="copy-ip" id="copyIpBtn" type="button" hidden title="Copy" aria-label="Copy" data-i18n-title="btn.copy" data-i18n-aria-label="btn.copy">
-            <svg class="copy-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-            <svg class="check-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+        <div class="hero-actions">
+          <button class="power-btn" id="powerBtn" type="button" aria-label="Connect or disconnect VPN" aria-pressed="false">
+            <svg class="power-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+              <line x1="12" y1="2" x2="12" y2="12"/>
+            </svg>
+            <span class="spinner" id="powerSpinner" hidden aria-hidden="true"></span>
+            <span class="power-label" id="powerLabel" aria-hidden="true">Connect</span>
           </button>
-          <button class="provider-badge" id="activeProvider" type="button">Auto</button>
+          <button class="rotate-btn" id="rotateBtn" type="button" title="Switch to the next fastest server" hidden>
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/><polyline points="21 16 21 21 16 21"/><line x1="15" y1="15" x2="21" y2="21"/><line x1="4" y1="4" x2="9" y2="9"/></svg>
+            <span data-i18n="btn.newServer">New Server</span>
+          </button>
+        </div>
+
+        <div class="hero-stats" id="heroStats" hidden>
+          <span class="live-stat down" title="Download speed">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="4" x2="12" y2="20"/><polyline points="18 14 12 20 6 14"/></svg>
+            <span id="heroDown">0 B/s</span>
+          </span>
+          <span class="live-stat up" title="Upload speed">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="20" x2="12" y2="4"/><polyline points="6 10 12 4 18 10"/></svg>
+            <span id="heroUp">0 B/s</span>
+          </span>
+          <span class="ip-row">
+            <span class="ip-label" id="ipLabel" data-i18n="hero.status">Status</span>
+            <span class="ip-value" id="ipValue" data-i18n="hero.ready">Ready to connect</span>
+            <button class="copy-ip" id="copyIpBtn" type="button" hidden title="Copy" aria-label="Copy" data-i18n-title="btn.copy" data-i18n-aria-label="btn.copy">
+              <svg class="copy-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <svg class="check-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            </button>
+          </span>
           <span class="verify-row" id="verifyRow" role="status" aria-live="polite" hidden>
             <button class="verify-chip" id="verifyBtn" type="button" title="Re-check" data-i18n-title="hero.recheck">
               <span class="verify-badge" id="verifyBadge" aria-hidden="true"></span><span class="verify-text" id="verifyText" data-i18n="hero.verified">Verified</span>
             </button>
           </span>
-          <span class="spacer"></span>
-          <button class="chip-btn rotate-btn" id="rotateBtn" type="button" title="Rotate to the next fastest provider" hidden data-i18n="btn.rotate">↻ Rotate</button>
+        </div>
+
+        <div class="speedtest-line" id="speedTestLine" aria-live="polite" hidden>
+          <span class="speedtest-text" id="speedTestText"></span>
+          <button class="close-x" id="dismissSpeedBtn" type="button" aria-label="Dismiss" title="Dismiss" data-i18n-aria-label="btn.dismiss" data-i18n-title="btn.dismiss">✕</button>
         </div>
 
         <div class="device-notice" id="deviceNotice" hidden>
@@ -103,20 +138,20 @@
           <div class="device-notice-actions">
             <button class="chip-btn mini" id="noticeRecheckBtn" type="button" data-i18n="hero.recheck">Re-check</button>
             <button class="chip-btn mini" id="noticeSetupBtn" type="button" data-i18n="foot.phoneSetup">Phone Setup</button>
-            <button class="chip-btn mini" id="noticeRotateBtn" type="button" data-i18n="btn.rotate">↻ Rotate</button>
+            <button class="chip-btn mini" id="noticeRotateBtn" type="button" data-i18n="btn.newServer">New Server</button>
           </div>
         </div>
-
-        <div class="quick-pills" id="quickPills" role="list" aria-label="Quick countries"></div>
-
-        <button class="phone-callout" id="phoneCallout" type="button" hidden>
-          <span data-i18n="callout.link">Link this phone in 2 taps</span><span aria-hidden="true"> →</span>
-        </button>
 
         <div class="error-banner" id="errorBanner" role="alert" hidden>
           <span id="errorText"></span>
           <button class="close-x" id="dismissErrorBtn" type="button" aria-label="Dismiss" data-i18n-aria-label="btn.dismiss">✕</button>
         </div>
+
+        <button class="phone-callout" id="phoneCallout" type="button" hidden>
+          <span class="phone-callout-text" data-i18n="callout.link">Link this phone in 2 taps</span><span class="phone-callout-pill" aria-hidden="true">→</span>
+        </button>
+
+        <div class="quick-pills" id="quickPills" role="list" aria-label="Quick countries"></div>
       </section>
 
       <details class="details-card" id="detailsTools">
@@ -139,7 +174,6 @@
           <span class="pill" id="ksPill" data-i18n="tele.ksOn">Kill Switch ON</span>
           <span class="pill" id="wgPill" data-i18n="tele.phoneNone">Phone: not linked</span>
         </div>
-        <div class="speedtest-line" id="speedTestLine" aria-live="polite" hidden></div>
       </section>
 
       <nav class="card tools-card" id="toolsCard" aria-label="Tools">
@@ -174,13 +208,14 @@
       <section class="card picker-card" id="countryPicker" aria-label="Countries">
         <div class="picker-toolbar">
           <div class="search-wrap">
-            <svg class="search-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            <svg class="search-icon" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
             <label class="sr-only" for="searchInput" data-i18n="search.label">Search countries</label>
-            <input id="searchInput" type="search" placeholder="Search country, city, provider" autocomplete="off" data-i18n-placeholder="search.placeholder" aria-keyshortcuts="/">
+            <input id="searchInput" type="search" placeholder="Search locations" autocomplete="off" data-i18n-placeholder="search.placeholder" aria-keyshortcuts="/">
           </div>
           <button class="filter-chip provider-filter" id="providerFilter" type="button" aria-expanded="false" aria-controls="providerPills">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="7" y1="12" x2="17" y2="12"/><line x1="10" y1="18" x2="14" y2="18"/></svg>
-            <span class="filter-label" data-i18n="prov.filter">Provider</span><strong id="providerFilterValue">All</strong>
+            <span class="filter-icon" aria-hidden="true"></span>
+            <span class="filter-label"><span data-i18n="prov.filter">Provider</span>:</span><strong id="providerFilterValue">Any</strong>
+            <svg class="filter-chevron" viewBox="0 0 24 24" width="9" height="9" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
           <button class="filter-chip ping-btn" id="pingBtn" type="button" title="Measure latency to each provider" data-i18n="search.ping">Ping</button>
         </div>

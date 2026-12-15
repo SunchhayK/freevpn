@@ -661,11 +661,14 @@
     const placeCountry = place.text ? P.formatPlace(place.text, countryName) : countryName;
 
     const visualState = protection.visual;
+    const rotating = state.action === "rotating";
     $("brandIcon").className = "brand-icon " + visualState;
     $("statusPill").className = "status-pill " + visualState;
     const statusLabel = isDisconnecting
       ? t("status.disconnecting")
-      : isConnecting
+      : rotating
+        ? t("status.switching")
+        : isConnecting
         ? t("status.connecting")
         : deviceBypassed
           ? t("status.notOnVpn")
@@ -684,30 +687,45 @@
       state.lastAnnounced = spoken;
     }
 
-    $("powerBtn").className = "power-btn " + visualState;
-    $("powerBtn").disabled = busy;
-    $("powerBtn").setAttribute("aria-pressed", running ? "true" : "false");
-    $("powerBtn").setAttribute("aria-label", running ? t("hero.disconnect") : t("hero.connect"));
-    $("powerBtn").title = (running ? t("hero.disconnect") : t("hero.connect")) + " (c)";
-    $("powerBtn").querySelector(".power-icon").hidden = busy;
+    // Hero, as in the Mac app's HeroConnectionCard: the ring, border and title
+    // follow one state; the words say it plainly.
+    $("heroCard").dataset.state = visualState || "off";
+    $("heroTitle").textContent = statusLabel;
+    const ksOn = st.killswitch !== false;
+    $("heroBadge").hidden = !(running && !busy && ksOn);
+    $("heroDetail").hidden = !(running || busy);
+    $("heroIdle").hidden = running || busy;
+
+    // One full-width action: green Connect when off, the quiet Disconnect when on.
+    const power = $("powerBtn");
+    power.className = "power-btn" + (running || busy ? " quiet" : "") + (visualState ? " " + visualState : "");
+    power.disabled = busy;
+    power.setAttribute("aria-pressed", running ? "true" : "false");
+    const connectLabel = t("list.connectTo", { country: countryName });
+    power.setAttribute("aria-label", running ? t("hero.disconnect") : busy ? statusLabel : connectLabel);
+    power.title = (running ? t("hero.disconnect") : connectLabel) + " (c)";
+    // An <svg> has no .hidden property; the attribute is what [hidden] matches.
+    power.querySelector(".power-icon").toggleAttribute("hidden", busy);
     $("powerSpinner").hidden = !busy;
-    // Idle and verified need no caption: the top bar and meta line say it.
     $("powerLabel").textContent = isDisconnecting
       ? t("power.disconnecting")
-      : isConnecting
-        ? t("power.connecting")
-        : deviceBypassed
-          ? t("status.notOnVpn")
-          : checkFailed
-            ? t("power.notVerified")
-            : verifying
-              ? t("power.verifying")
-              : "";
-    $("powerLabel").className = "power-label " + visualState;
+      : rotating
+        ? t("status.switching")
+        : isConnecting
+          ? t("power.connecting")
+          : running
+            ? t("hero.disconnect")
+            : t("list.connectTo", { country: `${flagOf(code)} ${countryName}` });
+    $("powerLabel").className = "power-label";
 
     $("activeFlag").textContent = flagOf(code);
     $("activeCountry").textContent = countryName;
     renderActiveLocation(place, { running, isConnecting, isDisconnecting, countryObj });
+    // Like the Mac's "Seattle, Washington · VPNGate": once the city is known
+    // the flag carries the country, so the name steps aside.
+    const hasPlace = !$("activeLocation").hidden;
+    $("heroDetail").classList.toggle("has-place", hasPlace);
+    $("heroDetail").title = hasPlace ? P.formatPlace(place.text, countryName) : "";
     const autoMode = running ? isAutoMode(st) : state.selectedProvider === "all";
     const activeName = st.provider_name || providerLabel(st.provider);
     const badge = $("activeProvider");
@@ -735,7 +753,9 @@
     } else if (isConnecting && st.status_detail) {
       $("activeSubtitle").textContent = st.status_detail;
     } else if (isConnecting) {
-      $("activeSubtitle").textContent = t("hero.connectingTo", { country: placeCountry });
+      // The title and the flag line already say where; only a relay-city
+      // line would add anything, and renderActiveLocation shows that.
+      $("activeSubtitle").textContent = "";
     } else if (running) {
       // The city / area line covers a known exit; otherwise name the relay.
       $("activeSubtitle").textContent = place.text ? "" : ([st.city, st.hostname].filter(Boolean).join(" · ") || st.server || t("hero.connected"));
@@ -842,6 +862,8 @@
     }
     $("noticeRecheckBtn").disabled = Boolean(state.verifyInflight || state.verifyRetryTimer);
     $("rotateBtn").hidden = !running || busy || homeMode;
+    // Hidden mid-switch too: those numbers belong to the old tunnel.
+    $("heroStats").hidden = !running || busy;
 
     const now = Date.now() / 1000;
     if (running) {
@@ -853,6 +875,8 @@
         const up = Math.max(0, (bout - state.lastBytesOut) / dt);
         $("downRate").textContent = fmtRate(down);
         $("upRate").textContent = fmtRate(up);
+        $("heroDown").textContent = fmtRate(down);
+        $("heroUp").textContent = fmtRate(up);
         state.samples.push({ down, up });
         if (state.samples.length > 45) state.samples.shift();
         drawSparkline();
@@ -867,6 +891,8 @@
       state.samples = [];
       $("downRate").textContent = "0 B/s";
       $("upRate").textContent = "0 B/s";
+      $("heroDown").textContent = "0 B/s";
+      $("heroUp").textContent = "0 B/s";
       $("totalsPill").textContent = "↓ 0 B / ↑ 0 B";
       $("pingPill").textContent = t("tele.pingNone");
       drawSparkline();
@@ -953,7 +979,9 @@
     $("providerFilterValue").textContent = filtered
       ? (current ? current.label : providerLabel(state.selectedProvider))
       : t("prov.all");
-    $("providerFilter").classList.toggle("active", filtered);
+    // "Provider: Any" shows a bolt; a chosen provider shows its tint dot.
+    const filterCls = String(state.selectedProvider).replace(/[^a-z0-9-]/gi, "");
+    $("providerFilter").className = "filter-chip provider-filter" + (filtered ? " active " + filterCls : "");
     container.innerHTML = "";
     items.forEach((item) => {
       const btn = document.createElement("button");
@@ -1028,12 +1056,18 @@
     auto.type = "button";
     auto.className = "route-card auto" + (autoHere ? " active" : "");
     auto.disabled = busy;
+    // Rows follow the Mac's DetailRow: icon, title over subtitle, latency, check.
     const fastestLine = fastest
-      ? `${escapeHtml(fastest.id === "home" ? "Direct" : (fastest.name || providerLabel(fastest.id)))}${fastest.best_ping_ms ? " · " + escapeHtml(fmtPing(fastest.best_ping_ms)) : ""}`
-      : "Lowest latency";
+      ? `Fastest now: ${escapeHtml(fastest.id === "home" ? "Direct" : (fastest.name || providerLabel(fastest.id)))}`
+      : "Picks the lowest latency";
+    const fastestPing = fastest && fastest.best_ping_ms
+      ? `<span class="ping-text ${pingClass(fastest.best_ping_ms)}">${escapeHtml(fmtPing(fastest.best_ping_ms))}</span>`
+      : "";
     auto.innerHTML = `
-      <span class="route-name"><span class="route-dot" aria-hidden="true"></span>Auto</span>
-      <span class="route-sub">${fastestLine}</span>
+      <span class="route-dot" aria-hidden="true"></span>
+      <span class="route-main"><span class="route-label">Any provider</span><span class="route-sub">${fastestLine}</span></span>
+      ${fastestPing}
+      <span class="route-check" aria-hidden="true"></span>
     `;
     auto.title = `Connect to ${c.name} using the fastest provider`;
     auto.onclick = (e) => {
@@ -1050,15 +1084,18 @@
       chip.className = `route-card ${cls}` + (pinnedHere ? " active" : "") + (d.reachable === false ? " down" : "");
       chip.disabled = busy;
       const ping = d.reachable === false
-        ? '<span class="ping-text ping-down">down</span>'
+        ? '<span class="ping-text ping-down">Down</span>'
         : d.best_ping_ms
           ? `<span class="ping-text ${pingClass(d.best_ping_ms)}">${escapeHtml(fmtPing(d.best_ping_ms))}</span>`
           : d.id === "home" ? '<span class="ping-text ping-good">Direct</span>' : '<span class="ping-text">--</span>';
-      const count = d.servers ? `<span class="route-count">${escapeHtml(d.servers)}</span>` : "";
+      const count = d.servers ? (d.servers === 1 ? "1 server" : `${d.servers} servers`) : "";
       const provCities = P.citiesSummary(d.cities, 2);
+      const sub = [count, provCities].filter(Boolean).join(" · ");
       chip.innerHTML = `
-        <span class="route-name"><span class="route-dot" aria-hidden="true"></span><span class="route-label">${escapeHtml(d.name || providerLabel(d.id))}</span>${count}</span>
-        <span class="route-sub">${ping}${provCities ? `<span class="route-city">${escapeHtml(provCities)}</span>` : ""}</span>
+        <span class="route-dot" aria-hidden="true"></span>
+        <span class="route-main"><span class="route-label">${escapeHtml(d.name || providerLabel(d.id))}</span>${sub ? `<span class="route-sub">${escapeHtml(sub)}</span>` : ""}</span>
+        ${ping}
+        <span class="route-check" aria-hidden="true"></span>
       `;
       if (idx === 0 && d.best_ping_ms) chip.classList.add("fastest");
       chip.title = `Connect to ${c.name} using ${d.name || providerLabel(d.id)} only`;
@@ -1083,6 +1120,14 @@
     // Keep keyboard focus on the same control across re-renders.
     const focused = document.activeElement;
     const focusKey = focused && list.contains(focused) ? focused.dataset.focusKey : null;
+
+    // Row states, as on the Mac: live here (emerald), on its way here (amber),
+    // or, while disconnected, the country Connect will use (quiet fill).
+    const st = state.status;
+    const stRunning = Boolean(st.running);
+    const disconnecting = state.action === "disconnecting" || Boolean(st.disconnecting);
+    const connectingNow = !disconnecting &&
+      (state.action === "connecting" || state.action === "rotating" || Boolean(st.connecting));
 
     // Rows may appear twice (Favorites and their region); key on the group too.
     const groups = [];
@@ -1112,8 +1157,18 @@
 
       items.forEach((c) => {
         const row = document.createElement("div");
-        const isSel = c.code === (state.status.running ? state.status.country : state.selectedCountry);
-        row.className = "country-row" + (isSel ? " selected" : "");
+        const isSel = c.code === (stRunning ? st.country : state.selectedCountry);
+        const liveHere = stRunning && st.country === c.code;
+        const goingHere = connectingNow && (state.action === "rotating" ? liveHere : state.selectedCountry === c.code);
+        const leavingHere = liveHere && (disconnecting || (connectingNow && !goingHere));
+        const rowState = goingHere || (liveHere && disconnecting)
+          ? "incoming"
+          : liveHere && !leavingHere
+            ? "connected"
+            : !stRunning && !connectingNow && !disconnecting && isSel
+              ? "target"
+              : "";
+        row.className = "country-row" + (isSel ? " selected" : "") + (rowState ? " " + rowState : "");
         // Tapping a country connects in Auto (lowest latency) mode unless a
         // single provider filter is selected at the top.
         row.onclick = () => connectCountry(c.code);
@@ -1154,11 +1209,18 @@
         const provs = provSummary
           ? `<span class="country-provs" title="${escapeHtml(provNames.join(", ") + " · " + c.servers)}">${escapeHtml(provSummary)}</span>`
           : "";
+        // A live or incoming row says so on its city line, with a glyph.
+        const statusLine = rowState === "connected"
+          ? `<span class="row-glyph check" aria-hidden="true"></span>${escapeHtml(t("hero.connected"))}`
+          : rowState === "incoming"
+            ? `<span class="row-glyph spin" aria-hidden="true"></span>${escapeHtml(
+              disconnecting ? t("status.disconnecting") : state.action === "rotating" ? t("status.switching") : t("status.connecting"))}`
+            : "";
         row.innerHTML = `
           <span class="flag">${flagOf(c.code)}</span>
           <div class="country-main">
             <div class="country-title">${escapeHtml(c.name)}</div>
-            <div class="country-sub">${cities}${provs}</div>
+            <div class="country-sub">${statusLine || cities + provs}</div>
           </div>
           ${ping}
         `;
@@ -1222,20 +1284,25 @@
           } else {
             servers.slice(0, 12).forEach((s) => {
               const item = document.createElement("div");
-              item.className = "server-item" + (s.reachable === false ? " down" : "");
+              // The live route gets the emerald tint and check, as on the Mac.
+              const current = Boolean(st.running) && st.country === c.code &&
+                ((st.hostname && s.hostname === st.hostname) || (st.server && (s.ip === st.server || s.hostname === st.server)));
+              item.className = "server-item" + (s.reachable === false ? " down" : "") + (current ? " active" : "");
               const rtt = s.reachable === false
-                ? '<span class="ping-text ping-down">down</span>'
+                ? '<span class="ping-text ping-down">Down</span>'
                 : s.ping_ms
                   ? `<span class="ping-text ${pingClass(s.ping_ms)}"${s.measured_ping_ms ? ' title="Measured from the gateway"' : ""}>${escapeHtml(fmtPing(s.ping_ms))}</span>`
                   : "";
               const srvPlace = P.serverPlace(s);
               const scls = String(s.provider || "").replace(/[^a-z0-9-]/gi, "");
               item.innerHTML = `
+                <span class="route-dot ${scls}" aria-hidden="true"></span>
                 <div class="server-main">
-                  <div class="server-city"><span class="route-dot ${scls}" aria-hidden="true"></span>${escapeHtml(srvPlace || s.hostname || s.ip)}</div>
+                  <div class="server-city">${escapeHtml(srvPlace || s.hostname || s.ip)}</div>
                   <div class="server-meta">${srvPlace ? escapeHtml(s.hostname || s.ip) + " · " : ""}${escapeHtml(s.provider_name)} · ${escapeHtml((s.proto || "udp").toUpperCase())} ${escapeHtml(s.port)}</div>
                 </div>
                 ${rtt}
+                <span class="route-check" aria-hidden="true"></span>
               `;
               item.onclick = () => connectCountry(c.code, s.provider, s.id);
               item.tabIndex = 0;
@@ -1742,24 +1809,40 @@
     }
   };
 
+  // The result shows in the hero, like the Mac's speed test line.
   $("speedTestBtn").onclick = async () => {
     $("speedTestBtn").disabled = true;
     $("speedTestBtn").textContent = "Testing...";
+    $("speedTestText").textContent = t("tele.testing");
+    $("speedTestLine").classList.add("running");
+    $("speedTestLine").hidden = false;
     try {
       const res = await api("/api/speedtest", { method: "POST", body: "{}" });
       if (res.ok) {
-        $("speedTestLine").textContent = `Speed Test: ${res.download_mbps} Mbps · ${res.latency_ms} ms (${res.country_code || "?"})`;
-        $("speedTestLine").hidden = false;
+        $("speedTestText").textContent = `Speed Test: ${res.download_mbps} Mbps · ${res.latency_ms} ms (${res.country_code || "?"})`;
       } else {
+        $("speedTestLine").hidden = true;
         showError(res.error || "Speed test failed");
       }
     } catch (err) {
+      $("speedTestLine").hidden = true;
       showError(err.message);
     } finally {
+      $("speedTestLine").classList.remove("running");
       $("speedTestBtn").disabled = false;
       $("speedTestBtn").textContent = "Speed Test";
     }
   };
+  $("dismissSpeedBtn").onclick = () => {
+    $("speedTestLine").hidden = true;
+  };
+
+  // The top bar repeats the status only once the hero card has scrolled away.
+  if ("IntersectionObserver" in window) {
+    new IntersectionObserver((entries) => {
+      entries.forEach((e) => document.body.classList.toggle("hero-away", !e.isIntersecting));
+    }, { rootMargin: "-56px 0px 0px 0px" }).observe($("heroCard"));
+  }
 
   function renderTailscale(ts) {
     const banner = $("tsLiveBanner");
