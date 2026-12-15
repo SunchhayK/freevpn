@@ -93,11 +93,11 @@ class InputChainTests(unittest.TestCase):
             gw, runner = make_gateway(tmp)
             gw.bootstrap()
             for tool, chain in (("iptables", "FREEVPN_IN"), ("ip6tables", "FREEVPN_IN6")):
-                # The chain, then the jump, are probed; one restore commit
-                # creates/flushes the chain, refills it and puts the jump
-                # first; no piecemeal commands.
-                self.assertIn([tool, "-S", chain], runner.commands)
-                self.assertIn([tool, "-C", "INPUT", "-j", chain], runner.commands)
+                # One whole-table listing says which jumps exist; one restore
+                # commit creates/flushes the chain, refills it and puts the
+                # jump first; no piecemeal commands and no -C probes.
+                self.assertIn([tool, "-S"], runner.commands)
+                self.assertFalse([c for c in runner.commands if c[0] == tool and c[1] == "-C"])
                 self.assertNotIn([tool, "-N", chain], runner.commands)
                 self.assertNotIn([tool, "-F", chain], runner.commands)
                 text = restore_texts(runner, tool)[-1]
@@ -116,63 +116,74 @@ class InputChainTests(unittest.TestCase):
 
     def test_first_boot_only_inserts_the_jump(self):
         with tempfile.TemporaryDirectory() as tmp:
-            gw, runner = make_failing_gateway(
-                tmp, fail_match=lambda c: c[1] == "-C" and c[0] == "iptables", fail_with=1, once=False
-            )
+            gw, runner = make_gateway(tmp)
+            runner.filter_listing = {"iptables": "-P INPUT ACCEPT\n", "ip6tables": "-P INPUT ACCEPT\n"}
             gw.bootstrap()
-            text = restore_texts(runner, "iptables")[-1]
-            self.assertNotIn("-D INPUT", text)
-            self.assertNotIn("-D OUTPUT", text)
-            self.assertIn("-I INPUT 1 -j FREEVPN_IN\n", text)
-            self.assertIn("-I OUTPUT 1 -j FREEVPN_OUT\n", text)
+            for tool, in_chain, out_chain in (
+                ("iptables", "FREEVPN_IN", "FREEVPN_OUT"),
+                ("ip6tables", "FREEVPN_IN6", "FREEVPN_OUT6"),
+            ):
+                text = restore_texts(runner, tool)[-1]
+                self.assertNotIn("-D INPUT", text)
+                self.assertNotIn("-D OUTPUT", text)
+                self.assertIn(f"-I INPUT 1 -j {in_chain}\n", text)
+                self.assertIn(f"-I OUTPUT 1 -j {out_chain}\n", text)
             self.assertEqual(gw.status()["firewall_error"], "")
 
     def test_a_fresh_container_has_no_chain_to_probe_and_still_gets_its_rules(self):
-        # First boot: FREEVPN_IN/OUT do not exist yet, so ``-S`` answers 1 and
-        # iptables-nft would answer ``-C`` with exit 2 ("Chain does not exist"),
-        # which 3.6.0 read as "not a verdict" and left a new container with no
-        # firewall at all.  The jump probe is skipped for a missing chain.
-        missing = {"FREEVPN_IN", "FREEVPN_OUT"}
+        # First boot: no FREEVPN chain exists yet. 3.6.0 probed the jump with
+        # ``-C``, which iptables-nft answers with exit 2 ("Chain does not
+        # exist"), read that as "not a verdict" and left a new container with
+        # no firewall at all. The whole-table listing has no such case: a
+        # missing chain simply has no jump in it.
         with tempfile.TemporaryDirectory() as tmp:
-            gw, runner = make_failing_gateway(
-                tmp,
-                fail_match=lambda c: c[0] == "iptables" and c[1] == "-S" and c[2] in missing,
-                fail_with=1,
-                once=False,
-            )
+            gw, runner = make_gateway(tmp)
+            runner.filter_listing = {"iptables": "", "ip6tables": ""}
             gw.bootstrap()
             self.assertEqual(gw.status()["firewall_error"], "")
-            probes = [c for c in runner.commands if c[0] == "iptables" and c[1] == "-C" and c[-1] in missing]
-            self.assertEqual(probes, [])
+            self.assertFalse([c for c in runner.commands if c[0].startswith("ip") and "-C" in c])
             texts = restore_texts(runner, "iptables")
             self.assertTrue(texts)
             self.assertIn("-I INPUT 1 -j FREEVPN_IN", texts[-1])
             self.assertIn("-I OUTPUT 1 -j FREEVPN_OUT", texts[-1])
             self.assertNotIn("-D INPUT -j FREEVPN_IN", texts[-1])
+            self.assertIn(":FREEVPN_HOME_ACCT - [0:0]\n", texts[-1])
 
-    def test_a_probe_that_cannot_answer_fails_the_refresh_closed(self):
-        # ``-C`` exits 1 for "no such rule"; exit 4 is the xtables lock (or a
-        # broken binary).  Reading that as "absent" would stack a second jump
-        # on every such refresh; instead the refresh fails and the closed
-        # rules go in until the watchdog retries.
+    def test_a_duplicated_jump_is_deleted_once_per_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_gateway(tmp)
+            runner.filter_listing["iptables"] += "-A INPUT -j FREEVPN_IN\n"
+            gw.bootstrap()
+            text = restore_texts(runner, "iptables")[-1]
+            self.assertEqual(text.count("-D INPUT -j FREEVPN_IN\n"), 2)
+            self.assertEqual(text.count("-I INPUT 1 -j FREEVPN_IN\n"), 1)
+            self.assertEqual(text.count("-D OUTPUT -j FREEVPN_OUT\n"), 1)
+
+    def test_a_listing_that_cannot_answer_fails_the_refresh_closed(self):
+        # ``-S`` is the verdict on which jumps exist; exit 4 is the xtables
+        # lock (or a broken binary). Reading that as "no jumps" would stack a
+        # second jump on every such refresh; instead the refresh fails and
+        # the closed rules go in until the watchdog retries.
         with tempfile.TemporaryDirectory() as tmp:
             gw, runner = make_failing_gateway(
-                tmp, fail_match=lambda c: c[1] == "-C" and c[0] == "iptables", fail_with=4
+                tmp, fail_match=lambda c: c == ["iptables", "-S"], fail_with=4
             )
             gw.bootstrap()
             error = gw.status()["firewall_error"]
-            self.assertIn("iptables -C INPUT -j FREEVPN_IN exited 4", error)
+            self.assertIn("iptables -S exited 4", error)
             self.assertIn("closed rules installed", error)
             # The refresh never reached its restore: every commit on record is
-            # the closed set's, whose probes answered.
+            # the closed set's, whose listing answered.
             self.assertEqual(len(runner.failed), 1)
             texts = restore_texts(runner, "iptables")
             self.assertTrue(texts)
+            for text in texts:
+                self.assertNotIn("-o eth0 -j ACCEPT", text)
             self.assertIn(["iptables", "-P", "FORWARD", "DROP"], runner.commands)
             # A lock that never clears cannot install the closed set either,
             # but FORWARD is already policy DROP by then, and the error says so.
             gw2, _runner2 = make_failing_gateway(
-                tmp, fail_match=lambda c: c[1] == "-C" and c[0] == "iptables", fail_with=4, once=False
+                tmp, fail_match=lambda c: c == ["iptables", "-S"], fail_with=4, once=False
             )
             gw2.bootstrap()
             self.assertIn("installing the closed rules failed too", gw2.status()["firewall_error"])
@@ -192,8 +203,7 @@ class InputChainTests(unittest.TestCase):
             gw.bootstrap()
             self.assertTrue(connect_us(gw)["running"])
             for transition in ("connect", "disconnect", "killswitch"):
-                runner.commands.clear()
-                runner.restores.clear()
+                runner.clear()
                 if transition == "disconnect":
                     with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                         gw.disconnect()
@@ -295,14 +305,12 @@ class FirewallFailClosedTests(unittest.TestCase):
 
     def test_fork_failure_mid_refresh_installs_the_closed_set(self):
         with tempfile.TemporaryDirectory() as tmp:
-            gw, runner = make_failing_gateway(
-                tmp, fail_match=lambda c: c[:4] == ["iptables", "-A", "FORWARD", "-i"]
-            )
+            gw, runner = make_failing_gateway(tmp, fail_match=lambda c: c[0] == "iptables-restore")
             gw.bootstrap()  # idle with kill switch on: would be passthrough
             after = self._after_failure(runner)
             # The fallback drops all forwarding and reinstalls both chains closed.
             self.assertEqual(after[:2], [["iptables", "-P", "FORWARD", "DROP"], ["iptables", "-F", "FORWARD"]])
-            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertNotIn(WG_ETH_ACCEPT, runner.rules)
             closed = chain_rules(runner, "FREEVPN_OUT", last=True)
             self.assertNotIn(OUT_ETH_ACCEPT, closed)
             self.assertEqual(closed[-2:], [OUT_TUN_ACCEPT, OUT_REJECT])
@@ -317,10 +325,10 @@ class FirewallFailClosedTests(unittest.TestCase):
 
             # The watchdog retries the refresh once the runner works again and
             # the intended (passthrough) rules come back.
-            runner.commands.clear()
+            runner.clear()
             self.assertNotEqual(gw._watchdog_tick(), "firewall_retry")
             self.assertEqual(gw.status()["firewall_error"], "")
-            self.assertIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertIn(WG_ETH_ACCEPT, runner.rules)
             self.assertIn(OUT_ETH_ACCEPT, chain_rules(runner, "FREEVPN_OUT", last=True))
 
     def test_restore_exit_code_counts_as_failure(self):
@@ -354,7 +362,7 @@ class FirewallFailClosedTests(unittest.TestCase):
             with mock.patch("builtins.print") as printed:
                 gw.bootstrap()
             self.assertEqual(gw.status()["firewall_error"], "")
-            self.assertIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertIn(WG_ETH_ACCEPT, runner.rules)
             self.assertTrue(any("IPv6 rules not refreshed" in str(c) for c in printed.call_args_list))
 
     def test_connect_does_not_get_stuck_connecting_when_a_refresh_fails(self):
@@ -454,7 +462,7 @@ class FailClosedRestartTests(unittest.TestCase):
             self.assertEqual(final["country"], "US")
             # At no point between boot and the verified reconnect was wg0 -> eth0
             # (or marked traffic on eth0) allowed.
-            self.assertNotIn(WG_ETH_ACCEPT, runner2.commands)
+            self.assertNotIn(WG_ETH_ACCEPT, runner2.rules)
             self.assertNotIn(OUT_ETH_ACCEPT, chain_rules(runner2, "FREEVPN_OUT"))
             self.assertIn(OUT_REJECT, chain_rules(runner2, "FREEVPN_OUT"))
             self.assertFalse(gw2._user_disconnected)
@@ -471,7 +479,7 @@ class FailClosedRestartTests(unittest.TestCase):
             self.assertIsNone(gw2._resume_country)
             with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 gw2.bootstrap()
-            self.assertIn(WG_ETH_ACCEPT, runner2.commands)
+            self.assertIn(WG_ETH_ACCEPT, runner2.rules)
             self.assertIsNone(gw2._async_thread)
 
     def test_restart_with_killswitch_off_or_legacy_state_keeps_passthrough(self):
@@ -493,7 +501,7 @@ class FailClosedRestartTests(unittest.TestCase):
             self.assertIsNone(gw3._resume_country)
             with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 gw3.bootstrap()
-            self.assertIn(WG_ETH_ACCEPT, runner3.commands)
+            self.assertIn(WG_ETH_ACCEPT, runner3.rules)
 
             home = dict(raw, mode="home")
             state_file.write_text(json.dumps(home), encoding="utf-8")
@@ -511,7 +519,7 @@ class FailClosedRestartTests(unittest.TestCase):
                     mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 gw2.bootstrap()
             ca.assert_called_once_with(country="US", provider=None, _resume=True)
-            self.assertNotIn(WG_ETH_ACCEPT, runner2.commands)
+            self.assertNotIn(WG_ETH_ACCEPT, runner2.rules)
 
 
 class StalePidTests(unittest.TestCase):
@@ -555,7 +563,7 @@ class StalePidTests(unittest.TestCase):
                 self.assertFalse(gw.pid_file.exists())
                 self.assertFalse(st["running"])
                 # Idle at boot: the closed firewall for a "running" tunnel was not installed.
-                self.assertIn(WG_ETH_ACCEPT, runner.commands)
+                self.assertIn(WG_ETH_ACCEPT, runner.rules)
                 # A connect's cleanup must not SIGTERM/SIGKILL whatever owns pid 57 now.
                 gw.pid_file.write_text("57\n", encoding="utf-8")
                 gw._stop_openvpn_process()
@@ -573,7 +581,7 @@ class StalePidTests(unittest.TestCase):
                 gw.bootstrap()
                 self.assertTrue(gw.pid_file.exists())
                 self.assertTrue(gw._is_openvpn_running())
-            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertNotIn(WG_ETH_ACCEPT, runner.rules)
 
 
 class PullFilterTests(unittest.TestCase):
@@ -685,13 +693,12 @@ class AutomaticConnectStaysClosedTests(unittest.TestCase):
             gw.disconnect()
         self.assertTrue(gw._user_disconnected)
         gw._last_user_disconnect_at = 0.0  # past the auto-connect cooldown
-        runner.commands.clear()
-        runner.restores.clear()
+        runner.clear()
         return gw, runner
 
     def _failing_fetch(self, runner, seen):
         def fetch(**_kw):
-            seen["wg_eth_open"] = WG_ETH_ACCEPT in runner.commands
+            seen["wg_eth_open"] = WG_ETH_ACCEPT in runner.rules
             seen["marked_eth_open"] = OUT_ETH_ACCEPT in chain_rules(runner, "FREEVPN_OUT", last=True)
             return ([], {})
         return fetch
@@ -709,7 +716,7 @@ class AutomaticConnectStaysClosedTests(unittest.TestCase):
             self.assertFalse(st["running"] or st["connecting"])
             self.assertTrue(st["killswitch"])
             self.assertFalse(gw._user_disconnected)
-            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertNotIn(WG_ETH_ACCEPT, runner.rules)
             self.assertNotIn(OUT_ETH_ACCEPT, chain_rules(runner, "FREEVPN_OUT"))
             self.assertEqual(chain_rules(runner, "FREEVPN_OUT", last=True)[-1], OUT_REJECT)
 
@@ -745,7 +752,7 @@ class AutomaticConnectStaysClosedTests(unittest.TestCase):
                 gw._async_thread.join(5)
             self.assertEqual(res["vpn"], "starting")
             self.assertEqual(seen, {"wg_eth_open": False, "marked_eth_open": False})
-            self.assertNotIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertNotIn(WG_ETH_ACCEPT, runner.rules)
 
     def test_explicit_user_connect_from_idle_keeps_passthrough_while_dialing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -761,11 +768,11 @@ class AutomaticConnectStaysClosedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             gw, runner = make_gateway(tmp, killswitch=False, enable_phone_auto_connect=True)
             gw.bootstrap()
-            runner.commands.clear()
+            runner.clear()
             with mock.patch.object(vpn_providers, "fetch_all_servers", return_value=([], {})), \
                     mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
                 gw.connect(country="US", _automatic=True)
-            self.assertIn(WG_ETH_ACCEPT, runner.commands)
+            self.assertIn(WG_ETH_ACCEPT, runner.rules)
 
 
 def _write_certs(tmp):
@@ -919,3 +926,66 @@ class ComposeDefaultsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FirewallBatchingTests(unittest.TestCase):
+    """A refresh is one listing and one commit per address family."""
+
+    def test_a_refresh_forks_four_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_gateway(tmp)
+            gw.bootstrap()
+            for vpn_running in (True, False):
+                runner.clear()
+                gw._apply_firewall(vpn_running=vpn_running)
+                self.assertEqual(
+                    runner.commands,
+                    [
+                        ["iptables", "-S"],
+                        ["iptables-restore", "--noflush"],
+                        ["ip6tables", "-S"],
+                        ["ip6tables-restore", "--noflush"],
+                    ],
+                )
+                self.assertEqual(gw.status()["firewall_error"], "")
+
+    def test_one_commit_carries_every_invariant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_gateway(tmp)
+            gw.bootstrap()
+            runner.clear()
+            gw._apply_firewall(vpn_running=True)  # armed: no eth0 anywhere
+            text = restore_texts(runner, "iptables")[0]
+            # filter first: a commit that dies part way never opened anything.
+            self.assertEqual([ln for ln in text.splitlines() if ln.startswith("*")], ["*filter", "*nat", "*mangle"])
+            self.assertEqual(text.count("COMMIT\n"), 3)
+            rules = runner.rules
+            for rule in (
+                ["iptables", "-P", "FORWARD", "DROP"],
+                ["iptables", "-F", "FORWARD"],
+                ["iptables", "-A", "FORWARD", "-j", "FREEVPN_HOME_ACCT"],
+                ["iptables", "-A", "FORWARD", "-i", "wg0", "-o", "tun0", "-j", "ACCEPT"],
+                ["iptables", "-A", "FORWARD", "-i", "tun0", "-o", "wg0", "-m", "conntrack",
+                 "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+                ["iptables", "-A", "FORWARD", "-i", "tailscale0", "-o", "tun0", "-j", "ACCEPT"],
+                ["iptables", "-A", "FORWARD", "-i", "tun0", "-o", "tailscale0", "-m", "conntrack",
+                 "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT"],
+                ["iptables", "-t", "nat", "-F", "POSTROUTING"],
+                ["iptables", "-t", "nat", "-A", "POSTROUTING", "-o", "tun0", "-j", "MASQUERADE"],
+                ["iptables", "-t", "mangle", "-F", "FORWARD"],
+                ["iptables", "-t", "mangle", "-A", "FORWARD", "-p", "tcp", "--tcp-flags", "SYN,RST", "SYN",
+                 "-j", "TCPMSS", "--clamp-mss-to-pmtu"],
+                ["ip6tables", "-P", "FORWARD", "DROP"],
+                ["ip6tables", "-F", "FORWARD"],
+                ["ip6tables", "-A", "FORWARD", "-i", "wg0", "-j", "REJECT", "--reject-with", "icmp6-adm-prohibited"],
+                ["ip6tables", "-A", "FORWARD", "-i", "tailscale0", "-j", "REJECT", "--reject-with",
+                 "icmp6-adm-prohibited"],
+            ):
+                self.assertIn(rule, rules)
+            self.assertNotIn(WG_ETH_ACCEPT, rules)
+            self.assertFalse([r for r in rules if "eth0" in r and r[-1] in ("ACCEPT", "MASQUERADE")])
+            # The policy is set before the flush, in the same transaction.
+            filter4 = restore_commits(runner, "iptables")[0]
+            self.assertLess(text.index(":FORWARD DROP [0:0]"), text.index("-F FORWARD"))
+            self.assertIn(["iptables", "-F", "FREEVPN_IN"], filter4)
+            self.assertIn(["iptables", "-F", "FREEVPN_OUT"], filter4)

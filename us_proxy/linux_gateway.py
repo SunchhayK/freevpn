@@ -223,6 +223,14 @@ PREFERRED_AUTO_PROVIDERS = ("riseup", "coopvpn")
 VOLUNTEER_PROVIDERS = ("vpngate", "vpngate-mirror")
 TCP_PROBE_TIMEOUT = 1.5
 TCP_PROBE_MAX = 16
+#: Wall-clock cap on connect()'s latency probe: a dead relay is ranked as
+#: unmeasured instead of holding the dial for the full probe timeout.
+CONNECT_PROBE_MAX_WAIT = 1.8
+#: OpenVPN's per-remote ``connect-timeout`` in the gateway profile, so a dead
+#: remote hands over to the next merged one quickly.
+OPENVPN_CONNECT_TIMEOUT = 5
+#: How often connect() checks tun0 and the egress while a dial is in flight.
+TUN_POLL_INTERVAL = 0.15
 #: Relay city lookups: one batch of at most this many uncached relays, and a
 #: short timeout, so naming cities never holds up a listing or a connect.
 LOCATION_LOOKUP_MAX = 40
@@ -592,7 +600,9 @@ class LinuxVpnGateway:
         self._egress_probe = (
             egress_probe
             if egress_probe is not None
-            else (geo.trace_lookup if geo_lookup is None else None)
+            # The fastest of three HTTPS sources wins (one stalled endpoint
+            # never holds up verification); an injected geo_lookup turns it off.
+            else (geo.fast_egress_probe if geo_lookup is None else None)
         )
         self.openvpn_bin = openvpn_bin
         self._op_lock = threading.RLock()
@@ -1359,9 +1369,10 @@ class LinuxVpnGateway:
         so client -> eth0 forwarding and marked tunnel sockets on eth0 are
         allowed whatever the kill switch says.
 
-        The refresh never falls open: FORWARD is policy DROP before it is
-        flushed, the FREEVPN_IN/FREEVPN_OUT chains are swapped in one atomic
-        ``iptables-restore --noflush`` commit, and every command is checked.
+        The refresh never falls open: per address family, one ``-S`` listing
+        and one ``<tool>-restore --noflush`` commit set FORWARD to policy DROP,
+        rebuild it and swap the FREEVPN_IN/FREEVPN_OUT chains together (plus
+        NAT and the MSS clamp for IPv4), and every command is checked.
         If anything fails (a fork refused under ``pids_limit``, a broken
         iptables) the minimal closed set replaces whatever was being built,
         the error is logged and kept as ``firewall_error`` in status, and
@@ -1420,99 +1431,16 @@ class LinuxVpnGateway:
         self._apply_filter_chains(passthrough=False)
 
     def _install_firewall(self, *, vpn_running: bool, home: bool) -> None:
-        # Always drop unknown forwarded traffic by default.
-        self._fw(["iptables", "-P", "FORWARD", "DROP"])
-        self._fw(["iptables", "-F", "FORWARD"])
-        self._fw(["iptables", "-t", "nat", "-F", "POSTROUTING"])
-        self._fw(["iptables", "-t", "mangle", "-F", "FORWARD"])
-        self._ensure_home_acct_chain()
+        """Install the full ruleset: one ``-S`` listing and one commit per family.
 
-        # Clamp TCP MSS so double-encapsulated WireGuard/Tailscale -> OpenVPN never stalls.
-        self._fw(
-            [
-                "iptables",
-                "-t",
-                "mangle",
-                "-A",
-                "FORWARD",
-                "-p",
-                "tcp",
-                "--tcp-flags",
-                "SYN,RST",
-                "SYN",
-                "-j",
-                "TCPMSS",
-                "--clamp-mss-to-pmtu",
-            ]
-        )
-
-        # Forward wg0 & tailscale0 <-> tun0 and NAT out tun0.
-        for client_if in CLIENT_INTERFACES:
-            self._fw(
-                [
-                    "iptables",
-                    "-A",
-                    "FORWARD",
-                    "-i",
-                    client_if,
-                    "-o",
-                    TUN_INTERFACE,
-                    "-j",
-                    "ACCEPT",
-                ]
-            )
-            self._fw(
-                [
-                    "iptables",
-                    "-A",
-                    "FORWARD",
-                    "-i",
-                    TUN_INTERFACE,
-                    "-o",
-                    client_if,
-                    "-m",
-                    "conntrack",
-                    "--ctstate",
-                    "RELATED,ESTABLISHED",
-                    "-j",
-                    "ACCEPT",
-                ]
-            )
-        self._fw(
-            [
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
-                "POSTROUTING",
-                "-o",
-                TUN_INTERFACE,
-                "-j",
-                "MASQUERADE",
-            ]
-        )
-
-        # Block IPv6 forwarding from clients (OpenVPN relays are IPv4-only).
-        # Returning icmp6-adm-prohibited makes iOS Happy Eyeballs fall back to
-        # IPv4 over tun0 immediately instead of stalling on IPv6 timeouts.
-        self._fw(["ip6tables", "-P", "FORWARD", "DROP"], required=False)
-        self._fw(["ip6tables", "-F", "FORWARD"], required=False)
-        for client_if in CLIENT_INTERFACES:
-            self._fw(
-                [
-                    "ip6tables",
-                    "-A",
-                    "FORWARD",
-                    "-i",
-                    client_if,
-                    "-j",
-                    "REJECT",
-                    "--reject-with",
-                    "icmp6-adm-prohibited",
-                ],
-                required=False,
-            )
-
+        Each commit sets FORWARD's policy to DROP, flushes and refills
+        FORWARD, swaps FREEVPN_IN/FREEVPN_OUT and, for IPv4, the NAT
+        POSTROUTING and mangle TCPMSS rules, all inside one
+        ``<tool>-restore --noflush`` transaction. The filter table is
+        committed first, so a commit that fails part way never leaves
+        forwarding more open than the old ruleset was; the caller then
+        installs the closed set.
+        """
         # Allow client -> eth0 passthrough when VPN is intentionally disconnected,
         # when the kill switch is disabled, or when the Home Server exit is the
         # chosen route. Only block client -> eth0 when the kill switch is armed
@@ -1520,104 +1448,141 @@ class LinuxVpnGateway:
         passthrough = home or (
             not vpn_running and (not self._killswitch or self._user_disconnected)
         )
-        self._apply_filter_chains(passthrough=passthrough)
+
+        listing = self._filter_listing("iptables")
+        if listing is None:  # unreachable: a required listing raises instead
+            raise LinuxGatewayError("iptables -S gave no listing")
+        chains, rules = listing
+        acct_decl: List[str] = []
+        forward: List[str] = []
+        # FREEVPN_HOME_ACCT counts home-exit bytes and is never flushed (the
+        # restore would flush it if it were declared), so its counters keep
+        # counting across refreshes. Only a missing chain is declared, and
+        # only missing RETURN counters are added. Its FORWARD jump goes first.
+        if HOME_ACCT_CHAIN not in chains:
+            acct_decl.append(f":{HOME_ACCT_CHAIN} - [0:0]")
+        forward.append(f"-A FORWARD -j {HOME_ACCT_CHAIN}")
+        for spec in self._home_acct_specs():
+            rule = " ".join(["-A", HOME_ACCT_CHAIN, *spec])
+            if HOME_ACCT_CHAIN not in chains or rule not in rules:
+                forward.append(rule)
+        # Forward wg0 & tailscale0 <-> tun0 and NAT out tun0.
+        for client_if in CLIENT_INTERFACES:
+            forward.append(f"-A FORWARD -i {client_if} -o {TUN_INTERFACE} -j ACCEPT")
+            forward.append(
+                f"-A FORWARD -i {TUN_INTERFACE} -o {client_if} "
+                "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+            )
+        nat = [f"-A POSTROUTING -o {TUN_INTERFACE} -j MASQUERADE"]
         if passthrough:
             for client_if in CLIENT_INTERFACES:
-                self._fw(
-                    [
-                        "iptables",
-                        "-A",
-                        "FORWARD",
-                        "-i",
-                        client_if,
-                        "-o",
-                        self._eth_if,
-                        "-j",
-                        "ACCEPT",
-                    ]
+                forward.append(f"-A FORWARD -i {client_if} -o {self._eth_if} -j ACCEPT")
+                forward.append(
+                    f"-A FORWARD -i {self._eth_if} -o {client_if} "
+                    "-m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
                 )
-                self._fw(
-                    [
-                        "iptables",
-                        "-A",
-                        "FORWARD",
-                        "-i",
-                        self._eth_if,
-                        "-o",
-                        client_if,
-                        "-m",
-                        "conntrack",
-                        "--ctstate",
-                        "RELATED,ESTABLISHED",
-                        "-j",
-                        "ACCEPT",
-                    ]
-                )
+            nat.append(f"-A POSTROUTING -o {self._eth_if} -j MASQUERADE")
+
+        lines = self._filter_table_lines(
+            "iptables", listing, passthrough=passthrough, forward=forward, extra_decls=acct_decl
+        )
+        lines += ["*nat", "-F POSTROUTING", *nat, "COMMIT"]
+        # Clamp TCP MSS so double-encapsulated WireGuard/Tailscale -> OpenVPN never stalls.
+        lines += [
+            "*mangle",
+            "-F FORWARD",
+            "-A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu",
+            "COMMIT",
+        ]
+        self._fw(["iptables-restore", "--noflush"], input_text="\n".join(lines) + "\n")
+
+        # Block IPv6 forwarding from clients (OpenVPN relays are IPv4-only).
+        # Returning icmp6-adm-prohibited makes iOS Happy Eyeballs fall back to
+        # IPv4 over tun0 immediately instead of stalling on IPv6 timeouts.
+        listing6 = self._filter_listing("ip6tables")
+        if listing6 is not None:
+            forward6 = [
+                f"-A FORWARD -i {client_if} -j REJECT --reject-with icmp6-adm-prohibited"
+                for client_if in CLIENT_INTERFACES
+            ]
+            lines6 = self._filter_table_lines(
+                "ip6tables", listing6, passthrough=passthrough, forward=forward6
+            )
             self._fw(
-                [
-                    "iptables",
-                    "-t",
-                    "nat",
-                    "-A",
-                    "POSTROUTING",
-                    "-o",
-                    self._eth_if,
-                    "-j",
-                    "MASQUERADE",
-                ]
+                ["ip6tables-restore", "--noflush"], input_text="\n".join(lines6) + "\n", required=False
             )
 
-    def _apply_filter_chains(self, *, passthrough: bool) -> None:
-        """Swap FREEVPN_IN and FREEVPN_OUT atomically, per address family.
+    def _filter_listing(self, tool: str) -> Optional[Tuple[set, List[str]]]:
+        """``(user chains, "-A ..." rules)`` of ``tool``'s filter table, from one ``-S``.
 
-        One ``iptables-restore --noflush`` commit per tool (re)creates both
-        chains, flushes them, refills them and puts their jumps first in
-        INPUT/OUTPUT, so there is never a moment with an empty chain behind
-        an ACCEPT policy. The jump is only re-inserted (``-D`` then ``-I 1``)
-        inside the same commit when ``-C`` says it already exists.
+        The listing is the verdict on which chains and jumps exist, so the
+        commit only deletes a jump that is there and never stacks a second
+        one. A listing that fails (the xtables lock past its wait, a broken
+        binary) is no verdict: it raises for iptables, so the refresh fails
+        closed, and skips the ip6tables commit (logged).
         """
-        for tool, in_chain, out_chain in (
-            ("iptables", INPUT_CHAIN, TUNNEL_OUT_CHAIN),
-            ("ip6tables", INPUT6_CHAIN, TUNNEL_OUT6_CHAIN),
-        ):
+        res = self._fw([tool, "-S"], required=tool == "iptables")
+        if res is None:
+            return None
+        chains: set = set()
+        rules: List[str] = []
+        for raw in (res.stdout or "").splitlines():
+            parts = raw.split()
+            if len(parts) >= 2 and parts[0] == "-N":
+                chains.add(parts[1])
+            elif parts[:1] == ["-A"]:
+                rules.append(" ".join(parts))
+        return chains, rules
+
+    def _filter_table_lines(
+        self,
+        tool: str,
+        listing: Tuple[set, List[str]],
+        *,
+        passthrough: bool,
+        forward: Optional[List[str]] = None,
+        extra_decls: Sequence[str] = (),
+    ) -> List[str]:
+        """The ``*filter`` section of a ``<tool>-restore --noflush`` commit.
+
+        It (re)creates FREEVPN_IN/FREEVPN_OUT, flushes and refills them and
+        puts their jumps first in INPUT/OUTPUT, so there is never a moment
+        with an empty chain behind an ACCEPT policy. A jump the listing shows
+        is deleted (``-D``, once per copy) before ``-I 1`` in the same commit.
+        With ``forward`` the commit also sets FORWARD's policy to DROP,
+        flushes it and appends those rules.
+        """
+        if tool == "iptables":
+            in_chain, out_chain = INPUT_CHAIN, TUNNEL_OUT_CHAIN
+        else:
+            in_chain, out_chain = INPUT6_CHAIN, TUNNEL_OUT6_CHAIN
+        _chains, rules = listing
+        lines = ["*filter"]
+        if forward is not None:
+            lines.append(":FORWARD DROP [0:0]")
+        lines.extend(extra_decls)
+        lines += [f":{in_chain} - [0:0]", f":{out_chain} - [0:0]"]
+        if forward is not None:
+            lines.append("-F FORWARD")
+        lines += [f"-F {in_chain}", f"-F {out_chain}"]
+        if forward:
+            lines.extend(forward)
+        for parent, chain in (("INPUT", in_chain), ("OUTPUT", out_chain)):
+            lines.extend([f"-D {parent} -j {chain}"] * rules.count(f"-A {parent} -j {chain}"))
+            lines.append(f"-I {parent} 1 -j {chain}")
+        lines.extend(" ".join(rule) for rule in self._input_chain_rules(in_chain))
+        lines.extend(" ".join(rule) for rule in self._output_chain_rules(out_chain, passthrough=passthrough))
+        lines.append("COMMIT")
+        return lines
+
+    def _apply_filter_chains(self, *, passthrough: bool) -> None:
+        """Swap FREEVPN_IN and FREEVPN_OUT atomically, per address family (closed set)."""
+        for tool in ("iptables", "ip6tables"):
             required = tool == "iptables"
-            lines = [
-                "*filter",
-                f":{in_chain} - [0:0]",
-                f":{out_chain} - [0:0]",
-                f"-F {in_chain}",
-                f"-F {out_chain}",
-            ]
-            for parent, chain in (("INPUT", in_chain), ("OUTPUT", out_chain)):
-                # A chain that does not exist yet (a fresh container) has no
-                # jump to find, and iptables-nft answers ``-C`` for it with
-                # exit 2 ("Chain does not exist"), which is not a verdict
-                # either; ``-S`` says 0 (exists) or 1 (no such chain) first.
-                exists = self._fw([tool, "-S", chain], check=False, required=required)
-                present = None
-                if exists is not None and exists.returncode == 0:
-                    present = self._fw([tool, "-C", parent, "-j", chain], check=False, required=required)
-                elif exists is not None and exists.returncode != 1:
-                    detail = (exists.stderr or exists.stdout or "").strip().splitlines()
-                    raise LinuxGatewayError(
-                        f"{tool} -S {chain} exited {exists.returncode}"
-                        + (f": {detail[-1]}" if detail else "")
-                    )
-                if present is not None and present.returncode == 0:
-                    lines.append(f"-D {parent} -j {chain}")
-                elif present is not None and present.returncode != 1:
-                    # ``-C`` answers 1 for "no such rule"; anything else (the
-                    # xtables lock, exit 4; a broken binary) is not a verdict,
-                    # and inserting on top of it would stack a second jump.
-                    detail = (present.stderr or present.stdout or "").strip().splitlines()
-                    raise LinuxGatewayError(
-                        f"{tool} -C {parent} -j {chain} exited {present.returncode}"
-                        + (f": {detail[-1]}" if detail else "")
-                    )
-                lines.append(f"-I {parent} 1 -j {chain}")
-            lines.extend(" ".join(rule) for rule in self._input_chain_rules(in_chain))
-            lines.extend(" ".join(rule) for rule in self._output_chain_rules(out_chain, passthrough=passthrough))
-            lines.append("COMMIT")
+            listing = self._filter_listing(tool)
+            if listing is None:
+                continue
+            lines = self._filter_table_lines(tool, listing, passthrough=passthrough)
             self._fw([f"{tool}-restore", "--noflush"], input_text="\n".join(lines) + "\n", required=required)
 
     def _input_chain_rules(self, chain: str) -> List[List[str]]:
@@ -1644,26 +1609,6 @@ class LinuxVpnGateway:
             specs.append(["-i", client_if, "-o", self._eth_if, "-j", "RETURN"])
             specs.append(["-i", self._eth_if, "-o", client_if, "-j", "RETURN"])
         return specs
-
-    def _ensure_home_acct_chain(self) -> None:
-        """Jump FORWARD -> FREEVPN_HOME_ACCT first; add missing RETURN counters.
-
-        The chain is never flushed, so ``iptables -F FORWARD`` on a firewall
-        refresh only drops the jump (re-inserted here) and byte counters keep
-        counting across refreshes.
-        """
-        self._runner(["iptables", "-N", HOME_ACCT_CHAIN])
-        self._runner(["iptables", "-D", "FORWARD", "-j", HOME_ACCT_CHAIN])
-        self._runner(["iptables", "-I", "FORWARD", "1", "-j", HOME_ACCT_CHAIN])
-        listing = self._runner(["iptables", "-S", HOME_ACCT_CHAIN])
-        existing = {
-            line.strip()
-            for line in (listing.stdout or "").splitlines()
-            if line.strip().startswith(f"-A {HOME_ACCT_CHAIN} ")
-        }
-        for spec in self._home_acct_specs():
-            if " ".join(["-A", HOME_ACCT_CHAIN, *spec]) not in existing:
-                self._runner(["iptables", "-A", HOME_ACCT_CHAIN, *spec])
 
     def _home_acct_bytes(self) -> Tuple[int, int]:
         """(download, upload) bytes forwarded between clients and eth0."""
@@ -2858,8 +2803,14 @@ class LinuxVpnGateway:
         bad_servers: Any = (),
         max_per_provider: Optional[int] = latency.DEFAULT_MAX_PER_PROVIDER,
         force: bool = False,
+        max_wait: Optional[float] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Dict[Tuple[str, int, str], latency.ProbeResult]:
-        """Probe relays (bound to eth0 so tun0 never skews RTT); cached results otherwise."""
+        """Probe relays (bound to eth0 so tun0 never skews RTT); cached results otherwise.
+
+        ``max_wait`` caps the whole call and ``cancel_event`` ends it at once;
+        relays still in flight then rank as unmeasured.
+        """
         if not self._probe_enabled():
             return {}
         return latency.probe_servers(
@@ -2871,6 +2822,8 @@ class LinuxVpnGateway:
             cache=self._latency_cache,
             force=force,
             prober=self._prober,
+            max_wait=max_wait,
+            cancel_event=cancel_event,
         )
 
     def _country_latency(
@@ -3069,6 +3022,17 @@ class LinuxVpnGateway:
         except Exception:
             pass
 
+    def _warm_locations(self, servers: Sequence[Any]) -> None:
+        """Look up uncached relay cities on a background thread (live runner only)."""
+        if self._runner is not _default_runner:
+            return
+        try:
+            vpn_providers.warm_locations(
+                [s for s in servers if isinstance(s, vpn_providers.VpnServer)]
+            )
+        except Exception:
+            pass
+
     @staticmethod
     def _egress_location(info: Optional[geo.GeoInfo]) -> Tuple[str, str]:
         """``(city, region)`` of the verified exit, looked up when the probe had none."""
@@ -3140,6 +3104,26 @@ class LinuxVpnGateway:
         res = self._runner(["ip", "link", "show", TUN_INTERFACE])
         return res.returncode == 0
 
+    def _tun_routed(self) -> bool:
+        """tun0 exists and carries the ``redirect-gateway def1`` routes.
+
+        OpenVPN creates tun0 before it configures it, and until the def1 half
+        routes are in, the gateway's own egress probe still leaves via eth0:
+        probing then is wasted, and would wrongly verify a target that
+        happens to be the home country. Fake runners only model the link.
+        """
+        if not self._is_tun_up():
+            return False
+        if self._runner is not _default_runner:
+            return True
+        res = self._runner(["ip", "-4", "route", "show", "dev", TUN_INTERFACE])
+        if res.returncode != 0:
+            return False
+        return any(
+            line.split()[:1] in (["0.0.0.0/1"], ["default"])
+            for line in (res.stdout or "").splitlines()
+        )
+
     def _tail_log(self, count: int = 10) -> str:
         try:
             lines = [
@@ -3156,20 +3140,46 @@ class LinuxVpnGateway:
         servers: Sequence[vpn_providers.VpnServer],
         max_remotes: int = 4,
     ) -> Tuple[vpn_providers.VpnServer, Dict[str, str], str, List[Tuple[str, int, str]]]:
-        """Pick the first usable server plus same-CA remotes for built-in failover."""
+        """Pick the first usable server plus same-CA remotes for built-in failover.
+
+        Lazy providers (the VPNGate mirror) fetch one profile per relay, so the
+        first ``max_remotes`` candidates are resolved in parallel up front:
+        one round trip instead of one per remote. Anything past them (only
+        reached when some of those failed) still resolves on demand.
+        """
         usable_primary: Optional[vpn_providers.VpnServer] = None
         blocks: Dict[str, str] = {}
         primary_cfg = ""
         remotes: List[Tuple[str, int, str]] = []
+        resolved: Dict[int, vpn_providers.ResolvedConfig] = {}
+        servers = list(servers)
+        if servers:
+            head = servers[0]
+            ahead = [head] + (
+                [s for s in servers[1:] if s.provider == head.provider][: max(0, max_remotes - 1)]
+                if getattr(head, "mergeable", True)
+                else []
+            )
+            try:
+                for outcome in vpn_providers.resolve_configs_parallel(ahead):
+                    resolved[id(outcome.server)] = outcome
+            except Exception:
+                resolved = {}
 
         for srv in servers:
             if usable_primary is not None:
                 if not usable_primary.mergeable or srv.provider != usable_primary.provider:
                     continue
-            try:
-                raw_cfg = srv.resolve_config()
-            except Exception:
-                continue
+            outcome = resolved.get(id(srv))
+            if outcome is not None:
+                if not outcome.ok:
+                    continue
+                raw_cfg = outcome.config
+            else:
+                try:
+                    raw_cfg = srv.resolve_config()
+                except Exception:
+                    continue
             if not raw_cfg or not raw_cfg.strip():
                 continue
             if any(not extract_inline_block(raw_cfg, tag) for tag in REQUIRED_INLINE_BLOCKS):
@@ -3248,7 +3258,7 @@ class LinuxVpnGateway:
         lines.extend(
             [
                 "auth-retry nointeract",
-                "connect-timeout 10",
+                f"connect-timeout {OPENVPN_CONNECT_TIMEOUT}",
                 "connect-retry-max 1",
                 "verb 3",
                 "",
@@ -3387,32 +3397,70 @@ class LinuxVpnGateway:
         """
         return latency.build_provider_batches(ordered, max_attempts=max_attempts, stride=stride)
 
+    def _start_tcp_reachability(
+        self,
+        servers: Sequence[vpn_providers.VpnServer],
+        known: Optional[Dict[Tuple[str, int, str], latency.ProbeResult]] = None,
+    ) -> List[Tuple[vpn_providers.VpnServer, "concurrent.futures.Future[bool]"]]:
+        """Start 1.5s TCP connects to the first unmeasured TCP relays; don't wait.
+
+        connect() runs this alongside its latency probe, so the two passes
+        cost one round trip instead of two. Offline (fake runner) it is a no-op.
+        """
+        if self._runner is not _default_runner:
+            return []
+        measured = known or {}
+        tcp = [
+            s
+            for s in servers
+            if (s.proto or "").lower().startswith("tcp")
+            and latency.server_probe_key(s) not in measured
+        ][:TCP_PROBE_MAX]
+        if not tcp:
+            return []
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(tcp), thread_name_prefix="freevpn-tcp-probe"
+        )
+        try:
+            return [(s, pool.submit(_tcp_reachable, s.ip or s.hostname, int(s.port))) for s in tcp]
+        finally:
+            # Sockets close on their own timeout; nobody has to wait for them.
+            pool.shutdown(wait=False)
+
     def _prioritize_reachable_tcp(
         self,
         servers: Sequence[vpn_providers.VpnServer],
         known: Optional[Dict[Tuple[str, int, str], latency.ProbeResult]] = None,
+        pending: Optional[List[Tuple[vpn_providers.VpnServer, "concurrent.futures.Future[bool]"]]] = None,
     ) -> List[vpn_providers.VpnServer]:
         """Demote TCP relays that refuse a 1.5s connect so OpenVPN never waits on them.
 
-        Relays already covered by a latency probe (``known``) are not re-probed.
+        Relays already covered by a latency probe (``known``) are not re-probed,
+        and one the probe found reachable is never demoted. ``pending`` holds
+        connects started earlier by :meth:`_start_tcp_reachability`; without it
+        they are started (and waited for) here.
         """
         ordered = list(servers)
         if self._runner is not _default_runner:
             return ordered
         measured = known or {}
-        tcp = [
-            s
-            for s in ordered
-            if (s.proto or "").lower().startswith("tcp")
-            and latency.server_probe_key(s) not in measured
-        ][:TCP_PROBE_MAX]
-        if not tcp:
+        if pending is None:
+            pending = self._start_tcp_reachability(ordered, known=measured)
+        if not pending:
             return ordered
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tcp)) as pool:
-            results = list(
-                pool.map(lambda s: _tcp_reachable(s.ip or s.hostname, int(s.port)), tcp)
-            )
-        dead = {id(s) for s, ok in zip(tcp, results) if not ok}
+        dead = set()
+        for srv, future in pending:
+            probe = measured.get(latency.server_probe_key(srv))
+            if probe is not None and probe.reachable is True:
+                continue
+            try:
+                ok = future.result(timeout=TCP_PROBE_TIMEOUT + 1.0)
+            except Exception:
+                ok = False
+            if not ok:
+                dead.add(id(srv))
+        if not dead:
+            return ordered
         return [s for s in ordered if id(s) not in dead] + [s for s in ordered if id(s) in dead]
 
     def _mark_bad(self, relay: str) -> None:
@@ -3484,12 +3532,20 @@ class LinuxVpnGateway:
             self._cancel_wake.wait(min(0.1, left))
         return False
 
-    def _probe_egress(self) -> Optional[geo.GeoInfo]:
+    def _probe_egress(self, *, fallback: bool = True) -> Optional[geo.GeoInfo]:
+        """Current egress, from the egress probe or else the geo lookup.
+
+        ``fallback=False`` (connect()'s polling loop, which retries on its own)
+        skips the geo lookup when an egress probe exists: the default probe
+        already raced its HTTPS sources, and the lookup asks its providers one
+        after another for up to 15 s each.
+        """
         if self._egress_probe is not None:
             try:
                 return self._egress_probe()
             except Exception:
-                pass
+                if not fallback:
+                    return None
         try:
             return self._geo_lookup(use_cache=False)
         except Exception:
@@ -3641,13 +3697,37 @@ class LinuxVpnGateway:
                             self._rotation_providers[target] = list(dep_providers)
                         self._rotation_relays[target] = list(dep_relays)
                 probes = self._latency_cache.snapshot()
+                pending_tcp: Optional[List[Tuple[vpn_providers.VpnServer, Any]]] = None
                 if self._probe_enabled():
                     with self._lock:
                         self._state["status_detail"] = (
                             f"Testing latency for {geo.country_name(target)} providers..."
                         )
-                    # Visited relays are sampled last so the next hop gets measured.
-                    probes.update(self._probe(servers, bad_servers=set(bad) | set(dep_relays)))
+                    # The TCP reachability pass runs alongside the latency
+                    # probe (one round trip, not two), over the relays the
+                    # cached ranking puts first.
+                    pending_tcp = self._start_tcp_reachability(
+                        self._order_candidates(
+                            servers,
+                            bad,
+                            provider_explicit=prov is not None,
+                            probes=probes,
+                            deprioritize_relays=dep_relays,
+                            deprioritize_providers=dep_providers,
+                        ),
+                        known=probes,
+                    )
+                    # Visited relays are sampled last so the next hop gets
+                    # measured. A dead relay costs at most the wait cap, and
+                    # a disconnect ends the probe at once.
+                    probes.update(
+                        self._probe(
+                            servers,
+                            bad_servers=set(bad) | set(dep_relays),
+                            max_wait=CONNECT_PROBE_MAX_WAIT,
+                            cancel_event=self._cancel_wake,
+                        )
+                    )
                     if self._connect_cancelled(gen):
                         return self.status(check_egress=False)
                 ordered = self._order_candidates(
@@ -3661,18 +3741,18 @@ class LinuxVpnGateway:
                 if not _from_rotate and int(index) > 0:
                     start_idx = int(index) % len(ordered)
                     ordered = ordered[start_idx:] + ordered[:start_idx]
-                ordered = self._prioritize_reachable_tcp(ordered, known=probes)
+                ordered = self._prioritize_reachable_tcp(ordered, known=probes, pending=pending_tcp)
                 # Every provider in the country gets a turn before giving up.
                 max_attempts = max(4, len({s.provider for s in ordered}))
                 candidate_batches = self._candidate_batches(ordered, max_attempts=max_attempts)
 
-            # Name each first-choice relay's city up front so the connecting
-            # screen can say where it is dialing (cached, else one short batch).
-            self._enrich_locations(
-                [batch[0] for batch in candidate_batches if batch], network=True
-            )
-            if self._connect_cancelled(gen):
-                return self.status(check_egress=False)
+            # Name each first-choice relay's city so the connecting screen can
+            # say where it is dialing. Only the cache is read here: a lookup
+            # never delays the dial. Uncached relays are looked up in the
+            # background and named on a later attempt or connect.
+            first_choices = [batch[0] for batch in candidate_batches if batch]
+            self._enrich_locations(first_choices, network=False)
+            self._warm_locations(first_choices)
 
             per_attempt_timeout = (
                 max(5.0, float(timeout))
@@ -3690,6 +3770,8 @@ class LinuxVpnGateway:
                     last_error = str(exc)
                     continue
 
+                # A background warm-up may have named this relay by now.
+                self._enrich_locations([primary], network=False)
                 probe = probes.get(latency.server_probe_key(primary))
                 measured_rtt: Optional[int] = (
                     int(probe.latency_ms)
@@ -3753,16 +3835,16 @@ class LinuxVpnGateway:
                     elif not self._openvpn_alive(pid):
                         break
                     if not tun_up:
-                        link = self._runner(["ip", "link", "show", TUN_INTERFACE])
-                        if link.returncode == 0:
-                            tun_up = True
+                        tun_up = self._tun_routed()
                     if tun_up:
-                        info = self._probe_egress()
+                        # Each pass already retries, so a failed probe is not
+                        # followed by the slow sequential geo fallback.
+                        info = self._probe_egress(fallback=False)
                         if info is not None:
                             egress_info = info
                             if info.country_code.upper() == target:
                                 break
-                    if not self._wait_unless_cancelled(0.5, gen):
+                    if not self._wait_unless_cancelled(TUN_POLL_INTERVAL, gen):
                         break
                 if self._connect_cancelled(gen):
                     return self._abort_connect()
