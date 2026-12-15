@@ -1752,6 +1752,23 @@ def _cmd_vpn_start(args: argparse.Namespace) -> int:
     return _report_vpn(result)
 
 
+def _vpn_stop_status(backend: Any) -> Optional[Dict[str, Any]]:
+    """``vpn status --no-egress --json`` as the stop left it, or ``None``.
+
+    Embedded in ``vpn stop --json`` so a client does not have to start a
+    second interpreter just to read the state the stop already knows.
+    """
+    try:
+        data = backend.status(check_egress=False)
+        if not isinstance(data, dict):
+            return None
+        payload = _vpn_status_payload(data, "US", ok=True)
+        json.dumps(payload)
+    except Exception:
+        return None
+    return payload
+
+
 def _cmd_vpn_stop(args: argparse.Namespace) -> int:
     json_mode = bool(getattr(args, "json", False))
     if not _require_macos("vpn stop", json_mode=json_mode):
@@ -1762,33 +1779,37 @@ def _cmd_vpn_stop(args: argparse.Namespace) -> int:
     except VpnBackendError as exc:
         if json_mode:
             state = backend.read_state()
-            _print_json(
-                {
-                    "ok": False,
-                    "stopped": False,
-                    "was_running": False,
-                    "firewall": bool(state.get("firewall", False)),
-                    "stop_reason": str(state.get("stop_reason") or ""),
-                    "stopped_at": state.get("stopped_at"),
-                    "error": str(exc),
-                }
-            )
+            payload: Dict[str, Any] = {
+                "ok": False,
+                "stopped": False,
+                "was_running": False,
+                "firewall": bool(state.get("firewall", False)),
+                "stop_reason": str(state.get("stop_reason") or ""),
+                "stopped_at": state.get("stopped_at"),
+                "error": str(exc),
+            }
+            status = _vpn_stop_status(backend)
+            if status is not None:
+                payload["status"] = status
+            _print_json(payload)
         else:
             print(f"Could not stop the tunnel: {exc}", file=sys.stderr)
         return 1
     if json_mode:
         state = backend.read_state()
-        _print_json(
-            {
-                "ok": True,
-                "stopped": True,
-                "was_running": bool(was_running),
-                "firewall": bool(state.get("firewall", False)),
-                "stop_reason": str(state.get("stop_reason") or ""),
-                "stopped_at": state.get("stopped_at"),
-                "error": None,
-            }
-        )
+        payload = {
+            "ok": True,
+            "stopped": True,
+            "was_running": bool(was_running),
+            "firewall": bool(state.get("firewall", False)),
+            "stop_reason": str(state.get("stop_reason") or ""),
+            "stopped_at": state.get("stopped_at"),
+            "error": None,
+        }
+        status = _vpn_stop_status(backend)
+        if status is not None:
+            payload["status"] = status
+        _print_json(payload)
         return 0
     print("Tunnel stopped." if was_running else "Tunnel was not running.")
     return 0

@@ -51,8 +51,9 @@ public final class VPNStore: ObservableObject {
         didSet { defaults.set(oneClickPromptDismissed, forKey: Self.oneClickPromptDismissedKey) }
     }
     /// Set by Cancel while connecting. The start command is never killed
-    /// mid-flight (that could leave the tunnel half-up); instead the connect
-    /// is undone the moment it finishes.
+    /// mid-flight (that could leave the tunnel half-up); a `vpn stop` sent at
+    /// once asks it to give up at its next check, and whatever it leaves is
+    /// undone the moment it returns.
     @Published public private(set) var cancelRequested: Bool = false
     /// When the current connect / switch / rotate began. Nil when settled.
     @Published public private(set) var transitionStartedAt: Date? = nil
@@ -86,6 +87,8 @@ public final class VPNStore: ObservableObject {
     private var statusPollTask: Task<Void, Never>?
     private var copyResetTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
+    /// The `vpn stop` Cancel sent while the start was still running.
+    private var cancelStopTask: Task<VPNStopResponse?, Never>?
     private var serversCacheProviderKey: [String: String] = [:]
     private var settingsObserver: AnyCancellable?
     private var networkMonitor: NetworkMonitor?
@@ -593,6 +596,14 @@ public final class VPNStore: ObservableObject {
         guard phase == .connecting else { return }
         cancelRequested = true
         cancelAutoReconnect()
+        // The stop leaves a request the running start checks between relay
+        // probes, pid and egress waits, so the user is not left waiting out
+        // the whole connect. It cannot overtake the start: it waits for the
+        // start's lock before it stops anything.
+        guard cancelStopTask == nil else { return }
+        cancelStopTask = Task { [cli] in
+            try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+        }
     }
 
     private func performConnect(
@@ -671,13 +682,25 @@ public final class VPNStore: ObservableObject {
             transitionIntent = .disconnect
             connectingTargetLocation = ""
             lastError = nil
+            // The stop Cancel already sent has to finish first, or the status
+            // read below could still show the tunnel it is taking down.
+            _ = await cancelStopTask?.value
+            cancelStopTask = nil
             // Unknown (the CLI crashed after launching OpenVPN) counts as up.
+            // A start that came back up raced the early stop (it had not
+            // reached its lock yet), so it is stopped once more.
             if response?.running != false {
                 phase = .disconnecting
-                _ = try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+                let stopResponse = try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
                 trafficMeter.reset()
+                if let embedded = stopResponse?.status {
+                    applyStatus(embedded)
+                } else {
+                    await refreshStatus(checkEgress: false)
+                }
+            } else {
+                await refreshStatus(checkEgress: false)
             }
-            await refreshStatus(checkEgress: false)
             transitionIntent = .poll
             return
         }
@@ -709,9 +732,19 @@ public final class VPNStore: ObservableObject {
             }
             trafficMeter.reset()
             speedTestResult = nil
-            await refreshStatus(checkEgress: false)
+            await applyStopStatus(response)
         } catch {
             fail(error)
+            await refreshStatus(checkEgress: false)
+        }
+    }
+
+    /// The status a stop embedded, or one more `vpn status` call for an
+    /// older CLI that does not embed it.
+    private func applyStopStatus(_ response: VPNStopResponse?) async {
+        if let embedded = response?.status {
+            applyStatus(embedded)
+        } else {
             await refreshStatus(checkEgress: false)
         }
     }
@@ -942,8 +975,12 @@ public final class VPNStore: ObservableObject {
         cancelAutoReconnect()
         transitionIntent = .disconnect
         lastError = nil
+        var stopResponse: VPNStopResponse?
         do {
+            // The stop asks the hung start to give up and then takes the
+            // tunnel down, instead of queueing behind the whole start.
             let response = try await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+            stopResponse = response
             if !response.ok, let err = response.error {
                 lastError = UserFacingError.describe(message: err)
             }
@@ -953,7 +990,7 @@ public final class VPNStore: ObservableObject {
             fail(error)
         }
         trafficMeter.reset()
-        await refreshStatus(checkEgress: false)
+        await applyStopStatus(stopResponse)
         transitionIntent = .poll
     }
 

@@ -178,6 +178,26 @@ final class ModelsDecodingTests: XCTestCase {
         XCTAssertTrue(stop.wasRunning)
         XCTAssertFalse(stop.firewall)
         try DecodeChecker.validate(kind: .stop, data: stopJSON)
+        XCTAssertNil(stop.status, "an older CLI embeds no status")
+
+        let embeddedJSON = Data("""
+        {"ok": true, "stopped": true, "was_running": true, "firewall": false, "stop_reason": "stopped",
+         "stopped_at": 1700000000.5, "error": null,
+         "status": {"ok": true, "running": false, "pid": null, "country": "US", "egress": "DOWN",
+                    "stop_reason": "stopped", "helper_installed": true}}
+        """.utf8)
+        let embedded = try JSONDecoder().decode(VPNStopResponse.self, from: embeddedJSON)
+        XCTAssertTrue(embedded.ok)
+        XCTAssertEqual(embedded.status?.running, false)
+        XCTAssertEqual(embedded.status?.helperInstalled, true)
+
+        // A status the app cannot read never fails the stop itself.
+        let malformedJSON = Data("""
+        {"ok": true, "stopped": true, "was_running": true, "firewall": false, "error": null, "status": "nope"}
+        """.utf8)
+        let malformed = try JSONDecoder().decode(VPNStopResponse.self, from: malformedJSON)
+        XCTAssertTrue(malformed.stopped)
+        XCTAssertNil(malformed.status)
 
         let speedJSON = Data("""
         {"ok": true, "download_mbps": 74.2, "latency_ms": 29.8, "ip": "198.51.100.42", "country_code": "US", "error": null}

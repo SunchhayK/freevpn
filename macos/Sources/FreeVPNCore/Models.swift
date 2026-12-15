@@ -703,23 +703,29 @@ public struct VPNStopResponse: Codable, Sendable, Equatable {
     public let wasRunning: Bool
     public let firewall: Bool
     public let error: String?
+    /// `vpn status --no-egress --json` as the stop left it. Newer CLIs embed
+    /// it so the app does not start a second process to read it; nil from an
+    /// older CLI, or when it did not decode.
+    public let status: VPNStatusResponse?
 
     public init(
         ok: Bool,
         stopped: Bool,
         wasRunning: Bool,
         firewall: Bool,
-        error: String? = nil
+        error: String? = nil,
+        status: VPNStatusResponse? = nil
     ) {
         self.ok = ok
         self.stopped = stopped
         self.wasRunning = wasRunning
         self.firewall = firewall
         self.error = error
+        self.status = status
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ok, stopped, firewall, error
+        case ok, stopped, firewall, error, status
         case wasRunning = "was_running"
     }
 
@@ -730,6 +736,9 @@ public struct VPNStopResponse: Codable, Sendable, Equatable {
         wasRunning = try container.decodeIfPresent(Bool.self, forKey: .wasRunning) ?? false
         firewall = try container.decodeIfPresent(Bool.self, forKey: .firewall) ?? false
         error = try container.decodeIfPresent(String.self, forKey: .error)
+        // Optional extra: a status the app cannot read must not turn a
+        // successful stop into a decoding failure.
+        status = (try? container.decodeIfPresent(VPNStatusResponse.self, forKey: .status)) ?? nil
     }
 }
 

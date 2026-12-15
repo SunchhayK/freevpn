@@ -46,6 +46,10 @@ __all__ = [
     "run_killswitch_install",
     "run_killswitch_remove",
     "run_dns_set",
+    "supports_stop_dns",
+    "unsupported_option",
+    "STOP_DNS_FEATURE",
+    "STOP_DNS_RESTORED",
 ]
 
 HELPER_PATH = "/usr/local/libexec/us-proxy-helper"
@@ -56,6 +60,13 @@ LAUNCHD_LABEL = "com.usproxy.vpn"
 SUDO = "/usr/bin/sudo"
 VISUDO = "/usr/sbin/visudo"
 OSASCRIPT = "/usr/bin/osascript"
+#: Written into the rendered helper so the unprivileged side can tell, by
+#: reading the installed file, whether ``stop`` accepts ``--dns-service``.
+#: The version string is unchanged, so an older helper with the same version
+#: is still used; it just restores DNS in a second call.
+STOP_DNS_FEATURE = "us-proxy-helper-feature:stop-dns"
+#: Line ``stop`` prints once it has put the resolvers back.
+STOP_DNS_RESTORED = "dns-restored"
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
 
@@ -135,6 +146,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 HELPER_VERSION = {HELPER_VERSION!r}
+HELPER_FEATURES = ({STOP_DNS_FEATURE!r},)
+STOP_DNS_RESTORED = {STOP_DNS_RESTORED!r}
 RUNTIME_DIR = Path({RUNTIME_DIR!r})
 LAUNCHD_LABEL = "com.usproxy.vpn"
 
@@ -382,8 +395,13 @@ def _cmd_version(_args: argparse.Namespace) -> int:
 
 
 def _bootout_legacy_launchd(uid: int) -> None:
-    _run([LAUNCHCTL, "bootout", f"system/{{LAUNCHD_LABEL}}"])
-    _run([LAUNCHCTL, "bootout", f"gui/{{int(uid)}}/{{LAUNCHD_LABEL}}"])
+    # A bootout of a job that is not loaded returns at once; the short timeout
+    # only bounds a wedged launchd, so a stop never hangs on it.
+    for target in (f"system/{{LAUNCHD_LABEL}}", f"gui/{{int(uid)}}/{{LAUNCHD_LABEL}}"):
+        try:
+            _run([LAUNCHCTL, "bootout", target], timeout=3.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _read_pid_file(pid_file: Path) -> Optional[int]:
@@ -409,13 +427,21 @@ def _stop_verified_pid(pid: int) -> None:
     if "openvpn" not in comm.lower():
         _fail(f"Refusing to kill non-OpenVPN pid {{pid}} ({{comm}})")
     _run([KILL, "-TERM", str(int(pid))])
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
+    if _wait_gone(pid, 1.5):
+        return
+    _run([KILL, "-9", str(int(pid))])
+    # Return only once the pid is gone, so the caller's own wait ends at once.
+    _wait_gone(pid, 0.3)
+
+
+def _wait_gone(pid: int, timeout: float, interval: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
         if _run([KILL, "-0", str(int(pid))]).returncode != 0:
-            return
-        time.sleep(0.1)
-    if _run([KILL, "-0", str(int(pid))]).returncode == 0:
-        _run([KILL, "-9", str(int(pid))])
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(interval)
 
 
 def _tail_lines(path: Path, count: int = 10) -> str:
@@ -599,6 +625,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
 def _cmd_stop(args: argparse.Namespace) -> int:
     state_dir, pw = _validate_state_dir(args.state_dir, args.user)
+    # Malformed resolver addresses are refused before anything is stopped.
+    if getattr(args, "dns_service", None) is not None:
+        _dns_servers(getattr(args, "dns_server", None) or [])
     _bootout_legacy_launchd(pw.pw_uid)
 
     target_pid = (
@@ -611,6 +640,18 @@ def _cmd_stop(args: argparse.Namespace) -> int:
 
     if args.remove_firewall:
         _remove_firewall(state_dir)
+
+    # The resolvers go back after the rules are off (a resolver the anchor
+    # still blocked would be unreachable) and before the one flush below, so
+    # a disconnect needs a single helper run.  A failed restore is reported
+    # but never fails the stop: the tunnel is already down by now.
+    dns_service = getattr(args, "dns_service", None)
+    if dns_service is not None:
+        error = _set_dns(dns_service, _dns_servers(getattr(args, "dns_server", None) or []))
+        if error:
+            print(error, file=sys.stderr)
+        else:
+            print(STOP_DNS_RESTORED)
 
     for runtime_file in (
         RUNTIME_DIR / "profile.ovpn",
@@ -676,10 +717,22 @@ def _cmd_killswitch_remove(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_dns_set(args: argparse.Namespace) -> int:
+def _dns_servers(raw_servers: Sequence[str]) -> List[str]:
+    servers: List[str] = []
+    for raw_srv in raw_servers:
+        try:
+            addr = ipaddress.ip_address(str(raw_srv).strip())
+        except ValueError:
+            _fail(f"Invalid DNS server address: {{raw_srv!r}}")
+        servers.append(str(addr))
+    return servers
+
+
+def _set_dns(service: str, servers: Sequence[str]) -> str:
+    """Point a known network service at ``servers``; '' on success, else the error."""
     listed = _run([NETWORKSETUP, "-listallnetworkservices"])
     if listed.returncode != 0:
-        _fail((listed.stderr or listed.stdout or "networksetup failed").strip())
+        return (listed.stderr or listed.stdout or "networksetup failed").strip()
     services = set()
     for idx, raw in enumerate((listed.stdout or "").splitlines()):
         if idx == 0 and raw.lower().startswith("an asterisk"):
@@ -690,20 +743,20 @@ def _cmd_dns_set(args: argparse.Namespace) -> int:
         if cleaned.startswith("*"):
             cleaned = cleaned[1:].strip()
         services.add(cleaned)
-    if args.service not in services:
-        _fail(f"Unknown network service: {{args.service!r}}")
+    if service not in services:
+        return f"Unknown network service: {{service!r}}"
 
-    servers: List[str] = []
-    for raw_srv in args.server:
-        try:
-            addr = ipaddress.ip_address(str(raw_srv).strip())
-        except ValueError:
-            _fail(f"Invalid DNS server address: {{raw_srv!r}}")
-        servers.append(str(addr))
-
-    res = _run([NETWORKSETUP, "-setdnsservers", args.service] + (servers or ["Empty"]))
+    res = _run([NETWORKSETUP, "-setdnsservers", service] + (list(servers) or ["Empty"]))
     if res.returncode != 0:
-        _fail((res.stderr or res.stdout or "networksetup -setdnsservers failed").strip())
+        return (res.stderr or res.stdout or "networksetup -setdnsservers failed").strip()
+    return ""
+
+
+def _cmd_dns_set(args: argparse.Namespace) -> int:
+    servers = _dns_servers(args.server)
+    error = _set_dns(args.service, servers)
+    if error:
+        _fail(error)
     _flush_dns()
     return 0
 
@@ -726,6 +779,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_stop.add_argument("--user", required=True)
     p_stop.add_argument("--pid", type=int, default=None)
     p_stop.add_argument("--remove-firewall", action="store_true")
+    p_stop.add_argument("--dns-service", default=None)
+    p_stop.add_argument("--dns-server", action="append", default=[])
     p_stop.set_defaults(func=_cmd_stop)
 
     p_ks_in = sub.add_parser("killswitch-install")
@@ -1011,15 +1066,52 @@ def run_stop(
     *,
     pid: Optional[int] = None,
     remove_firewall: bool = False,
+    dns_service: Optional[str] = None,
+    dns_servers: Sequence[str] = (),
     runner: Callable[..., Any] = subprocess.run,
     timeout: float = 15.0,
 ) -> str:
+    """Stop OpenVPN through the helper; returns its stdout.
+
+    With ``dns_service`` the same run also points that service back at
+    ``dns_servers`` (``[]`` clears it to DHCP) and prints
+    :data:`STOP_DNS_RESTORED` once it did.  Only a helper whose installed file
+    carries :data:`STOP_DNS_FEATURE` understands the option
+    (:func:`supports_stop_dns`); an older one fails it as an unrecognized
+    argument before doing anything (:func:`unsupported_option`).
+    """
     cmd = ["stop", "--state-dir", str(state_dir), "--user", username]
     if pid is not None and int(pid) > 0:
         cmd.extend(["--pid", str(int(pid))])
     if remove_firewall:
         cmd.append("--remove-firewall")
+    if dns_service is not None:
+        cmd.extend(["--dns-service", str(dns_service)])
+        for server in dns_servers:
+            cmd.extend(["--dns-server", str(server)])
     return _run_helper(cmd, runner=runner, timeout=timeout)
+
+
+def supports_stop_dns(helper_path: str | Path = HELPER_PATH) -> bool:
+    """True when the installed helper's ``stop`` can restore DNS in the same run.
+
+    The helper file is world-readable (0755), so this is a read, not a sudo
+    call.  Anything unreadable counts as an older helper.
+    """
+    try:
+        with open(str(helper_path), "r", encoding="utf-8", errors="replace") as handle:
+            return STOP_DNS_FEATURE in handle.read(256 * 1024)
+    except OSError:
+        return False
+
+
+def unsupported_option(error: BaseException) -> bool:
+    """True for argparse's refusal of an option an older helper does not know.
+
+    argparse rejects the command line before the helper does anything, so a
+    caller can safely retry without the option.
+    """
+    return "unrecognized arguments" in str(error)
 
 
 def run_killswitch_install(
