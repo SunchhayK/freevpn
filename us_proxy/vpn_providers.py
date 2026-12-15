@@ -7,9 +7,13 @@ Providers:
 * ``coopvpn`` — CoopVPN LEAP v5 public anonymous cert-only OpenVPN API.
 * ``vpnbook`` — VPNBook free OpenVPN page (public rotating ``vpnbook`` login).
 
-Standard library only.  All provider fetches run in parallel via
-:class:`concurrent.futures.ThreadPoolExecutor` with per-provider disk caches
-under ``~/.us-proxy/cache/`` and fault isolation returning ``(results, provider_errors)``.
+Standard library only.  All provider fetches run in parallel with
+per-provider disk caches under ``~/.us-proxy/cache/`` and fault isolation
+returning ``(results, provider_errors)``.  A country lookup across every
+provider returns once one provider has answered and the rest had a short
+grace window (:data:`DEFAULT_STRAGGLER_GRACE`), so one slow provider never
+stalls a connect.  :func:`resolve_configs_parallel` resolves lazy profiles
+concurrently.
 """
 
 from __future__ import annotations
@@ -20,7 +24,9 @@ import http.client
 import ipaddress
 import json
 import os
+import queue
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -62,6 +68,9 @@ __all__ = [
     "list_providers",
     "fetch_all_servers",
     "list_all_countries",
+    "DEFAULT_STRAGGLER_GRACE",
+    "ResolvedConfig",
+    "resolve_configs_parallel",
     "enrich_locations",
     "warm_locations",
     "country_cities",
@@ -75,6 +84,13 @@ VPNGATE_CACHE_TTL = 300.0  # 5 minutes
 MIRROR_CACHE_TTL = 1800.0  # 30 minutes
 METADATA_CACHE_TTL = 1800.0  # 30 minutes
 CREDS_CACHE_TTL = 86400.0  # 24 hours
+
+#: Seconds the remaining providers get, once one provider has returned relays,
+#: before :func:`fetch_all_servers` returns without them.  The stragglers keep
+#: running in the background and refresh their disk caches for the next call.
+DEFAULT_STRAGGLER_GRACE = 2.5
+#: Default concurrency for :func:`resolve_configs_parallel`.
+RESOLVE_MAX_WORKERS = 6
 
 RISEUP_EIP_URL = "https://api.black.riseup.net/3/config/eip-service.json"
 RISEUP_CERT_URL = "https://api.black.riseup.net/3/cert"
@@ -229,6 +245,25 @@ def _write_disk_cache(path: Path, text: str, mode: Optional[int] = None) -> None
             pass
 
 
+def _read_cached_creds(path: Path) -> Optional[Tuple[str, str, str]]:
+    """``(ca, cert, key)`` from a fresh LEAP credentials cache, else ``None``."""
+    fresh, _ = _read_disk_cache(path, CREDS_CACHE_TTL)
+    if fresh is None:
+        return None
+    try:
+        cached = json.loads(fresh)
+    except ValueError:
+        return None
+    if not isinstance(cached, dict):
+        return None
+    ca = str(cached.get("ca") or "").strip()
+    cert = str(cached.get("cert") or "").strip()
+    key = str(cached.get("key") or "").strip()
+    if ca and cert and key:
+        return ca, cert, key
+    return None
+
+
 def _build_leap_ovpn(
     ip: str,
     port: int,
@@ -377,6 +412,9 @@ class VpnProvider:
         self.circuit = provider_cache.CircuitBreaker(threshold=3, cooldown=60.0)
         #: How the last list fetch was served (cache/network/stale/offline...).
         self.last_fetch: Optional[provider_cache.CachedFetch] = None
+        #: Single-flight guard so parallel resolves share one credential fetch.
+        self._creds_lock = threading.Lock()
+        self._creds_flight: Optional[concurrent.futures.Future] = None
 
     def health(self) -> Dict[str, Any]:
         """Circuit-breaker state and how the last list fetch was served."""
@@ -459,6 +497,50 @@ class VpnProvider:
         if self._fetcher is _default_fetch:
             return _default_fetch(url, timeout, max_bytes=max_bytes)
         return self._fetcher(url, timeout)
+
+    def _fetch_many(self, urls: Sequence[str], timeout: float, max_bytes: int) -> List[str]:
+        """Uncached GETs of ``urls`` in parallel, results in input order.
+
+        The first failure in input order is raised once every fetch is done.
+        """
+        if len(urls) <= 1:
+            return [self._fetch_limited(u, timeout, max_bytes) for u in urls]
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(urls), thread_name_prefix=f"us-proxy-{self.id}-fetch"
+        ) as pool:
+            futures = [pool.submit(self._fetch_limited, u, timeout, max_bytes) for u in urls]
+        return [f.result() for f in futures]
+
+    def _single_flight_creds(
+        self, fetch: Callable[[], Tuple[str, str, str]]
+    ) -> Tuple[str, str, str]:
+        """Run ``fetch`` once for every caller that arrives while it is in flight.
+
+        Resolving several relays of one provider in parallel would otherwise
+        mint one client certificate per relay.  Followers get the leader's
+        result, or its exception.
+        """
+        lock = getattr(self, "_creds_lock", None)
+        if lock is None:  # a subclass that skipped VpnProvider.__init__
+            return fetch()
+        with lock:
+            running = getattr(self, "_creds_flight", None)
+            if running is None:
+                flight: concurrent.futures.Future = concurrent.futures.Future()
+                self._creds_flight = flight
+        if running is not None:
+            return running.result()
+        try:
+            value = fetch()
+        except BaseException as exc:
+            flight.set_exception(exc)
+            raise
+        else:
+            flight.set_result(value)
+            return value
+        finally:
+            with lock:
+                self._creds_flight = None
 
 
 class VpnGateProvider(VpnProvider):
@@ -825,20 +907,25 @@ class RiseupProvider(VpnProvider):
     ) -> Tuple[str, str, str]:
         creds_path = self.cache_dir / "riseup_creds.json"
         if use_cache:
-            fresh, _ = _read_disk_cache(creds_path, CREDS_CACHE_TTL)
-            if fresh is not None:
-                try:
-                    cached = json.loads(fresh)
-                    ca = str(cached.get("ca") or "").strip()
-                    cert = str(cached.get("cert") or "").strip()
-                    key = str(cached.get("key") or "").strip()
-                    if ca and cert and key:
-                        return ca, cert, key
-                except ValueError:
-                    pass
+            cached = _read_cached_creds(creds_path)
+            if cached is not None:
+                return cached
+        return self._single_flight_creds(
+            lambda: self._fetch_creds(creds_path, timeout, use_cache)
+        )
 
-        cert_bundle = self._fetch_limited(RISEUP_CERT_URL, timeout, netio.MAX_OVPN_BYTES)
-        ca_bundle = self._fetch_limited(RISEUP_CA_URL, timeout, netio.MAX_OVPN_BYTES)
+    def _fetch_creds(
+        self, creds_path: Path, timeout: float, use_cache: bool
+    ) -> Tuple[str, str, str]:
+        if use_cache:
+            # A leader that finished just before this flight may have written them.
+            cached = _read_cached_creds(creds_path)
+            if cached is not None:
+                return cached
+        # Cert and CA live on different hosts: fetch both at once.
+        cert_bundle, ca_bundle = self._fetch_many(
+            (RISEUP_CERT_URL, RISEUP_CA_URL), timeout, netio.MAX_OVPN_BYTES
+        )
         key_pem = _extract_pem_block(cert_bundle, r"[A-Z0-9 ]*PRIVATE KEY")
         cert_pem = _extract_pem_block(cert_bundle, r"CERTIFICATE")
         ca_pem = _extract_pem_block(ca_bundle, r"CERTIFICATE")
@@ -906,22 +993,30 @@ class CoopVpnProvider(VpnProvider):
             if not isinstance(data, list):
                 raise VpnProviderError("CoopVPN returned invalid /api/5/gateways payload")
 
-        svc_text = self._fetch_text_cached(
-            COOPVPN_SERVICE_URL,
-            "coopvpn_service.json",
-            METADATA_CACHE_TTL,
-            timeout,
-            use_cache,
-            validate=_validate_service,
-        )
-        gw_text = self._fetch_text_cached(
-            COOPVPN_GATEWAYS_URL,
-            "coopvpn_gateways.json",
-            METADATA_CACHE_TTL,
-            timeout,
-            use_cache,
-            validate=_validate_gateways,
-        )
+        # The two documents are independent: fetch them side by side.
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=2, thread_name_prefix="us-proxy-coopvpn"
+        ) as pool:
+            svc_future = pool.submit(
+                self._fetch_text_cached,
+                COOPVPN_SERVICE_URL,
+                "coopvpn_service.json",
+                METADATA_CACHE_TTL,
+                timeout,
+                use_cache,
+                validate=_validate_service,
+            )
+            gw_future = pool.submit(
+                self._fetch_text_cached,
+                COOPVPN_GATEWAYS_URL,
+                "coopvpn_gateways.json",
+                METADATA_CACHE_TTL,
+                timeout,
+                use_cache,
+                validate=_validate_gateways,
+            )
+        svc_text = svc_future.result()
+        gw_text = gw_future.result()
         svc = json.loads(svc_text)
         gateways = json.loads(gw_text)
         locations = svc.get("locations") if isinstance(svc.get("locations"), dict) else {}
@@ -1049,18 +1144,21 @@ class CoopVpnProvider(VpnProvider):
     ) -> Tuple[str, str, str]:
         creds_path = self.cache_dir / "coopvpn_creds.json"
         if use_cache:
-            fresh, _ = _read_disk_cache(creds_path, CREDS_CACHE_TTL)
-            if fresh is not None:
-                try:
-                    cached = json.loads(fresh)
-                    ca = str(cached.get("ca") or "").strip()
-                    cert = str(cached.get("cert") or "").strip()
-                    key = str(cached.get("key") or "").strip()
-                    if ca and cert and key:
-                        return ca, cert, key
-                except ValueError:
-                    pass
+            cached = _read_cached_creds(creds_path)
+            if cached is not None:
+                return cached
+        return self._single_flight_creds(
+            lambda: self._fetch_creds(creds_path, timeout, use_cache)
+        )
 
+    def _fetch_creds(
+        self, creds_path: Path, timeout: float, use_cache: bool
+    ) -> Tuple[str, str, str]:
+        if use_cache:
+            cached = _read_cached_creds(creds_path)
+            if cached is not None:
+                return cached
+        # One endpoint returns key, cert and CA together.
         bundle = self._fetch_limited(COOPVPN_CERT_URL, timeout, netio.MAX_OVPN_BYTES)
         ca_pem = _extract_inline_tag(bundle, "ca") or _extract_pem_block(
             bundle, r"CERTIFICATE"
@@ -1568,16 +1666,46 @@ def list_providers(
         return list(pool.map(_probe, provs))
 
 
+def _straggler_grace(
+    grace: Optional[float],
+    *,
+    providers: int,
+    country: Optional[str],
+    use_cache: bool,
+) -> Optional[float]:
+    """Resolve ``fetch_all_servers``' grace window; ``None`` waits for every provider."""
+    if providers <= 1:
+        return None
+    if grace is None:
+        # Only the connect path (one country, caches on) skips stragglers by
+        # default: a full listing must stay complete.
+        return DEFAULT_STRAGGLER_GRACE if (country and use_cache) else None
+    value = float(grace)
+    if value != value or value == float("inf"):  # NaN or inf: wait for all
+        return None
+    return max(0.0, value)
+
+
 def fetch_all_servers(
     country: Optional[str] = None,
     provider: Optional[str] = None,
     limit: Optional[int] = None,
     timeout: float = DEFAULT_TIMEOUT,
     use_cache: bool = True,
+    straggler_grace: Optional[float] = None,
 ) -> Tuple[List[VpnServer], Dict[str, str]]:
     """Fetch servers across one or all providers in parallel with fault isolation.
 
     Returns ``(servers, provider_errors)``.
+
+    ``straggler_grace`` bounds how long slow providers can hold up the answer:
+    once one provider has returned relays, the others get that many more
+    seconds and are then left behind.  They keep running on daemon threads
+    and refresh their disk caches, so the next call usually has them.  The
+    default (``None``) applies :data:`DEFAULT_STRAGGLER_GRACE` when several
+    providers are asked for one ``country`` with ``use_cache`` on, and waits
+    for every provider otherwise.  ``math.inf`` always waits for all of them.
+    A provider left behind appears in neither result.
     """
     wanted = (
         geo.normalize_country(country)
@@ -1587,6 +1715,9 @@ def fetch_all_servers(
     provs = _selected_providers(provider)
     buckets: Dict[str, List[VpnServer]] = {}
     errors: Dict[str, str] = {}
+    grace = _straggler_grace(
+        straggler_grace, providers=len(provs), country=wanted, use_cache=use_cache
+    )
 
     def _run(prov: VpnProvider) -> Tuple[str, List[VpnServer], Optional[str]]:
         try:
@@ -1597,12 +1728,52 @@ def fetch_all_servers(
         except Exception as exc:
             return prov.id, [], str(exc)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(provs))) as pool:
-        for pid, rows, err in pool.map(_run, provs):
-            if err is not None:
-                errors[pid] = err
-            else:
-                buckets[pid] = rows
+    def _record(pid: str, rows: List[VpnServer], err: Optional[str]) -> None:
+        if err is not None:
+            errors[pid] = err
+        else:
+            buckets[pid] = rows
+
+    if len(provs) == 1:
+        _record(*_run(provs[0]))
+    else:
+        # Daemon threads rather than an executor: a straggler left behind must
+        # not hold up the caller, nor interpreter exit in a short-lived CLI.
+        done: "queue.Queue[Tuple[str, List[VpnServer], Optional[str]]]" = queue.Queue()
+
+        def _worker(prov: VpnProvider) -> None:
+            outcome: Tuple[str, List[VpnServer], Optional[str]] = (
+                prov.id, [], "provider fetch did not finish"
+            )
+            try:
+                outcome = _run(prov)
+            finally:
+                done.put(outcome)
+
+        for prov in provs:
+            threading.Thread(
+                target=_worker,
+                args=(prov,),
+                name=f"us-proxy-provider-{prov.id}",
+                daemon=True,
+            ).start()
+
+        pending = len(provs)
+        cutoff: Optional[float] = None
+        while pending:
+            wait: Optional[float] = None
+            if cutoff is not None:
+                wait = cutoff - time.monotonic()
+                if wait <= 0:
+                    break
+            try:
+                pid, rows, err = done.get(timeout=wait)
+            except queue.Empty:
+                break
+            pending -= 1
+            _record(pid, rows, err)
+            if cutoff is None and grace is not None and rows:
+                cutoff = time.monotonic() + grace
 
     ordered_buckets = [buckets.get(prov.id, []) for prov in provs]
     if len(provs) == 1:
@@ -1618,6 +1789,88 @@ def fetch_all_servers(
     except Exception:
         pass
     return merged, errors
+
+
+@dataclass(frozen=True)
+class ResolvedConfig:
+    """Outcome of resolving one server's OpenVPN profile."""
+
+    server: Any
+    config: str = ""
+    error: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.config) and self.error is None
+
+
+def _held_config(server: Any) -> str:
+    """A profile already in memory, without triggering a lazy fetch."""
+    text = getattr(server, "config_ovpn", None)
+    if isinstance(text, str) and text:
+        return text
+    if not hasattr(server, "resolve_config"):
+        cfg = getattr(server, "config", "")
+        return cfg if isinstance(cfg, str) else ""
+    return ""
+
+
+def _resolve_one(server: Any, timeout: float) -> ResolvedConfig:
+    try:
+        if hasattr(server, "resolve_config"):
+            text = server.resolve_config(timeout=timeout)
+        else:
+            text = getattr(server, "config", "")
+    except Exception as exc:  # one bad relay must not sink the others
+        return ResolvedConfig(server, "", str(exc) or type(exc).__name__)
+    text = text if isinstance(text, str) else ""
+    if not text.strip():
+        return ResolvedConfig(server, "", "empty OpenVPN profile")
+    return ResolvedConfig(server, text, None)
+
+
+def resolve_configs_parallel(
+    servers: Sequence[Any],
+    *,
+    max_workers: int = RESOLVE_MAX_WORKERS,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> List[ResolvedConfig]:
+    """Resolve every server's OpenVPN profile concurrently.
+
+    Lazy providers (the VPNGate mirror fetches one document per relay) cost
+    one round trip each, so resolving a multi-remote profile in sequence costs
+    N round trips.  Here they overlap.  Profiles already in memory are
+    returned without a thread.  The same server object listed twice is
+    resolved once.  Each failure is isolated: its entry has an empty
+    ``config`` and the ``error`` text.  Results follow the input order.
+    """
+    items = list(servers)
+    results: List[Optional[ResolvedConfig]] = [None] * len(items)
+    lazy: Dict[int, List[int]] = {}
+    for idx, server in enumerate(items):
+        held = _held_config(server)
+        if held:
+            results[idx] = ResolvedConfig(server, held, None)
+        else:
+            lazy.setdefault(id(server), []).append(idx)
+
+    if lazy:
+        firsts = [positions[0] for positions in lazy.values()]
+        workers = max(1, min(int(max_workers or 1), len(firsts)))
+        if workers == 1:
+            outcomes = {i: _resolve_one(items[i], timeout) for i in firsts}
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="us-proxy-resolve"
+            ) as pool:
+                futures = {i: pool.submit(_resolve_one, items[i], timeout) for i in firsts}
+            outcomes = {i: f.result() for i, f in futures.items()}
+        for positions in lazy.values():
+            outcome = outcomes[positions[0]]
+            for idx in positions:
+                results[idx] = outcome
+
+    return [r if r is not None else ResolvedConfig(items[i], "", "not resolved") for i, r in enumerate(results)]
 
 
 def list_all_countries(

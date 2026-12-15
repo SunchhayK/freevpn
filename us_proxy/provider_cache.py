@@ -11,7 +11,9 @@ CoopVPN LEAP service documents) are fetched through :func:`fetch_cached`:
   ``304 Not Modified`` just marks the copy fresh again.
 * Transient failures are retried with full-jitter exponential backoff and
   every mirror URL is tried in turn.  When a usable copy already exists the
-  fetch fails fast (one round) and the last good snapshot is served instead.
+  fetch fails fast (one round, each URL capped at :data:`STALE_URL_TIMEOUT`
+  and the round at :data:`STALE_REFRESH_BUDGET`) and the last good snapshot
+  is served instead.
 * A per-provider :class:`CircuitBreaker` stops hammering a provider that keeps
   failing; while it is open the last good snapshot is served, or the fetch
   fails immediately if there is none.
@@ -40,6 +42,8 @@ from . import netio
 
 __all__ = [
     "DEFAULT_SWR_FACTOR",
+    "STALE_URL_TIMEOUT",
+    "STALE_REFRESH_BUDGET",
     "ENV_SWR",
     "ProviderFetchError",
     "TransientFetchError",
@@ -66,7 +70,15 @@ DEFAULT_MAX_BYTES = netio.MAX_CSV_BYTES
 
 #: The stale-while-revalidate window as a multiple of the TTL: a copy up to
 #: ``ttl * (1 + DEFAULT_SWR_FACTOR)`` old is served while it is refreshed.
-DEFAULT_SWR_FACTOR = 1.0
+#: Relay lists are re-ranked by live probes before use, so a list a few TTLs
+#: old is still a sound starting point and a connect need not wait for it.
+DEFAULT_SWR_FACTOR = 3.0
+
+#: When a snapshot already exists, a synchronous refresh gives each URL at
+#: most this many seconds ...
+STALE_URL_TIMEOUT = 4.0
+#: ... and the whole round at most this many, before the snapshot is served.
+STALE_REFRESH_BUDGET = 8.0
 
 #: Set to ``0``/``off`` to disable background revalidation (stale copies are
 #: then refreshed synchronously, the pre-2.8 behaviour).
@@ -549,8 +561,14 @@ def _refresh(
     retry: RetryPolicy,
     write: bool,
     create_dir: bool,
+    budget: Optional[float] = None,
 ) -> CachedFetch:
-    """Fetch synchronously; raise the last error when nothing usable remains."""
+    """Fetch synchronously; raise the last error when nothing usable remains.
+
+    ``budget`` caps the wall-clock seconds spent across every attempt: each
+    request's timeout shrinks to what is left, and once it is spent no further
+    URL or retry is tried.
+    """
     if breaker is not None and not breaker.allow():
         snap = breaker.snapshot()
         message = (
@@ -563,11 +581,20 @@ def _refresh(
 
     attempts = 1 if entry is not None else max(1, int(retry.attempts))
     last_exc: Optional[BaseException] = None
+    deadline = None if budget is None else time.monotonic() + max(0.0, float(budget))
+    out_of_time = False
     for attempt in range(attempts):
         transient_seen = False
         for url in urls:
+            per_try = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    out_of_time = True
+                    break
+                per_try = min(timeout, remaining)
             try:
-                result = _attempt_once(url, timeout, entry, fetcher, conditional)
+                result = _attempt_once(url, per_try, entry, fetcher, conditional)
                 if result.status == 304:
                     if entry is None:
                         raise ProviderFetchError(f"{url} answered 304 without a cached copy")
@@ -598,12 +625,19 @@ def _refresh(
             if breaker is not None:
                 breaker.record_success()
             return CachedFetch(result.text, "network", 0.0, url)
-        if not transient_seen:
+        if out_of_time or not transient_seen:
             break
         if attempt + 1 < attempts:
-            _sleep(retry.delay(attempt))
+            pause = retry.delay(attempt)
+            if deadline is not None and time.monotonic() + pause >= deadline:
+                out_of_time = True
+                break
+            _sleep(pause)
 
-    err_text = str(last_exc) if last_exc is not None else "no URL to fetch"
+    if last_exc is None and out_of_time:
+        err_text = f"refresh budget of {budget:.1f}s spent"
+    else:
+        err_text = str(last_exc) if last_exc is not None else "no URL to fetch"
     if breaker is not None:
         breaker.record_failure(err_text)
     if entry is not None:
@@ -632,6 +666,7 @@ def fetch_cached(
     retry: Optional[RetryPolicy] = None,
     background: bool = True,
     max_bytes: Optional[int] = None,
+    budget: Optional[float] = None,
 ) -> CachedFetch:
     """Return a provider document, preferring disk, then network, then snapshot.
 
@@ -643,6 +678,13 @@ def fetch_cached(
     ``swr`` is the stale-while-revalidate window in seconds past ``ttl``
     (default ``ttl * DEFAULT_SWR_FACTOR``; ``0`` disables it).
     ``use_cache=False`` bypasses the disk entirely, as before.
+
+    A synchronous refresh that has a snapshot to fall back on is bounded by
+    :data:`STALE_URL_TIMEOUT` per URL and :data:`STALE_REFRESH_BUDGET` per
+    round (``budget`` overrides the round cap), so a hung endpoint costs a
+    few seconds rather than ``timeout`` times the number of mirrors.  Without
+    a snapshot ``budget`` (default unbounded) caps every attempt and retry.
+    Background revalidation always uses the full ``timeout``.
     """
     url_list = [u for u in urls if u]
     if conditional is None and max_bytes is not None:
@@ -686,11 +728,16 @@ def fetch_cached(
             )
             return _note(path, CachedFetch(entry.text, "stale", age, entry.url))
 
+    sync_timeout = timeout
+    sync_budget = budget
+    if entry is not None:
+        sync_timeout = min(timeout, STALE_URL_TIMEOUT)
+        sync_budget = STALE_REFRESH_BUDGET if budget is None else budget
     result = _refresh(
         cache,
         name,
         url_list,
-        timeout=timeout,
+        timeout=sync_timeout,
         entry=entry,
         fetcher=fetcher,
         conditional=conditional,
@@ -700,6 +747,7 @@ def fetch_cached(
         retry=policy,
         write=use_cache,
         create_dir=True,
+        budget=sync_budget,
     )
     return _note(path, result)
 

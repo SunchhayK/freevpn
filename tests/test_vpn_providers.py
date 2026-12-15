@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -1657,3 +1659,239 @@ class TestCoopVpnLocationFallback(unittest.TestCase):
                 [("135.136.46.6", 80, "tcp"), ("135.136.46.6", 1194, "udp"), ("5.161.24.30", 1194, "udp")],
             )
             self.assertIn("New York", prov.description)
+
+
+def _fake_provider(pid, rows=(), *, gate=None, error=None):
+    """A registry entry whose ``fetch_servers`` optionally blocks on ``gate``."""
+    prov = mock.Mock(spec=vpn_providers.VpnProvider)
+    prov.id = pid
+    prov.name = pid
+    prov.description = pid
+    prov.requires_auth = False
+
+    def fetch_servers(country=None, timeout=15.0, use_cache=True):
+        if gate is not None:
+            gate.wait(5)
+        if error is not None:
+            raise vpn_providers.VpnProviderError(error)
+        return list(rows)
+
+    prov.fetch_servers.side_effect = fetch_servers
+    return prov
+
+
+def _nl_server(pid, ip):
+    return vpn_providers.VpnServer(
+        id=f"{pid}:{ip}", provider=pid, provider_name=pid, hostname=ip, ip=ip,
+        country_code="NL", country_name="Netherlands", city="Amsterdam",
+    )
+
+
+class TestStragglerGrace(unittest.TestCase):
+    def setUp(self):
+        self.gate = threading.Event()
+        self.addCleanup(self.gate.set)
+
+    def _registry(self):
+        return {
+            "riseup": _fake_provider("riseup", [_nl_server("riseup", "10.0.0.1")]),
+            "coopvpn": _fake_provider("coopvpn", [_nl_server("coopvpn", "10.0.0.2")]),
+            "vpngate": _fake_provider("vpngate", [_nl_server("vpngate", "10.0.0.3")], gate=self.gate),
+        }
+
+    def test_country_lookup_leaves_a_hung_provider_behind(self):
+        with mock.patch.dict(vpn_providers.PROVIDERS, self._registry(), clear=True), \
+                mock.patch.object(vpn_providers, "DEFAULT_STRAGGLER_GRACE", 0.1):
+            started = time.monotonic()
+            servers, errors = vpn_providers.fetch_all_servers(country="NL")
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(sorted(s.provider for s in servers), ["coopvpn", "riseup"])
+        self.assertEqual(errors, {})
+
+    def test_explicit_grace_applies_to_a_full_listing(self):
+        with mock.patch.dict(vpn_providers.PROVIDERS, self._registry(), clear=True):
+            servers, _ = vpn_providers.fetch_all_servers(straggler_grace=0.05)
+        self.assertEqual(sorted(s.provider for s in servers), ["coopvpn", "riseup"])
+
+    def test_full_listing_and_infinite_grace_wait_for_every_provider(self):
+        for kwargs in ({}, {"country": "NL", "straggler_grace": math.inf}):
+            with self.subTest(**kwargs):
+                gate = threading.Event()
+                registry = self._registry()
+                registry["vpngate"] = _fake_provider(
+                    "vpngate", [_nl_server("vpngate", "10.0.0.3")], gate=gate
+                )
+                threading.Timer(0.3, gate.set).start()
+                with mock.patch.dict(vpn_providers.PROVIDERS, registry, clear=True), \
+                        mock.patch.object(vpn_providers, "DEFAULT_STRAGGLER_GRACE", 0.01):
+                    servers, _ = vpn_providers.fetch_all_servers(**kwargs)
+                self.assertEqual(
+                    [s.provider for s in servers], ["riseup", "coopvpn", "vpngate"]
+                )
+
+    def test_no_grace_until_a_provider_returns_relays(self):
+        # Providers that fail or return nothing never start the grace window.
+        registry = {
+            "riseup": _fake_provider("riseup", error="down"),
+            "coopvpn": _fake_provider("coopvpn", []),
+            "vpngate": _fake_provider("vpngate", [_nl_server("vpngate", "10.0.0.3")], gate=self.gate),
+        }
+        threading.Timer(0.2, self.gate.set).start()
+        with mock.patch.dict(vpn_providers.PROVIDERS, registry, clear=True), \
+                mock.patch.object(vpn_providers, "DEFAULT_STRAGGLER_GRACE", 0.01):
+            servers, errors = vpn_providers.fetch_all_servers(country="NL")
+        self.assertEqual([s.provider for s in servers], ["vpngate"])
+        self.assertEqual(errors, {"riseup": "down"})
+
+    def test_grace_policy(self):
+        policy = vpn_providers._straggler_grace
+        default = vpn_providers.DEFAULT_STRAGGLER_GRACE
+        self.assertEqual(policy(None, providers=5, country="US", use_cache=True), default)
+        self.assertIsNone(policy(None, providers=5, country=None, use_cache=True))
+        self.assertIsNone(policy(None, providers=5, country="US", use_cache=False))
+        self.assertIsNone(policy(1.0, providers=1, country="US", use_cache=True))
+        self.assertIsNone(policy(math.inf, providers=5, country="US", use_cache=True))
+        self.assertEqual(policy(-3, providers=5, country=None, use_cache=False), 0.0)
+
+
+class TestParallelResolution(unittest.TestCase):
+    def test_resolves_lazy_configs_concurrently_in_order_with_fault_isolation(self):
+        barrier = threading.Barrier(3, timeout=5)
+
+        def lazy(name, fail=False):
+            def resolve(timeout):
+                barrier.wait()  # deadlocks unless three resolves overlap
+                if fail:
+                    raise vpn_providers.VpnProviderError(f"{name} down")
+                return f"client\nremote {name} 1194 udp\n"
+            return vpn_providers.VpnServer(
+                id=name, provider="vpngate-mirror", provider_name="m", hostname=name,
+                ip=name, _config_resolver=resolve,
+            )
+
+        held = vpn_providers.VpnServer(
+            id="held", provider="vpngate", provider_name="v", hostname="h", ip="h",
+            config_ovpn="client\nremote h 1194 udp\n",
+        )
+        a, b, c = lazy("a"), lazy("b", fail=True), lazy("c")
+        out = vpn_providers.resolve_configs_parallel([a, held, b, c, a], timeout=2.0)
+        self.assertEqual([r.server for r in out], [a, held, b, c, a])
+        self.assertEqual([r.ok for r in out], [True, True, False, True, True])
+        self.assertIn("remote a 1194", out[0].config)
+        self.assertIs(out[0], out[4])  # same object resolved once
+        self.assertIn("b down", out[2].error)
+        self.assertEqual(out[2].config, "")
+
+    def test_plain_config_objects_and_empty_profiles(self):
+        plain = SimpleNamespace(config="client\n")
+        empty = vpn_providers.VpnServer(
+            id="e", provider="p", provider_name="p", hostname="e", ip="e",
+            _config_resolver=lambda timeout: "",
+        )
+        out = vpn_providers.resolve_configs_parallel([plain, empty], max_workers=1)
+        self.assertTrue(out[0].ok)
+        self.assertFalse(out[1].ok)
+        self.assertEqual(vpn_providers.resolve_configs_parallel([]), [])
+
+
+class TestLeapCredentialFetches(unittest.TestCase):
+    def _riseup_fetcher(self, calls, barrier=None):
+        lock = threading.Lock()
+
+        def fetcher(url, timeout):
+            with lock:
+                calls.append(url)
+            if barrier is not None:
+                barrier.wait()
+            if url == vpn_providers.RISEUP_CERT_URL:
+                time.sleep(0.05)  # let parallel resolves pile onto the flight
+                return f"{SAMPLE_KEY}\n{SAMPLE_CERT}\n"
+            if url == vpn_providers.RISEUP_CA_URL:
+                return f"{SAMPLE_CA}\n"
+            raise AssertionError(url)
+
+        return fetcher
+
+    def test_riseup_cert_and_ca_are_fetched_in_parallel(self):
+        calls = []
+        # Both requests must be in flight at once to pass the barrier.
+        fetcher = self._riseup_fetcher(calls, threading.Barrier(2, timeout=5))
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.RiseupProvider(cache_dir=tmp, fetcher=fetcher)
+            ca, cert, key = prov._load_or_fetch_creds(5.0, True)
+        self.assertEqual((ca, cert, key), (SAMPLE_CA, SAMPLE_CERT, SAMPLE_KEY))
+        self.assertEqual(sorted(calls), sorted([vpn_providers.RISEUP_CERT_URL, vpn_providers.RISEUP_CA_URL]))
+
+    def test_parallel_resolves_share_one_credential_fetch(self):
+        for use_cache in (True, False):
+            with self.subTest(use_cache=use_cache), tempfile.TemporaryDirectory() as tmp:
+                calls = []
+                prov = vpn_providers.RiseupProvider(cache_dir=tmp, fetcher=self._riseup_fetcher(calls))
+                servers = [
+                    vpn_providers.VpnServer(
+                        id=f"r{i}", provider="riseup", provider_name="RiseupVPN",
+                        hostname=f"10.0.0.{i}", ip=f"10.0.0.{i}",
+                        _config_resolver=prov._make_resolver(
+                            f"10.0.0.{i}", 1194, "udp", {}, use_cache=use_cache
+                        ),
+                    )
+                    for i in range(6)
+                ]
+                out = vpn_providers.resolve_configs_parallel(servers, max_workers=6)
+                self.assertTrue(all(r.ok for r in out))
+                self.assertEqual(calls.count(vpn_providers.RISEUP_CERT_URL), 1)
+                self.assertEqual(calls.count(vpn_providers.RISEUP_CA_URL), 1)
+
+    def test_flight_failure_reaches_every_waiter_and_clears(self):
+        prov = vpn_providers.RiseupProvider(cache_dir="/nonexistent-us-proxy-test")
+        started = threading.Event()
+        release = threading.Event()
+
+        def leader_fetch():
+            started.set()
+            release.wait(5)
+            raise vpn_providers.VpnProviderError("cert endpoint down")
+
+        errors = []
+
+        def call(fn):
+            try:
+                prov._single_flight_creds(fn)
+            except vpn_providers.VpnProviderError as exc:
+                errors.append(str(exc))
+
+        leader = threading.Thread(target=call, args=(leader_fetch,))
+        leader.start()
+        self.assertTrue(started.wait(5))
+        follower = threading.Thread(
+            target=call, args=(lambda: self.fail("follower must not fetch"),)
+        )
+        follower.start()
+        time.sleep(0.05)
+        release.set()
+        leader.join(5)
+        follower.join(5)
+        self.assertEqual(errors, ["cert endpoint down"] * 2)
+        self.assertIsNone(prov._creds_flight)
+        self.assertEqual(prov._single_flight_creds(lambda: ("a", "b", "c")), ("a", "b", "c"))
+
+    def test_coopvpn_service_and_gateways_are_fetched_in_parallel(self):
+        barrier = threading.Barrier(2, timeout=5)
+        svc = json.dumps({"locations": {"nyc": {"country_code": "US", "name": "New York"}}})
+        gws = json.dumps([
+            {"type": "openvpn", "location": "nyc", "ip_addr": "10.1.1.1", "port": 1194, "transport": "udp"}
+        ])
+
+        def fetcher(url, timeout):
+            barrier.wait()
+            if url == vpn_providers.COOPVPN_SERVICE_URL:
+                return svc
+            if url == vpn_providers.COOPVPN_GATEWAYS_URL:
+                return gws
+            raise AssertionError(url)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prov = vpn_providers.CoopVpnProvider(cache_dir=tmp, fetcher=fetcher)
+            servers = prov.fetch_servers(country="US")
+        self.assertEqual([s.ip for s in servers], ["10.1.1.1"])

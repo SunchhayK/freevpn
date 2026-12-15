@@ -14,6 +14,7 @@ import ipaddress
 import re
 import json
 import os
+import queue
 import socket
 import threading
 import time
@@ -40,6 +41,8 @@ __all__ = [
     "get_geo",
     "get_public_ip",
     "trace_lookup",
+    "TRACE_URLS",
+    "fast_egress_probe",
     "is_us_ip",
     "is_country_ip",
     "clear_cache",
@@ -69,7 +72,15 @@ HTTPBIN_IP_URL = "https://httpbin.org/ip"
 #: Cloudflare's plain-text trace endpoint, addressed by IP literal so it needs
 #: no name resolution of its own.
 TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
+#: Cloudflare's second resolver address serves the same trace over TLS (its
+#: certificate names both addresses), still with no DNS lookup.
+TRACE_FALLBACK_URL = "https://1.0.0.1/cdn-cgi/trace"
+TRACE_URLS: Tuple[str, ...] = (TRACE_URL, TRACE_FALLBACK_URL)
 TRACE_TIMEOUT = 5.0
+#: Seconds :func:`trace_lookup` waits on one address before also asking the next.
+TRACE_HEDGE_DELAY = 0.75
+#: Default budget for :func:`fast_egress_probe`.
+FAST_EGRESS_TIMEOUT = 3.0
 TRACE_MAX_BYTES = 4096
 
 #: Selectable egress countries, ordered: ISO alpha-2 code -> display name.
@@ -709,15 +720,91 @@ def get_geo(
     raise GeoLookupError("all geolocation providers failed — " + "; ".join(failures))
 
 
-def trace_lookup(timeout: float = TRACE_TIMEOUT) -> GeoInfo:
-    """Public IP and country from Cloudflare's trace endpoint.
+def _hedged_race(
+    attempts: Sequence[Tuple[str, Callable[[float], GeoInfo]]],
+    *,
+    timeout: float,
+    hedge_delay: float,
+) -> GeoInfo:
+    """Run ``attempts`` in priority order, starting the next one early.
 
-    The URL is an IP literal, so this answers even while host name resolution is
-    broken — the state a hijacked tunnel leaves behind.  Only the address and
-    the country code are available; every other field stays empty.
+    The first attempt starts at once.  The next starts when every running one
+    has failed, or ``hedge_delay`` seconds after the previous start.  The
+    first valid answer wins.  The race as a whole ends ``timeout`` seconds
+    after it began; each attempt is given what is left of that.  Losers run
+    out on daemon threads.  Raises :class:`GeoLookupError` naming every
+    failure.
     """
+    if not attempts:
+        raise GeoLookupError("no egress lookup to run")
+    outcomes: "queue.Queue[Tuple[int, Optional[GeoInfo], str]]" = queue.Queue()
+    deadline = time.monotonic() + max(0.0, timeout)
+    failures: Dict[int, str] = {}
+    started = 0
+    next_hedge = 0.0
+
+    def _launch() -> None:
+        nonlocal started, next_hedge
+        index = started
+        name, attempt = attempts[index]
+        # The first attempt owns the whole budget; later ones get what is left.
+        budget = timeout if index == 0 else max(0.05, deadline - time.monotonic())
+
+        def _run() -> None:
+            info: Optional[GeoInfo] = None
+            error = "no answer"
+            try:
+                info = attempt(budget)
+                if not info.ip:
+                    info, error = None, "empty address"
+            except GeoLookupError as exc:
+                error = str(exc)
+            except Exception as exc:  # a malformed answer must not sink the race
+                error = f"{type(exc).__name__}: {exc}"
+            finally:
+                outcomes.put((index, info, error))
+
+        threading.Thread(target=_run, name=f"us-proxy-geo-{index}", daemon=True).start()
+        started += 1
+        next_hedge = time.monotonic() + hedge_delay
+
+    _launch()
+    while True:
+        if len(failures) == started:
+            if started < len(attempts):
+                _launch()
+                continue
+            break
+        now = time.monotonic()
+        wait = deadline - now
+        if wait <= 0:
+            break
+        if started < len(attempts):
+            until_hedge = next_hedge - now
+            if until_hedge <= 0:
+                _launch()
+                continue
+            wait = min(wait, until_hedge)
+        try:
+            index, info, error = outcomes.get(timeout=wait)
+        except queue.Empty:
+            continue
+        if info is not None:
+            return info
+        failures[index] = error
+
+    parts = []
+    for i in range(started):
+        name = attempts[i][0]
+        error = failures.get(i, f"no answer within {timeout:g}s")
+        parts.append(error if error.startswith(name) else f"{name}: {error}")
+    raise GeoLookupError("; ".join(parts))
+
+
+def _trace_urlopen(url: str, timeout: float) -> GeoInfo:
+    """One Cloudflare trace request through the default opener."""
     request = urllib.request.Request(
-        TRACE_URL, headers={"User-Agent": USER_AGENT, "Accept": "text/plain"}
+        url, headers={"User-Agent": USER_AGENT, "Accept": "text/plain"}
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -728,24 +815,100 @@ def trace_lookup(timeout: float = TRACE_TIMEOUT) -> GeoInfo:
         http.client.HTTPException,
         ValueError,
     ) as exc:
-        raise GeoLookupError(f"{TRACE_URL} unreachable: {exc}") from exc
+        raise GeoLookupError(f"{url} unreachable: {exc}") from exc
+    return _parse_trace(url, payload)
 
+
+def _parse_trace(url: str, payload: bytes) -> GeoInfo:
     fields: Dict[str, str] = {}
     for line in payload.decode("utf-8", "replace").splitlines():
         key, separator, value = line.partition("=")
         if separator:
             fields[key.strip()] = value.strip()
-
     ip = fields.get("ip")
     loc = fields.get("loc")
     if not ip or not loc:
-        raise GeoLookupError(f"{TRACE_URL} returned no ip/loc")
+        raise GeoLookupError(f"{url} returned no ip/loc")
     return GeoInfo(
         ip=ip,
         country=loc.upper(),
         country_code=loc.upper(),
         source="cloudflare-trace",
     )
+
+
+def trace_lookup(
+    timeout: float = TRACE_TIMEOUT,
+    *,
+    hedge_delay: float = TRACE_HEDGE_DELAY,
+) -> GeoInfo:
+    """Public IP and country from Cloudflare's trace endpoint.
+
+    The URL is an IP literal, so this answers even while host name resolution is
+    broken — the state a hijacked tunnel leaves behind.  Only the address and
+    the country code are available; every other field stays empty.
+
+    ``1.1.1.1`` is asked first.  If it fails, or has not answered within
+    ``hedge_delay`` seconds, ``1.0.0.1`` is asked too and the first answer
+    wins, so one stalled path through a relay costs well under ``timeout``.
+    """
+    attempts = [
+        (url, lambda t, _url=url: _trace_urlopen(_url, t)) for url in TRACE_URLS
+    ]
+    return _hedged_race(attempts, timeout=timeout, hedge_delay=max(0.0, hedge_delay))
+
+
+def fast_egress_probe(
+    proxy: Optional[str] = None,
+    timeout: float = FAST_EGRESS_TIMEOUT,
+    *,
+    use_cache: bool = False,
+) -> GeoInfo:
+    """Egress address and country from the fastest of several TLS sources.
+
+    ``ipinfo.io`` and Cloudflare's trace on ``1.1.1.1`` and ``1.0.0.1`` are
+    asked at once and the first valid answer wins, so one stalled endpoint
+    does not hold up verification.  Every source is HTTPS: the plain-HTTP
+    ``ip-api.com`` is never consulted, so a relay cannot forge the answer.
+    A trace answer carries only ``ip`` and ``country_code``.  The result is
+    stored in :func:`get_geo`'s cache only when ``use_cache`` is true.
+    Raises :class:`GeoLookupError` when no source answers inside ``timeout``.
+    """
+    key = (proxy or "", "")
+    if use_cache:
+        cached = _cache_get(key)
+        if cached is not None:
+            return cached
+
+    def _ipinfo(t: float) -> GeoInfo:
+        return _lookup_ipinfo(None, _build_opener(proxy), t)
+
+    def _trace(url: str) -> Callable[[float], GeoInfo]:
+        def _run(t: float) -> GeoInfo:
+            if not proxy:
+                return _trace_urlopen(url, t)
+            request = urllib.request.Request(
+                url, headers={"User-Agent": USER_AGENT, "Accept": "text/plain"}
+            )
+            try:
+                with _build_opener(proxy).open(request, timeout=t) as response:
+                    payload = response.read(TRACE_MAX_BYTES)
+            except urllib.error.HTTPError as exc:
+                raise GeoLookupError(f"{url} returned HTTP {exc.code}") from exc
+            except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as exc:
+                raise GeoLookupError(f"{url} unreachable: {exc}") from exc
+            return _parse_trace(url, payload)
+
+        return _run
+
+    attempts = [("ipinfo.io", _ipinfo)] + [(url, _trace(url)) for url in TRACE_URLS]
+    try:
+        info = _hedged_race(attempts, timeout=timeout, hedge_delay=0.0)
+    except GeoLookupError as exc:
+        raise GeoLookupError(f"all egress probes failed — {exc}") from None
+    if use_cache:
+        _cache_put(key, info)
+    return info
 
 
 # ---------------------------------------------------------------------------

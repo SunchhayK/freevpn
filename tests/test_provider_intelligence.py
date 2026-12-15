@@ -434,6 +434,71 @@ class FetchCachedTests(_TmpDirCase):
         self.assertEqual(result.extra["circuit"]["state"], "open")
         failing.assert_not_called()
 
+    def test_swr_window_spans_several_ttls(self) -> None:
+        provider_cache.DiskCache(self.tmp).write("doc", "old")
+        # ttl 60: a copy three TTLs old is still served at once while it refreshes.
+        self._age("doc", 60 * provider_cache.DEFAULT_SWR_FACTOR + 30)
+        result = self._call(fetcher=lambda url, t: "new")
+        self.assertEqual((result.source, result.text), ("stale", "old"))
+
+    def test_stale_snapshot_caps_each_url_timeout(self) -> None:
+        provider_cache.DiskCache(self.tmp).write("doc", "snapshot")
+        self._age("doc", 10_000)
+        timeouts: List[float] = []
+
+        def conditional(url: str, timeout: float, **kw: Any) -> provider_cache.FetchResult:
+            timeouts.append(timeout)
+            raise provider_cache.TransientFetchError("down")
+
+        result = self._call(conditional=conditional, timeout=30.0)
+        self.assertEqual(result.source, "offline")
+        self.assertEqual(len(timeouts), 2)
+        self.assertTrue(all(t <= provider_cache.STALE_URL_TIMEOUT for t in timeouts), timeouts)
+
+    def test_stale_snapshot_round_stops_when_budget_is_spent(self) -> None:
+        provider_cache.DiskCache(self.tmp).write("doc", "snapshot")
+        self._age("doc", 10_000)
+        calls: List[str] = []
+
+        def conditional(url: str, timeout: float, **kw: Any) -> provider_cache.FetchResult:
+            calls.append(url)
+            time.sleep(0.15)
+            raise provider_cache.TransientFetchError("hung")
+
+        urls = ["https://a.test", "https://b.test", "https://c.test", "https://d.test"]
+        result = self._call(conditional=conditional, urls=urls, budget=0.2)
+        self.assertEqual((result.source, result.text), ("offline", "snapshot"))
+        self.assertEqual(calls, urls[:2])  # c and d never tried
+
+    def test_budget_without_snapshot_skips_retries_it_cannot_afford(self) -> None:
+        calls: List[float] = []
+
+        def conditional(url: str, timeout: float, **kw: Any) -> provider_cache.FetchResult:
+            calls.append(timeout)
+            raise provider_cache.TransientFetchError("down")
+
+        self.sleeps.clear()
+        policy = provider_cache.RetryPolicy(attempts=3, base_delay=5.0, max_delay=5.0)
+        with mock.patch.object(provider_cache.random, "uniform", return_value=5.0):
+            with self.assertRaises(provider_cache.TransientFetchError):
+                self._call(conditional=conditional, retry=policy, budget=1.0)
+        self.assertEqual(len(calls), 2)  # one round over both URLs
+        self.assertEqual(self.sleeps, [])  # a 5 s backoff does not fit a 1 s budget
+        self.assertTrue(all(t <= 1.0 for t in calls))
+
+    def test_background_revalidation_keeps_the_full_timeout(self) -> None:
+        provider_cache.DiskCache(self.tmp).write("doc", "old")
+        self._age("doc", 90)
+        seen: List[float] = []
+
+        def conditional(url: str, timeout: float, **kw: Any) -> provider_cache.FetchResult:
+            seen.append(timeout)
+            return provider_cache.FetchResult(200, "new", url=url)
+
+        self.assertEqual(self._call(conditional=conditional, timeout=30.0).source, "stale")
+        provider_cache.wait_for_revalidations(5)
+        self.assertEqual(seen, [30.0])
+
 
 # ---------------------------------------------------------------------------
 # scoring
