@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.7.2] - 2026-12-16
+
+### Added
+
+- **Forced setup update flow and Apple Network Relay profile versioning ([#10](https://github.com/SunchhayK/freevpn/pull/10)).**
+  - Apple Network Relay `.mobileconfig` profiles are now `v2` (`X-FreeVPN-Profile-Version: 2`), replacing v1 profiles in place on iOS/macOS via deterministic UUIDs.
+  - `freevpn-relay` parses `X-FreeVPN-Profile-Version` (missing = `1`), reports it to `/api/relay/event`, and supports `--min-profile-version` (`FREEVPN_MIN_RELAY_PROFILE_VERSION`) to optionally reject older profiles with `403` + `Proxy-Status: freevpn-relay; error=proxy_configuration_error`.
+  - Gateway `/api/status` now exposes `setup_version` (`FREEVPN_SETUP_VERSION`, default `2`), `relay_profile_version`, `relay_profile_outdated`, and `app_version`.
+  - The Web UI automatically opens a locked Phone Setup sheet for any user whose stored `freevpn_setup_version` is behind the gateway's `setup_version`, and displays an outdated-profile notice on iOS/macOS if a v1 profile is still connecting.
+
 ## [3.7.1] - 2026-12-16
 
 ### Fixed
