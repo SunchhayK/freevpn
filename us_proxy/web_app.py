@@ -125,9 +125,12 @@ def _is_loopback_host(host: str) -> bool:
     if name == "localhost":
         return True
     try:
-        return ipaddress.ip_address(name).is_loopback
+        addr = ipaddress.ip_address(name)
     except ValueError:
         return False
+    if addr.version == 6 and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
 
 
 def _parse_networks(spec: str) -> List[ipaddress._BaseNetwork]:
@@ -464,6 +467,12 @@ class _VlessGate:
         return pos + 4
 
 
+def _query_value(query: Dict[str, List[str]], name: str) -> Optional[str]:
+    """First ``name=`` value of a ``parse_qs`` result, or None when absent."""
+    values = query.get(name)
+    return values[0] if values else None
+
+
 def _early_data(header_value: str) -> bytes:
     """sing-box reads base64url (unpadded) early data from the upgrade request."""
     value = (header_value or "").strip()
@@ -637,10 +646,10 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             addr = ipaddress.ip_address(text)
         except ValueError:
             return False
-        if addr.is_loopback:
-            return True
         if addr.version == 6 and addr.ipv4_mapped is not None:
             addr = addr.ipv4_mapped
+        if addr.is_loopback:
+            return True
         return any(addr in net for net in self.server.trusted_proxies)
 
     def _attach_client_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -1213,11 +1222,11 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/providers":
                 self._send_json(gw.list_providers())
             elif path == "/api/countries":
-                prov = (query.get("provider") or [None])[0]
+                prov = _query_value(query, "provider")
                 self._send_json(gw.list_countries(provider=prov))
             elif path == "/api/servers":
                 country = (query.get("country") or ["US"])[0]
-                prov = (query.get("provider") or [None])[0]
+                prov = _query_value(query, "provider")
                 limit = int((query.get("limit") or ["25"])[0])
                 probe = (query.get("probe") or ["0"])[0] in ("1", "true", "yes")
                 self._send_json(
@@ -1230,8 +1239,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/ovpn/profile":
                 payload = gw.render_direct_ovpn(
                     country=(query.get("country") or ["US"])[0],
-                    provider=(query.get("provider") or [None])[0] or None,
-                    server_id=(query.get("server_id") or [None])[0] or None,
+                    provider=_query_value(query, "provider") or None,
+                    server_id=_query_value(query, "server_id") or None,
                 )
                 if not payload.get("ok"):
                     self._send_json(payload, HTTPStatus.NOT_FOUND)
@@ -1246,7 +1255,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 else:
                     self._send_json(self._with_ovpn_download(payload, query))
             elif path == "/api/wireguard/config":
-                endpoint = (query.get("endpoint") or [None])[0]
+                endpoint = _query_value(query, "endpoint")
                 payload = gw.render_client_config(endpoint_host=endpoint)
                 if (query.get("download") or ["0"])[0] in ("1", "true"):
                     body = payload["config"].encode("utf-8")

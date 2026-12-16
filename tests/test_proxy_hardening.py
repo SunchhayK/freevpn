@@ -1066,6 +1066,49 @@ class CliStopIdentityTests(unittest.TestCase):
                     self.assertFalse(cli._state_is_proxy(state))
         self.assertFalse(cli._state_is_proxy({}))
 
+    def test_process_command_keeps_a_long_command_line_whole(self) -> None:
+        # Linux ps cuts ``command=`` at 80 columns without -ww, which used to
+        # drop the trailing us-proxy token on a runner with a long python path.
+        padding = "x" * 120
+        proc = subprocess.Popen(
+            [sys.executable, "-c", f"import time; time.sleep(30)  # {padding}", "us-proxy"]
+        )
+        try:
+            _wait_proc_start(proc.pid)
+            command = cli._process_command(proc.pid)
+        finally:
+            proc.kill()
+            proc.wait()
+        assert command is not None
+        self.assertGreater(len(command), 80)
+        self.assertTrue(command.endswith(" us-proxy"), command)
+        self.assertIn(padding, command)
+        self.assertIsNotNone(cli._PROXY_COMMAND.search(command))
+
+    def test_process_command_reads_proc_cmdline_first(self) -> None:
+        real_open = open
+        cmdlines = {
+            "/proc/4242/cmdline": b"/opt/python/bin/python\0-m\0us_proxy\0start\0",
+            "/proc/4343/cmdline": b"",  # a zombie or kernel thread
+        }
+
+        def fake_open(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if str(path) in cmdlines:
+                return io.BytesIO(cmdlines[str(path)])
+            if str(path).startswith("/proc/"):
+                raise FileNotFoundError(path)
+            return real_open(path, *args, **kwargs)
+
+        ps = subprocess.CompletedProcess([], 0, stdout="/usr/bin/python3 -m us_proxy start\n", stderr="")
+        with mock.patch("builtins.open", side_effect=fake_open):
+            with mock.patch.object(cli.subprocess, "run", return_value=ps) as run:
+                self.assertEqual(cli._process_command(4242), "/opt/python/bin/python -m us_proxy start")
+                self.assertIsNone(cli._process_command(4343))
+                run.assert_not_called()
+                # No /proc (macOS): ps, told not to truncate the line.
+                self.assertEqual(cli._process_command(4444), "/usr/bin/python3 -m us_proxy start")
+        self.assertEqual(run.call_args.args[0], ["ps", "-ww", "-o", "command=", "-p", "4444"])
+
     def test_proxy_command_line_is_matched_as_a_token(self) -> None:
         for command in (
             "/usr/bin/python3 -m us_proxy.cli start --daemon",

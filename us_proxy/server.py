@@ -561,8 +561,8 @@ class USProxyServer:
         self.max_connections = max(1, int(max_connections))
         self.max_connections_per_peer = max(1, int(max_connections_per_peer))
         self.idle_timeout = float(idle_timeout) if idle_timeout else None
-        self._server: Optional[asyncio.AbstractServer] = None
-        self._socks_server: Optional[asyncio.AbstractServer] = None
+        self._server: Optional[asyncio.Server] = None
+        self._socks_server: Optional[asyncio.Server] = None
         self._started_at: Optional[float] = None
         self._background: List[asyncio.Task] = []
         self._connections = 0
@@ -646,7 +646,7 @@ class USProxyServer:
 
     # -- lifecycle --------------------------------------------------------
 
-    async def _listen(self, port: int) -> asyncio.AbstractServer:
+    async def _listen(self, port: int) -> asyncio.Server:
         try:
             return await asyncio.start_server(self._handle_client, self.host, port)
         except OSError as exc:
@@ -1141,7 +1141,9 @@ class USProxyServer:
                     return True
                 dest_host, dest_port = _split_host_port(dest, 443)
                 try:
-                    dest_port = int((query.get("port") or [dest_port])[0])
+                    ports = query.get("port")
+                    if ports:
+                        dest_port = int(ports[0])
                 except ValueError:
                     await self._send_error(writer, 400, "Bad Request", "invalid port")
                     return True

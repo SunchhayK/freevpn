@@ -905,7 +905,10 @@ class TestVpnProfileHardening(unittest.TestCase):
             self.assertFalse((Path(tmp) / "q.ovpn").exists())
 
         self.assertNotIn("script-security", text)
-        self.assertNotIn("/tmp/", text)
+        # Not a bare "/tmp/": on Linux the state dir (management socket and
+        # credentials paths) is itself under /tmp.
+        self.assertNotIn("/tmp/pwn.sh", text)
+        self.assertEqual([line for line in text.splitlines() if line.startswith("up ")], [])
         self.assertNotIn("5.5.5.5", text)
         self.assertNotIn("7.7.7.7", text)
         self.assertIn("remote 9.9.9.9 1194 udp", text.splitlines())
@@ -1806,7 +1809,11 @@ class TestVpnLeakTeardown(LeakProtectionHarness):
             dns = self._patch_dns()
             listener = self._listen_on_the_management_socket(backend)
             listener.setblocking(False)
-            with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+            # No interface counters (a runner without utun4, like CI) must not
+            # send the stop to manage.sock for the management counters either.
+            with mock.patch.object(vpn_backend, "_pid_alive", return_value=True), mock.patch.object(
+                backend, "_interface_session_bytes", return_value=(0, 0)
+            ):
                 with mock.patch.object(
                     vpn_backend, "_process_comm", return_value="/opt/homebrew/sbin/openvpn"
                 ):
@@ -2999,13 +3006,18 @@ class TestVpnLifecycle(unittest.TestCase):
                 self.addCleanup(listener.close)
                 listener.bind(str(backend.socket_file))
                 listener.listen(1)
-                with mock.patch.object(vpn_backend, "_pid_alive", return_value=True):
+                # No job seen before the stop, so the socket stop runs first
+                # (pinned: a host without launchctl answers "unknown").
+                with mock.patch.object(vpn_backend, "_pid_alive", return_value=True), mock.patch.object(
+                    backend, "_launchd_job_loaded", return_value=False
+                ):
                     with mock.patch.object(
                         vpn_backend,
                         "_process_comm",
                         return_value="/opt/homebrew/sbin/openvpn",
                     ):
                         stopped = backend.stop(timeout=0.0)
+                listener.setblocking(False)
                 accepted, _ = listener.accept()
                 accepted.close()
                 state = json.loads(backend.state_file.read_text(encoding="utf-8"))
@@ -4969,6 +4981,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("No US VPNGate servers", stdout.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_stops_the_proxy_then_verifies_the_tunnel(self):
         events = []
         result = {
@@ -5021,6 +5034,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertIn("RUNNING", output)
         self.assertIn("US - 47.185.19.135 (Fort Worth, United States)", output)
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_reports_a_non_us_egress(self):
         backend = mock.Mock()
         backend.start.return_value = {
@@ -5044,6 +5058,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("NOT US", stderr.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_reports_an_unverified_egress(self):
         backend = mock.Mock()
         backend.start.return_value = {
@@ -5064,6 +5079,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("offline", stderr.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_reports_a_failed_start(self):
         backend = mock.Mock()
         backend.start.return_value = {
@@ -5081,6 +5097,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("did not report a pid", stderr.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_surfaces_backend_errors(self):
         backend = mock.Mock()
         backend.start.side_effect = vpn_backend.VpnBackendError("no US server at index 3")
@@ -5096,6 +5113,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertIn("index 3", stderr.getvalue())
         self.assertIn("denied", stdout.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_stop(self):
         backend = mock.Mock()
         backend.stop.return_value = True
@@ -5105,6 +5123,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("stopped", stdout.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_stop_when_not_running(self):
         backend = mock.Mock()
         backend.stop.return_value = False
@@ -5186,6 +5205,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertNotIn("Kill switch", output)
         self.assertNotIn("in tunnel", output)
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_reports_the_kill_switch_and_the_in_tunnel_resolver(self):
         backend = mock.Mock()
         backend.start.return_value = {
@@ -5216,6 +5236,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertIn("Kill switch : ON\n", output)
         self.assertIn("DNS         : 9.9.9.9 (in tunnel)\n", output)
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_no_killswitch_is_passed_to_the_backend(self):
         backend = mock.Mock()
         backend.start.return_value = {
@@ -5322,6 +5343,7 @@ class TestCliCommands(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("boom", stderr.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_rotate_continues_from_the_stored_index(self):
         backend = mock.Mock()
         backend.read_state.return_value = {"index": 0, "count": 4}
@@ -5344,6 +5366,7 @@ class TestCliCommands(unittest.TestCase):
         backend.rotate.assert_called_once_with(index_next=4, count=8)
         self.assertIn("US - 47.185.19.135", stdout.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_rotate_accepts_an_explicit_index(self):
         backend = mock.Mock()
         backend.rotate.return_value = {
@@ -5852,6 +5875,7 @@ class TestMultiCountryCli(unittest.TestCase):
         backend.list_servers.assert_called_once_with(5)
         self.assertIn("1.2.3.4", stdout.getvalue())
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_with_country(self):
         backend = mock.Mock()
         backend.start.return_value = {
@@ -6253,6 +6277,7 @@ class TestEmptyVpnCountryHint(unittest.TestCase):
         )
         live.assert_called_once_with()
 
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_start_hint_only_when_no_candidates(self):
         backend = mock.Mock()
         backend.start.side_effect = vpn_backend.VpnBackendError(
@@ -6463,6 +6488,7 @@ class TestServerAndPoolRegressions(unittest.IsolatedAsyncioTestCase):
 
 
 class TestBugfixRegressions(unittest.TestCase):
+    @mock.patch.object(cli.sys, "platform", "darwin")  # vpn start/stop/rotate are macOS-only
     def test_vpn_rotate_can_switch_back_to_us_and_resets_index(self):
         with tempfile.TemporaryDirectory() as tmp:
             backend = vpn_backend.VpnBackend(state_dir=tmp, country="SG")

@@ -122,10 +122,24 @@ def _pid_is_alive(pid: int) -> bool:
 
 
 def _process_command(pid: int) -> Optional[str]:
-    """Command line of ``pid`` (``ps -o command=``), or None when unavailable."""
+    """Command line of ``pid``, or None when unavailable.
+
+    Linux: ``/proc/PID/cmdline`` (NUL-separated argv, empty for a zombie or
+    kernel thread).  Elsewhere ``ps -ww -o command=``: without ``-ww`` the
+    Linux (procps-ng) ``ps`` cuts the line at 80 columns, which can drop the
+    trailing ``us-proxy`` token :data:`_PROXY_COMMAND` looks for.
+    """
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as handle:
+            raw = handle.read()
+    except (OSError, ValueError):
+        pass
+    else:
+        argv = raw.rstrip(b"\0").split(b"\0")
+        return " ".join(part.decode("utf-8", "replace") for part in argv) or None
     try:
         result = subprocess.run(
-            ["ps", "-o", "command=", "-p", str(int(pid))],
+            ["ps", "-ww", "-o", "command=", "-p", str(int(pid))],
             capture_output=True,
             text=True,
             timeout=5,
@@ -415,8 +429,8 @@ def _start_daemon(args: argparse.Namespace, country: str = "US") -> int:
         print(f"Could not launch the background proxy: {exc}", file=sys.stderr)
         return 1
 
-    state = _wait_for_state(process)
-    if state is None:
+    started = _wait_for_state(process)
+    if started is None:
         if process.poll() is not None:
             print(
                 "The background proxy exited before it finished starting. "
@@ -431,10 +445,10 @@ def _start_daemon(args: argparse.Namespace, country: str = "US") -> int:
             )
         return 1
 
-    host = state.get("host", args.host)
-    port = state.get("port", args.port)
-    print(f"US proxy started in the background (pid {state.get('pid')}).")
-    print(f"Listening on http://{host}:{port} (mode={state.get('mode', args.mode)}).")
+    host = started.get("host", args.host)
+    port = started.get("port", args.port)
+    print(f"US proxy started in the background (pid {started.get('pid')}).")
+    print(f"Listening on http://{host}:{port} (mode={started.get('mode', args.mode)}).")
     print(f"Test it with: curl -x http://{host}:{port} https://ipinfo.io")
     print("Stop it with: ./us-proxy stop")
     return 0

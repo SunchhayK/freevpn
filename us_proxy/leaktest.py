@@ -297,7 +297,7 @@ def _is_ip(text: str) -> bool:
 def _os_resolve_whoami() -> List[str]:
     # getaddrinfo has no timeout of its own; the caller's check deadline bounds it.
     infos = socket.getaddrinfo(AKAMAI_WHOAMI, None, socket.AF_INET, socket.SOCK_STREAM)
-    return sorted({info[4][0] for info in infos})
+    return sorted({str(info[4][0]) for info in infos})
 
 
 def resolver_egress(

@@ -310,10 +310,12 @@ class SessionLog:
                 reasons[reason] = reasons.get(reason, 0) + 1
             else:
                 open_count += 1
-                try:
-                    total_duration += max(0.0, current_time - float(entry.get("started_at")))
-                except (TypeError, ValueError):
-                    pass
+                started = entry.get("started_at")
+                if started is not None:
+                    try:
+                        total_duration += max(0.0, current_time - float(started))
+                    except (TypeError, ValueError):
+                        pass
             bytes_in += _int_or_none(entry.get("bytes_in")) or 0
             bytes_out += _int_or_none(entry.get("bytes_out")) or 0
             country = str(entry.get("country") or "")
@@ -339,10 +341,12 @@ class SessionLog:
     ) -> None:
         started = entry.get("started_at")
         entry["ended_at"] = ended_at
-        try:
-            entry["duration_s"] = round(max(0.0, ended_at - float(started)), 1)
-        except (TypeError, ValueError):
-            entry["duration_s"] = None
+        entry["duration_s"] = None
+        if started is not None:
+            try:
+                entry["duration_s"] = round(max(0.0, ended_at - float(started)), 1)
+            except (TypeError, ValueError):
+                pass
         entry["end_reason"] = str(end_reason or "stopped")
         new_in = _int_or_none(bytes_in)
         new_out = _int_or_none(bytes_out)

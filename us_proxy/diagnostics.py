@@ -284,7 +284,7 @@ def _vpn_status() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def check_python(version_info: Sequence[int] = tuple(sys.version_info)) -> CheckResult:
+def check_python(version_info: Sequence[int] = sys.version_info[:3]) -> CheckResult:
     found = ".".join(str(part) for part in version_info[:3])
     if tuple(version_info[:2]) >= MIN_PYTHON:
         return PASS, f"Python {found} ({sys.executable})", ""
@@ -379,8 +379,9 @@ def check_local_proxy(default_port: Optional[int] = None) -> CheckResult:
     from . import server
 
     state = server.read_state()
+    raw_pid = state.get("pid")
     try:
-        pid = int(state.get("pid")) if state.get("pid") is not None else None
+        pid = int(raw_pid) if raw_pid is not None else None
     except (TypeError, ValueError):
         pid = None
     host = str(state.get("host") or server.DEFAULT_HOST)
@@ -443,7 +444,7 @@ def check_dns(host: str = DNS_PROBE_HOST) -> CheckResult:
             "Check your network and DNS servers; if a VPN was killed, run 'us-proxy vpn stop'.",
         )
     elapsed = (time.monotonic() - started) * 1000
-    addresses = sorted({info[4][0] for info in infos})
+    addresses = sorted({str(info[4][0]) for info in infos})
     return PASS, f"{host} -> {', '.join(addresses[:3])} ({elapsed:.0f} ms)", ""
 
 
