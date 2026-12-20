@@ -289,6 +289,7 @@ private struct CountryRowView: View {
             return "Reconnecting…"
         }
         if isConnectingTarget && !isConnectedCountry {
+            if store.forceStopInFlight { return "Stopping…" }
             return store.cancelRequested ? "Cancelling…" : "Connecting…"
         }
         if isLeaving {
