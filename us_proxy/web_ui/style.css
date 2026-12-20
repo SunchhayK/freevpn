@@ -2000,9 +2000,16 @@ html, body {
   border: 0;
 }
 
-html, body { overflow-x: hidden; }
+/* overflow-x on <html> alone reaches the viewport. On <body> as well it
+   turned body into a scroll container that never scrolls, so the sticky top
+   bar and picker toolbar scrolled away with the page. clip makes no scroll
+   container (older Safari ignores it and stays visible). */
+html { overflow-x: hidden; }
+body { overflow-x: clip; }
 body { transition: background-color 0.2s ease, color 0.2s ease; }
-body.sheet-open { overflow: hidden; }
+/* The page behind an open sheet stays put. On <html>: body's own overflow
+   no longer reaches the viewport. */
+html:has(> body.sheet-open) { overflow: hidden; }
 
 :focus-visible {
   outline: 2px solid var(--focus);
@@ -2902,6 +2909,26 @@ kbd {
 @media (hover: none) and (pointer: coarse) {
   .power-btn,
   .rotate-btn { height: 40px; }
+}
+
+/* Touch screens: at least a 44pt hit area (Apple HIG) on the small round
+   controls, without changing how they look. The star and the chevron in a
+   country row were 28px wide side by side, so taps hit the wrong one. */
+@media (pointer: coarse) {
+  .icon-btn,
+  .close-x { position: relative; }
+  .icon-btn::after,
+  .close-x::after {
+    content: "";
+    position: absolute;
+    inset: -6px -3px;
+  }
+  .close-x::after { inset: -7px; }
+  .error-banner .close-x::after,
+  .speedtest-line .close-x::after { inset: -10px; }
+  .star-btn,
+  .expand-btn { width: 40px; height: 44px; }
+  .star-btn { margin-right: -4px; }
 }
 @media (hover: hover) and (pointer: fine) {
   .search-wrap input { height: 32px; font-size: 13px; }
