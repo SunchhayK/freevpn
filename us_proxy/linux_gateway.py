@@ -41,6 +41,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -322,13 +323,32 @@ def _default_runner(
 
 
 def _write_private(path: Path, text: str, mode: int = 0o600) -> None:
+    """Replace ``path`` with ``text`` atomically (temp file, fsync, rename).
+
+    Secrets live here (tunnel UUID, relay and profile keys, WireGuard keys):
+    a truncated one after a power cut or a full disk would invalidate every
+    installed phone profile, so a failed write must leave the old file whole.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        os.write(fd, text.encode("utf-8"))
-    finally:
+        os.fchmod(fd, mode)
+        data = text.encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
         os.close(fd)
-    os.chmod(str(path), mode)
+        fd = -1
+        os.replace(tmp, str(path))
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _pid_alive(pid: Optional[int], *, comm: Optional[str] = None) -> bool:
@@ -850,21 +870,20 @@ class LinuxVpnGateway:
             pass
 
     def _save_state(self) -> None:
+        # Atomic: a truncated gateway.state reads as no state at all, which
+        # would forget a user disconnect (relay auto-connect block) and an
+        # armed kill switch across the restart.
         try:
-            self.ovpn_dir.mkdir(parents=True, exist_ok=True)
-            self.state_file.write_text(
-                json.dumps(
-                    {
-                        **self._state,
-                        "user_disconnected": self._user_disconnected,
-                        "relay_auto_connect_blocked": self._relay_auto_connect_blocked,
-                    },
-                    indent=2,
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
+            gateway_store.write_json_atomic(
+                self.state_file,
+                {
+                    **self._state,
+                    "user_disconnected": self._user_disconnected,
+                    "relay_auto_connect_blocked": self._relay_auto_connect_blocked,
+                },
+                mode=0o644,
             )
-        except OSError:
+        except (OSError, TypeError, ValueError):
             pass
 
     # -- bootstrap: policy routing, WireGuard, firewall ----------------------

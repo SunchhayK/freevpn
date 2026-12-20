@@ -220,3 +220,50 @@ class TestEgressCheckDoesNotHoldTheLock(unittest.TestCase):
             with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
                 st = gw.status(check_egress=True)
             self.assertEqual(st["ip"], "203.0.113.9")
+
+
+_PARTIAL_WRITE_SCRIPT = r"""
+import json, resource, signal, sys, tempfile
+sys.path[:0] = [sys.argv[1], sys.argv[2]]
+from test_linux_gateway import make_gateway
+from us_proxy import linux_gateway
+tmp = sys.argv[3]
+gw, _ = make_gateway(tmp)
+gw._relay_auto_connect_blocked = True
+gw._save_state()
+secret = gw.tunnel_dir / "relay_key"
+linux_gateway._write_private(secret, "k" * 64 + "\n")
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (64, resource.RLIM_INFINITY))  # the disk fills up
+gw._state["status_detail"] = "x" * 200
+gw._save_state()
+try:
+    linux_gateway._write_private(secret, "n" * 128 + "\n")
+    print("write unexpectedly succeeded")
+except OSError:
+    pass
+"""
+
+
+class TestStateSurvivesAFailedWrite(unittest.TestCase):
+    """A full disk or power cut mid-write must leave the previous file whole."""
+
+    @unittest.skipUnless(hasattr(__import__("os"), "fork"), "POSIX only")
+    def test_partial_writes_keep_the_old_files(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        repo = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            res = subprocess.run(
+                [sys.executable, "-c", _PARTIAL_WRITE_SCRIPT, str(repo), str(repo / "tests"), tmp],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn("unexpectedly", res.stdout)
+            gw, _ = make_gateway(tmp)
+            self.assertTrue(gw._relay_auto_connect_blocked)  # gateway.state still parses
+            self.assertEqual((Path(tmp) / "tunnel" / "relay_key").read_text(), "k" * 64 + "\n")
+            leftovers = [p.name for p in Path(tmp).rglob(".*.tmp")]
+            self.assertEqual(leftovers, [])
