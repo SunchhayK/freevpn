@@ -195,3 +195,49 @@ class TestTokenRotationMidSession(SecurityTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from test_web_security import TestTunnelSplice as _SpliceBase, _recv_all  # noqa: E402
+
+
+class TestPerClientCapEvictsIdleSplices(unittest.TestCase):
+    """Every phone on the home Wi-Fi reaches cloudflared from one public IP, and
+    a phone that slept on the LAN leaves dead splices behind. With the client's
+    slots full, idle splices make room instead of the new flow getting a 503."""
+
+    # Borrow the splice fixture without re-running its tests here.
+    setUp = _SpliceBase.setUp
+    _upgrade = _SpliceBase._upgrade
+
+    def test_idle_splices_make_room(self):
+        import time
+        from us_proxy import web_app
+
+        self.server.srv.ws_per_client = 2
+        first = self._upgrade()
+        self.addCleanup(first.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        self.up.accepted.clear()
+        second = self._upgrade()
+        self.addCleanup(second.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        time.sleep(0.3)
+        self.up.accepted.clear()
+        with mock.patch.object(web_app, "WS_EVICT_IDLE", 0.2):
+            third = self._upgrade()
+            self.addCleanup(third.close)
+            self.assertTrue(self.up.accepted.wait(5), "the third splice was refused")
+        # The longest-idle splice (the first) was closed to make room.
+        self.assertTrue(_recv_all(first).startswith(b"HTTP/1.1 101"))
+        self.assertEqual(self.server.srv.ws_clients(), {"127.0.0.1": 2})
+
+    def test_busy_splices_still_get_503(self):
+        self.server.srv.ws_per_client = 1
+        first = self._upgrade()
+        self.addCleanup(first.close)
+        self.assertTrue(self.up.accepted.wait(5))
+        second = self._upgrade()
+        resp = _recv_all(second)
+        second.close()
+        self.assertIn(b" 503 ", resp.split(b"\r\n", 1)[0])
+        self.assertEqual(self.server.srv.ws_clients(), {"127.0.0.1": 1})

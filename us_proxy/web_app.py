@@ -61,6 +61,13 @@ WS_MAX_SESSIONS = 256
 # without throttling one busy phone.
 WS_MAX_PER_CLIENT = 64
 WS_IDLE_LIMIT = 300.0  # seconds without traffic before a splice is dropped
+#: With a client's slots all taken, its splices idle this long are closed to
+#: make room for a new one. Every phone on the home Wi-Fi reaches cloudflared
+#: from the same public IP (one key), and a phone that slept on the LAN
+#: leaves dead splices that would otherwise hold slots for WS_IDLE_LIMIT.
+WS_EVICT_IDLE = 60.0
+#: How long a new splice waits for an evicted one to give its slot back.
+WS_EVICT_WAIT = 2.0
 #: Seconds a splice may stay unauthenticated (no VLESS header with our user id from the client).
 WS_AUTH_DEADLINE = 20.0
 _WS_SELECT_TIMEOUT = 30.0
@@ -235,6 +242,17 @@ class _RateLimiter:
             return len(self._buckets)
 
 
+class _WsSession:
+    """One live /ws splice: its client key, sing-box socket and last byte time."""
+
+    __slots__ = ("key", "upstream", "last_io")
+
+    def __init__(self, key: str, upstream: socket.socket) -> None:
+        self.key = key
+        self.upstream = upstream
+        self.last_io = time.monotonic()
+
+
 class GatewayHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 64
@@ -264,8 +282,10 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         self.ws_per_client = WS_MAX_PER_CLIENT
         self._ws_clients: Dict[str, int] = {}
         self._ws_clients_lock = threading.Lock()
+        self._ws_released = threading.Condition(self._ws_clients_lock)
         # sing-box side of every live /ws splice, for reset_ws_splices().
         self._ws_upstreams: Set[socket.socket] = set()
+        self._ws_sessions: Set[_WsSession] = set()
         self._rotate_lock = threading.Lock()
         self.claim_limiter = _RateLimiter()
         super().__init__(server_address, GatewayRequestHandler)
@@ -289,18 +309,61 @@ class GatewayHTTPServer(ThreadingHTTPServer):
                 self._ws_clients[key] = held
             else:
                 self._ws_clients.pop(key, None)
+            self._ws_released.notify_all()
+
+    def ws_client_acquire_evicting(self, key: str) -> bool:
+        """``ws_client_acquire``, closing ``key``'s idle splices when it is full.
+
+        Only splices with no byte in either direction for WS_EVICT_IDLE are
+        closed, longest idle first and just enough for one more; then this
+        waits up to WS_EVICT_WAIT for their threads to give the slots back.
+        A client whose splices are all busy still gets False (a 503).
+        """
+        if self.ws_client_acquire(key):
+            return True
+        now = time.monotonic()
+        with self._ws_clients_lock:
+            idle = sorted(
+                (sess for sess in self._ws_sessions if sess.key == key and now - sess.last_io >= WS_EVICT_IDLE),
+                key=lambda sess: sess.last_io,
+            )
+            surplus = self._ws_clients.get(key, 0) - self.ws_per_client + 1
+            victims = idle[: max(1, surplus)] if idle else []
+        if not victims:
+            return False
+        for sess in victims:
+            try:
+                sess.upstream.shutdown(socket.SHUT_RDWR)  # wakes its splice loop, which ends
+            except OSError:
+                pass
+        deadline = time.monotonic() + WS_EVICT_WAIT
+        with self._ws_clients_lock:
+            while True:
+                held = self._ws_clients.get(key, 0)
+                if held < self.ws_per_client:
+                    self._ws_clients[key] = held + 1
+                    return True
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                self._ws_released.wait(left)
 
     def ws_clients(self) -> Dict[str, int]:
         with self._ws_clients_lock:
             return dict(self._ws_clients)
 
-    def ws_track(self, upstream: socket.socket) -> None:
+    def ws_track(self, upstream: socket.socket, key: str = "") -> _WsSession:
+        session = _WsSession(key, upstream)
         with self._ws_clients_lock:
             self._ws_upstreams.add(upstream)
+            self._ws_sessions.add(session)
+        return session
 
-    def ws_untrack(self, upstream: socket.socket) -> None:
+    def ws_untrack(self, upstream: socket.socket, session: Optional[_WsSession] = None) -> None:
         with self._ws_clients_lock:
             self._ws_upstreams.discard(upstream)
+            if session is not None:
+                self._ws_sessions.discard(session)
 
     def reset_ws_splices(self) -> int:
         """End every /ws splice now; returns how many were open.
@@ -876,20 +939,20 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "Too many tunnel sessions"}, HTTPStatus.SERVICE_UNAVAILABLE)
             return
         try:
-            if not srv.ws_client_acquire(client_key):
+            if not srv.ws_client_acquire_evicting(client_key):
                 self._send_json(
                     {"ok": False, "error": "Too many tunnel sessions from this address"},
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
                 return
             try:
-                self._splice_ws()
+                self._splice_ws(client_key)
             finally:
                 srv.ws_client_release(client_key)
         finally:
             srv.ws_slots.release()
 
-    def _splice_ws(self) -> None:
+    def _splice_ws(self, client_key: str = "") -> None:
         gw = self.server.gateway
         try:
             upstream = socket.create_connection(("127.0.0.1", gw.tunnel_ws_port), timeout=5.0)
@@ -897,13 +960,15 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "Quick Tunnel is not running"}, HTTPStatus.BAD_GATEWAY)
             return
         srv = self.server
-        srv.ws_track(upstream)
+        session = srv.ws_track(upstream, client_key)
         try:
-            self._splice_ws_loop(gw, upstream)
+            self._splice_ws_loop(gw, upstream, session)
         finally:
-            srv.ws_untrack(upstream)
+            srv.ws_untrack(upstream, session)
 
-    def _splice_ws_loop(self, gw: linux_gateway.LinuxVpnGateway, upstream: socket.socket) -> None:
+    def _splice_ws_loop(
+        self, gw: linux_gateway.LinuxVpnGateway, upstream: socket.socket, session: Optional[_WsSession] = None
+    ) -> None:
         client = self.connection
         for sock in (client, upstream):
             try:
@@ -955,6 +1020,8 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                         break  # idle splice: free the thread and the sing-box slot
                     continue
                 last_io = now
+                if session is not None:
+                    session.last_io = now
                 for key, _mask in events:
                     src, dst = key.fileobj, key.data
                     data = src.recv(_SPLICE_CHUNK)  # type: ignore[union-attr]
