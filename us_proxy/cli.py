@@ -1136,6 +1136,7 @@ def _vpn_status_payload(
         "region": str(data.get("region") or "") if running else "",
         "server_city": str(data.get("server_city") or ""),
         "server_region": str(data.get("server_region") or ""),
+        "tunnel_state": str(data.get("tunnel_state") or ""),
         "egress": str(data.get("egress") or EGRESS_DOWN),
         "firewall": bool(data.get("firewall", False)),
         "dns": str(data.get("dns") or ""),
