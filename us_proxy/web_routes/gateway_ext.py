@@ -66,8 +66,16 @@ def _device_config(request: Any, gw: Any, query: Dict[str, Any]) -> Optional[Dic
     return payload
 
 
+def _str_field(body: Dict[str, Any], name: str) -> Any:
+    """``body[name]`` when it is a string or absent; a list or object is a 400, not ``str(...)``."""
+    value = body.get(name)
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return value
+
+
 def _device_add(request: Any, gw: Any, body: Dict[str, Any]) -> Dict[str, Any]:
-    return gw.add_device(body.get("name"), endpoint_host=body.get("endpoint") or None)
+    return gw.add_device(_str_field(body, "name"), endpoint_host=_str_field(body, "endpoint") or None)
 
 
 def _device_remove(request: Any, gw: Any, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -75,7 +83,8 @@ def _device_remove(request: Any, gw: Any, body: Dict[str, Any]) -> Optional[Dict
 
 
 def _device_rename(request: Any, gw: Any, body: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    return _not_found(request, lambda: gw.rename_device(body.get("id"), body.get("name")))
+    name = _str_field(body, "name")
+    return _not_found(request, lambda: gw.rename_device(body.get("id"), name))
 
 
 # -- history / usage ---------------------------------------------------------

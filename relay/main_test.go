@@ -361,6 +361,9 @@ func TestAuthRejected(t *testing.T) {
 			if got := resp.Header.Get("Proxy-Authenticate"); got != `Basic realm="FreeVPN"` {
 				t.Fatalf("Proxy-Authenticate %q", got)
 			}
+			if got := resp.Header.Get("Proxy-Status"); got != "freevpn-relay; error=http_request_denied" {
+				t.Fatalf("Proxy-Status %q", got)
+			}
 		})
 	}
 	_, _, resp := tr.h1Connect(t, echo, "")
@@ -718,6 +721,8 @@ func TestProxyStatusOnErrors(t *testing.T) {
 		{"dns failure", open, "no-such-host.example:443", http.StatusBadGateway, "dns_error"},
 		{"refused", open, refused, http.StatusBadGateway, "connection_refused"},
 		{"bad port", open, "1.1.1.1:0", http.StatusBadRequest, "http_request_error"},
+		{"empty host", open, ":443", http.StatusBadRequest, "http_request_error"},
+		{"empty brackets", open, "[]:443", http.StatusBadRequest, "http_request_error"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1130,5 +1135,23 @@ func TestParseConfigMinProfileVersion(t *testing.T) {
 		if _, err := parseConfig([]string{"--min-profile-version", bad}); err == nil {
 			t.Fatalf("--min-profile-version %s accepted", bad)
 		}
+	}
+}
+
+// The dialer is handed the canonical port: "+443" and "0443" both parse as
+// 443, and the connection must go to exactly that port.
+func TestDialUsesCanonicalPort(t *testing.T) {
+	echo := echoServer(t)
+	_, port, _ := net.SplitHostPort(echo)
+	rl := newRelay(config{AllowPrivate: true, MaxTunnels: 1}, testKey, nil)
+	for _, target := range []string{"127.0.0.1:+" + port, "127.0.0.1:0" + port, "[127.0.0.1]:" + port} {
+		conn, err := rl.dial(context.Background(), target)
+		if err != nil {
+			t.Fatalf("%s: %v", target, err)
+		}
+		if got := conn.RemoteAddr().String(); got != echo {
+			t.Fatalf("%s dialed %s, want %s", target, got, echo)
+		}
+		conn.Close()
 	}
 }

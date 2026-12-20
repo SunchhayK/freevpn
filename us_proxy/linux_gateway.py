@@ -41,6 +41,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -224,6 +225,11 @@ RELAY_EVENTS = ("connect", "activity", "disconnect")
 RELAY_COUNTER_MAX = 2**53
 #: Largest profile version a relay event may report (freevpn-relay's cap too).
 RELAY_PROFILE_VERSION_MAX = 10000
+#: ``relay_profile_outdated`` stays set this long after the last CONNECT from
+#: an outdated profile. A phone that still has one keeps refreshing it (iOS
+#: sends a CONNECT per flow); one that deleted it and switched to Hiddify, as
+#: the notice suggests, never sends a current-version CONNECT to clear it.
+RELAY_OUTDATED_WINDOW = 10 * 60.0
 #: Phone Setup version the PWA must have completed. A browser that finished
 #: an older setup is sent through Phone Setup again, so existing iPhones pick
 #: up the current relay profile (or switch to Hiddify). Raise it with
@@ -322,13 +328,32 @@ def _default_runner(
 
 
 def _write_private(path: Path, text: str, mode: int = 0o600) -> None:
+    """Replace ``path`` with ``text`` atomically (temp file, fsync, rename).
+
+    Secrets live here (tunnel UUID, relay and profile keys, WireGuard keys):
+    a truncated one after a power cut or a full disk would invalidate every
+    installed phone profile, so a failed write must leave the old file whole.
+    """
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     try:
-        os.write(fd, text.encode("utf-8"))
-    finally:
+        os.fchmod(fd, mode)
+        data = text.encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
+        os.fsync(fd)
         os.close(fd)
-    os.chmod(str(path), mode)
+        fd = -1
+        os.replace(tmp, str(path))
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _pid_alive(pid: Optional[int], *, comm: Optional[str] = None) -> bool:
@@ -601,6 +626,9 @@ class LinuxVpnGateway:
         self._tunnel_last_traffic_at = 0.0
         self._tunnel_rx_bytes = 0
         self._tunnel_tx_bytes = 0
+        # The share of _tunnel_active_conns that freevpn-relay reported. A
+        # relay that dies with tunnels open never sends their disconnects.
+        self._relay_active_conns = 0
         # Apple Network Relay (freevpn-relay). relay_key_file is the TLS
         # private key; the relay auth secret lives in tunnel/relay_key.
         self.relay_host = _clean_relay_host(relay_host)
@@ -814,6 +842,10 @@ class LinuxVpnGateway:
                 if isinstance(raw.get("bad_servers"), list):
                     self._state["bad_servers"] = list(raw["bad_servers"])
                 requested = self._normalize_provider(raw.get("requested_provider"))
+                if requested is not None and requested != HOME_PROVIDER_ID and (
+                    requested not in vpn_providers.PROVIDERS
+                ):
+                    requested = None  # a provider this version no longer has: back to Auto
                 self._requested_provider = requested
                 self._state["requested_provider"] = requested or ""
                 self._state["auto_provider"] = requested is None
@@ -846,21 +878,20 @@ class LinuxVpnGateway:
             pass
 
     def _save_state(self) -> None:
+        # Atomic: a truncated gateway.state reads as no state at all, which
+        # would forget a user disconnect (relay auto-connect block) and an
+        # armed kill switch across the restart.
         try:
-            self.ovpn_dir.mkdir(parents=True, exist_ok=True)
-            self.state_file.write_text(
-                json.dumps(
-                    {
-                        **self._state,
-                        "user_disconnected": self._user_disconnected,
-                        "relay_auto_connect_blocked": self._relay_auto_connect_blocked,
-                    },
-                    indent=2,
-                    sort_keys=True,
-                ),
-                encoding="utf-8",
+            gateway_store.write_json_atomic(
+                self.state_file,
+                {
+                    **self._state,
+                    "user_disconnected": self._user_disconnected,
+                    "relay_auto_connect_blocked": self._relay_auto_connect_blocked,
+                },
+                mode=0o644,
             )
-        except OSError:
+        except (OSError, TypeError, ValueError):
             pass
 
     # -- bootstrap: policy routing, WireGuard, firewall ----------------------
@@ -2546,6 +2577,7 @@ class LinuxVpnGateway:
         if not binary:
             self._relay_ready = False
             return
+        self._forget_relay_tunnels()
         log_fp = open(self.tunnel_dir / "relay.log", "ab")
         try:
             self._relay_proc = subprocess.Popen(
@@ -2564,6 +2596,19 @@ class LinuxVpnGateway:
                 break
             time.sleep(0.2)
         self._relay_ready = self._relay_proc.poll() is None
+
+    def _forget_relay_tunnels(self) -> None:
+        """Drop the tunnels a dead freevpn-relay still had open from the stats.
+
+        Their disconnect events never come, so the phone would look connected
+        forever: ``tunnel_connected`` and ``phone_direct_active`` stuck on, and
+        no later relay connect counted as a phone arriving (auto-connect).
+        A new relay process starts with no tunnels.
+        """
+        with self._tunnel_lock:
+            stale, self._relay_active_conns = self._relay_active_conns, 0
+            if stale:
+                self._tunnel_active_conns = max(0, self._tunnel_active_conns - stale)
 
     def _relay_alive(self) -> bool:
         if not self.relay_enabled:
@@ -2636,7 +2681,9 @@ class LinuxVpnGateway:
         return {
             "setup_version": self.setup_version,
             "relay_profile_version": mobileconfig.PROFILE_VERSION,
-            "relay_profile_outdated": bool(self.relay_enabled and outdated_at),
+            "relay_profile_outdated": bool(
+                self.relay_enabled and outdated_at and time.time() - outdated_at < RELAY_OUTDATED_WINDOW
+            ),
             "app_version": __version__,
         }
 
@@ -2738,10 +2785,16 @@ class LinuxVpnGateway:
                 # must not look connected.
                 return
         if event == "connect":
+            with self._tunnel_lock:
+                self._relay_active_conns += 1
             self.record_tunnel_connect(source="relay")
         elif event == "disconnect":
             if rx_n or tx_n:
                 self.record_tunnel_activity(rx_n, tx_n)
+            with self._tunnel_lock:
+                if self._relay_active_conns <= 0:
+                    return  # its connect was counted by a relay process that has since died
+                self._relay_active_conns -= 1
             self.record_tunnel_disconnect()
         else:
             self.record_tunnel_activity(rx_n, tx_n)
@@ -2947,6 +3000,19 @@ class LinuxVpnGateway:
             return None
         return cleaned
 
+    def _known_provider(self, provider: Optional[str]) -> Optional[str]:
+        """:meth:`_normalize_provider`, refusing ids no provider (or the Home
+        Server exit) answers to with ``ValueError`` before any state changes.
+
+        A PWA can keep a provider pinned in localStorage after an update
+        removed it; dialing it used to stop the running tunnel first.
+        """
+        prov = self._normalize_provider(provider)
+        if prov is None or prov == HOME_PROVIDER_ID or prov in vpn_providers.PROVIDERS:
+            return prov
+        known = ", ".join([*vpn_providers.PROVIDERS, HOME_PROVIDER_ID])
+        raise ValueError(f"Unknown VPN provider {prov[:40]!r}; choose from: auto, {known}")
+
     def _probe_enabled(self) -> bool:
         return self._prober is not None or self._runner is _default_runner
 
@@ -2990,7 +3056,7 @@ class LinuxVpnGateway:
         force: bool = False,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
-        prov = self._normalize_provider(provider)
+        prov = self._known_provider(provider)
         with_home = prov in (None, HOME_PROVIDER_ID) and self._home_available(target)
         if prov == HOME_PROVIDER_ID:
             # The home exit is never probed over OpenVPN UDP/TCP: it is local.
@@ -3035,7 +3101,7 @@ class LinuxVpnGateway:
         }
 
     def list_countries(self, *, provider: Optional[str] = None) -> Dict[str, Any]:
-        prov = self._normalize_provider(provider)
+        prov = self._known_provider(provider)
         if prov == HOME_PROVIDER_ID:
             countries: List[Dict[str, Any]] = []
             errors: Dict[str, str] = {}
@@ -3719,6 +3785,84 @@ class LinuxVpnGateway:
         _resume: bool = False,
         _automatic: bool = False,
     ) -> Dict[str, Any]:
+        """Connect to ``country``; see :meth:`_connect`.
+
+        Bad input (unknown country or provider) raises ``ValueError`` before
+        anything changes. Any other failure past that point still settles
+        the state before it propagates: ``connecting`` is cleared and the
+        error recorded, or the PWA would spin on "Connecting..." forever and
+        the watchdog, which waits for a connect in flight, would never step in.
+        """
+        gen = self._connect_gen
+        geo.normalize_country(country)
+        self._known_provider(provider)
+        try:
+            return self._connect(
+                gen=gen,
+                country=country,
+                provider=provider,
+                server_id=server_id,
+                killswitch=killswitch,
+                index=index,
+                timeout=timeout,
+                _from_rotate=_from_rotate,
+                _end_reason=_end_reason,
+                _resume=_resume,
+                _automatic=_automatic,
+            )
+        except Exception as exc:
+            self._settle_failed_connect(gen, exc)
+            raise
+
+    def _settle_failed_connect(self, gen: int, exc: BaseException) -> None:
+        """Leave a consistent state after ``connect`` raised mid-flight."""
+        with self._lock:
+            if self._connect_cancelled(gen) or not self._state.get("connecting"):
+                return  # disconnect() owns the state now, or the tunnel came up
+            running_vpn = self._is_openvpn_running()
+        if running_vpn:
+            self._stop_openvpn_process()
+            self._route_changed()
+        if isinstance(exc, (ValueError, LinuxGatewayError, vpn_providers.VpnProviderError)):
+            message = str(exc)
+        else:
+            message = "Connect failed unexpectedly; see the gateway log."
+            print(f"connect failed: {type(exc).__name__}", flush=True)
+        with self._lock:
+            if self._connect_cancelled(gen):
+                return
+            self._state.update(
+                {
+                    "running": False,
+                    "connecting": False,
+                    "status_detail": "",
+                    "pid": None,
+                    "tunnel_if": "",
+                    "egress": EGRESS_DOWN,
+                    "error": message,
+                }
+            )
+            try:
+                self._apply_firewall(vpn_running=False)
+            except Exception:
+                pass  # recorded in firewall_error and retried by the watchdog
+            self._save_state()
+
+    def _connect(
+        self,
+        *,
+        gen: int,
+        country: str = "US",
+        provider: Optional[str] = None,
+        server_id: Optional[str] = None,
+        killswitch: Optional[bool] = None,
+        index: int = 0,
+        timeout: float = CONNECT_TIMEOUT,
+        _from_rotate: bool = False,
+        _end_reason: Optional[str] = None,
+        _resume: bool = False,
+        _automatic: bool = False,
+    ) -> Dict[str, Any]:
         """Connect to ``country``; Auto mode (no ``provider``) picks the fastest provider.
 
         Before dialing, a few relays per provider are latency-probed in
@@ -3742,7 +3886,6 @@ class LinuxVpnGateway:
         OpenVPN it started and returns without touching the state that
         :meth:`disconnect` then settles.
         """
-        gen = self._connect_gen
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
         if not _automatic and not _resume and not self._wd_reconnecting:
@@ -4368,6 +4511,10 @@ class LinuxVpnGateway:
         The Home Server exit has a single direct route, so rotating it is a
         no-op that reports :data:`HOME_ROTATE_MESSAGE`.
         """
+        if country:
+            geo.normalize_country(country)
+        if provider is not None:
+            self._known_provider(provider)
         noop = self._home_rotate_noop(country, provider)
         if noop is not None:
             return noop
@@ -4458,7 +4605,7 @@ class LinuxVpnGateway:
         _automatic: bool = False,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
-        prov = self._normalize_provider(provider)
+        prov = self._known_provider(provider)
         if not _automatic and not _resume:
             self._clear_relay_block()
         detail = f"Fetching {geo.country_name(target)} servers..."
@@ -4513,6 +4660,8 @@ class LinuxVpnGateway:
         provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country) if country else None
+        if provider is not None:
+            self._known_provider(provider)
         noop = self._home_rotate_noop(target, provider)
         if noop is not None:
             return noop
@@ -4543,9 +4692,35 @@ class LinuxVpnGateway:
     def stop_watchdog(self) -> None:
         self._watchdog_stop.set()
 
-    def _watchdog_failover(self, reason: str) -> str:
-        """Blacklist the active relay and reconnect to the next one in the same country."""
+    def _watchdog_busy(self) -> bool:
+        """A connect, disconnect or async job is in flight. Caller holds ``_lock``."""
+        return bool(
+            self._state.get("connecting")
+            or self._state.get("disconnecting")
+            or (self._async_thread is not None and self._async_thread.is_alive())
+        )
+
+    def _watchdog_stale(self, tunnel: Any) -> bool:
+        """The user acted since the tick judged ``tunnel``. Caller holds ``_lock``."""
+        return bool(
+            self._user_disconnected
+            or self._home_mode()
+            or self._watchdog_busy()
+            or self._state.get("connected_at") != tunnel
+        )
+
+    def _watchdog_failover(self, reason: str, tunnel: Any = None) -> str:
+        """Blacklist the active relay and reconnect to the next one in the same country.
+
+        ``tunnel`` is the ``connected_at`` the tick judged. The tick probes
+        the egress outside every lock, for seconds, so a user disconnect or
+        connect may have happened since: then the verdict is stale and the
+        watchdog stands down instead of blacklisting the relay and redialing
+        over the user's choice.
+        """
         with self._lock:
+            if self._watchdog_stale(tunnel):
+                return "idle"
             if self._wd_retries >= WATCHDOG_MAX_RETRIES:
                 if not self._state.get("error"):
                     self._state["error"] = (
@@ -4576,11 +4751,7 @@ class LinuxVpnGateway:
             return "firewall_retry"
 
         with self._lock:
-            busy = bool(
-                self._state.get("connecting")
-                or self._state.get("disconnecting")
-                or (self._async_thread is not None and self._async_thread.is_alive())
-            )
+            busy = self._watchdog_busy()
             if self._home_mode():
                 # eth0 is the exit: nothing to fail over to, never dial OpenVPN.
                 return "home"
@@ -4589,9 +4760,10 @@ class LinuxVpnGateway:
             proc_alive = self._is_openvpn_running()
             tun_up = proc_alive and self._is_tun_up()
             country = str(self._state.get("country") or "US").upper()
+            tunnel = self._state.get("connected_at")
 
         if not tun_up:
-            return self._watchdog_failover("Relay dropped")
+            return self._watchdog_failover("Relay dropped", tunnel)
 
         rx, _tx = _read_sys_net_bytes(TUN_INTERFACE)
         now = time.monotonic()
@@ -4613,11 +4785,13 @@ class LinuxVpnGateway:
                 self._wd_retries = 0
             return "healthy"
         with self._lock:
+            if self._watchdog_stale(tunnel):
+                return "idle"
             self._wd_probe_failures += 1
             failures = self._wd_probe_failures
         if failures < 2:
             return "probe_failed"
-        return self._watchdog_failover("Relay stopped passing traffic")
+        return self._watchdog_failover("Relay stopped passing traffic", tunnel)
 
     # -- session history + data usage ----------------------------------------
 
@@ -4627,7 +4801,13 @@ class LinuxVpnGateway:
             if self._history.active is None:
                 self._usage_last = None
                 return
-            rx, tx = self._egress_bytes()
+            try:
+                rx, tx = self._egress_bytes()
+            except (OSError, subprocess.SubprocessError):
+                # A fork refused under pids_limit (home mode reads iptables):
+                # keep the baseline and credit the bytes on the next sample.
+                # Raising here would strand a disconnect mid-way.
+                return
             last = self._usage_last
             self._usage_last = (rx, tx)
             if last is None or rx < last[0] or tx < last[1]:
@@ -4761,6 +4941,11 @@ class LinuxVpnGateway:
         if not ac.get("enabled") or self._is_openvpn_running():
             return False
         country = ac.get("country") or "US"
+        try:
+            provider = self._known_provider(ac.get("provider"))
+        except ValueError:
+            provider = None  # saved before an update removed it: Auto, not a failed boot
+        ac = {**ac, "provider": provider}
         if self._resume_country is not None:
             # The resume rides along so the kill switch stays closed while dialing.
             self.connect_async(country=country, provider=ac.get("provider"), _resume=True)
@@ -4839,6 +5024,44 @@ class LinuxVpnGateway:
         return self.tailscale_status()
 
     def status(self, *, check_egress: bool = False) -> Dict[str, Any]:
+        """Gateway status for the PWA. ``check_egress`` refreshes the exit IP first.
+
+        The egress probe can take seconds (longer when its HTTPS sources
+        stall and the geo lookup falls back provider by provider), so it runs
+        before ``_lock`` is taken: a Disconnect tapped meanwhile is not held up.
+        """
+        if check_egress:
+            self._refresh_egress()
+        return self._status()
+
+    def _refresh_egress(self) -> None:
+        """Probe the exit outside ``_lock``; store it only if the same tunnel is still up."""
+        with self._lock:
+            up = bool(self._state.get("running")) and not (
+                self._state.get("connecting") or self._state.get("disconnecting")
+            )
+            tunnel = self._state.get("connected_at")
+            home_mode = self._home_mode()
+        if not up:
+            return
+        info = self._probe_egress()
+        if info is None:
+            return
+        with self._lock:
+            if (
+                not self._state.get("running")
+                or self._state.get("connecting")
+                or self._state.get("disconnecting")
+                or self._state.get("connected_at") != tunnel
+            ):
+                return  # the tunnel changed while we probed: the answer is stale
+            self._state["ip"] = info.ip
+            city, region = self._egress_location(info)
+            if city or (not home_mode and not self._state.get("city")):
+                self._state["city"] = city
+                self._state["region"] = region
+
+    def _status(self) -> Dict[str, Any]:
         # `tailscale status` can take seconds: never run it under _lock.
         ts = self._status_tailscale()
         with self._lock:
@@ -4851,7 +5074,13 @@ class LinuxVpnGateway:
                 alive = bool(verified_running and not connecting and not disconnecting)
             else:
                 proc_alive = self._is_openvpn_running()
-                tun_up = self._is_tun_up() if proc_alive else False
+                try:
+                    tun_up = self._is_tun_up() if proc_alive else False
+                except (OSError, subprocess.SubprocessError):
+                    # `ip` could not run (fork refused under pids_limit, or it
+                    # hung): no verdict, so the last one stands rather than a
+                    # 500 or a healthy tunnel marked dropped.
+                    tun_up = proc_alive and verified_running
                 # Only report running when OpenVPN is alive, tun0 actually exists,
                 # egress was verified, and no connect/disconnect transition is active.
                 alive = bool(
@@ -4875,21 +5104,24 @@ class LinuxVpnGateway:
                 self._apply_firewall(vpn_running=False)
                 self._save_state()
 
-            if alive and check_egress:
-                info = self._probe_egress()
-                if info is not None:
-                    self._state["ip"] = info.ip
-                    city, region = self._egress_location(info)
-                    if city or (not home_mode and not self._state.get("city")):
-                        self._state["city"] = city
-                        self._state["region"] = region
-
-            bytes_in, bytes_out = self._egress_bytes() if alive else (0, 0)
+            try:
+                bytes_in, bytes_out = self._egress_bytes() if alive else (0, 0)
+            except (OSError, subprocess.SubprocessError):
+                bytes_in, bytes_out = 0, 0
             if alive:
                 mode = "home" if home_mode else "vpn"
             else:
                 mode = "idle"
-            wg = self.wireguard_stats()
+            try:
+                wg = self.wireguard_stats()
+            except (OSError, subprocess.SubprocessError):
+                wg = {
+                    "wg_ready": self._wg_ready,
+                    "wg_peer_connected": False,
+                    "wg_last_handshake": 0,
+                    "wg_rx_bytes": 0,
+                    "wg_tx_bytes": 0,
+                }
             return {
                 "ok": True,
                 "running": alive,

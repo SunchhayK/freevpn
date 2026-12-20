@@ -461,11 +461,19 @@ func (rl *relay) dial(ctx context.Context, target string) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errBadTarget, err)
 	}
-	if p, err := strconv.Atoi(port); err != nil || p <= 0 || p > 65535 {
+	p, err := strconv.Atoi(port)
+	if err != nil || p <= 0 || p > 65535 {
 		return nil, fmt.Errorf("%w: bad port %q", errBadTarget, port)
 	}
+	// Dial the canonical port: Atoi and the dialer both accept "+443".
+	port = strconv.Itoa(p)
+	host = strings.Trim(host, "[]")
+	if host == "" {
+		// Not a DNS failure: iOS must not blame the relay's resolver.
+		return nil, fmt.Errorf("%w: empty host", errBadTarget)
+	}
 	var addrs []netip.Addr
-	if ip, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+	if ip, err := netip.ParseAddr(host); err == nil {
 		addrs = []netip.Addr{ip.Unmap()}
 	} else {
 		ips, err := rl.resolver.LookupNetIP(ctx, "ip4", host)
@@ -599,6 +607,8 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// An outdated profile (rotated relay key) shows up here.
 		rl.logf("CONNECT %s -> %d (unauthorized)", logTarget(target), http.StatusProxyAuthRequired)
 		w.Header().Set("Proxy-Authenticate", `Basic realm="FreeVPN"`)
+		// Like every other refusal: iOS shows "Unknown server error" without it.
+		w.Header().Set("Proxy-Status", "freevpn-relay; error=http_request_denied")
 		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
 		return
 	}
