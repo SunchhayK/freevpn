@@ -657,7 +657,9 @@ class TransferEncodingTests(ServerTestCase):
             head = origin.requests[-1].decode("latin-1")
             self.assertEqual(head.lower().count("content-length:"), 1)
             self.assertIn("Content-Length: 5\r\n", head)
-            self.assertNotIn("05", head)
+            # The canonical value replaces "05"; match the header, not the whole
+            # head (the origin's ephemeral port can contain "05" too).
+            self.assertNotRegex(head, r"(?i)content-length: 05\r\n")
             self.assertIn("X-Keep: 1\r\n", head)
             self.assertEqual(origin.bodies[-1], b"hello")
             # Content-Length: 0 is forwarded as such; no header means no header.
