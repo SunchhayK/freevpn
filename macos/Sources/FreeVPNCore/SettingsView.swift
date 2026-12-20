@@ -145,7 +145,21 @@ struct GeneralSettingsPane: View {
                             .controlSize(.small)
                     }
                 }
-                Toggle("Connect automatically when FreeVPN starts", isOn: $settings.autoConnectOnLaunch)
+                Toggle(isOn: $settings.autoConnectOnLaunch) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Connect automatically when FreeVPN starts")
+                        // Without the helper the launch connect is skipped (it
+                        // would be a password prompt at login); say so here
+                        // instead of letting the toggle silently do nothing.
+                        if settings.autoConnectOnLaunch && !store.isOneClickEnabled
+                            && (store.helperStatus != nil || store.status.helperInstalled != nil) {
+                            Text("Turn on One-Click Connect in Connection first. Without it FreeVPN won't connect at login.")
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
             }
 
             Section {
