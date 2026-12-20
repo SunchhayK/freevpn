@@ -193,9 +193,6 @@ class TestTokenRotationMidSession(SecurityTestCase):
         self.assertEqual((Path(self._tmp.name) / "web_token").read_text().strip(), new)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 from test_web_security import TestTunnelSplice as _SpliceBase, _recv_all  # noqa: E402
 
@@ -241,3 +238,53 @@ class TestPerClientCapEvictsIdleSplices(unittest.TestCase):
         second.close()
         self.assertIn(b" 503 ", resp.split(b"\r\n", 1)[0])
         self.assertEqual(self.server.srv.ws_clients(), {"127.0.0.1": 1})
+
+    def test_concurrent_waiters_each_evict_their_own_splice(self):
+        # A page load opens several flows at once through one full client
+        # key: each must close its own idle splice, not all the same one.
+        import threading
+        import time
+
+        srv = self.server.srv
+        srv.ws_per_client = 4
+        key = "203.0.113.7"
+
+        class FakeUpstream:
+            def __init__(self):
+                self.shutdowns = 0
+
+            def shutdown(self, _how):
+                self.shutdowns += 1
+                if self.shutdowns == 1:
+                    # Its splice thread notices a moment later and gives the slot back.
+                    threading.Timer(0.3, lambda: (srv.ws_untrack(self, sessions[self]),
+                                                  srv.ws_client_release(key))).start()
+
+        sessions = {}
+        for _ in range(4):
+            self.assertTrue(srv.ws_client_acquire(key))
+            up = FakeUpstream()
+            sessions[up] = srv.ws_track(up, key)
+            sessions[up].last_io -= 120  # idle for two minutes
+        start = threading.Barrier(3)
+        results = []
+
+        def acquire():
+            start.wait()
+            results.append(srv.ws_client_acquire_evicting(key))
+
+        threads = [threading.Thread(target=acquire) for _ in range(3)]
+        began = time.monotonic()
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        took = time.monotonic() - began
+        self.assertEqual(results, [True, True, True])
+        self.assertEqual(sorted(up.shutdowns for up in sessions), [0, 1, 1, 1])
+        self.assertLess(took, 1.5)  # nobody sat out WS_EVICT_WAIT
+        self.assertEqual(srv.ws_clients(), {key: 4})
+
+
+if __name__ == "__main__":
+    unittest.main()

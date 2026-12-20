@@ -245,12 +245,15 @@ class _RateLimiter:
 class _WsSession:
     """One live /ws splice: its client key, sing-box socket and last byte time."""
 
-    __slots__ = ("key", "upstream", "last_io")
+    __slots__ = ("key", "upstream", "last_io", "evicting")
 
     def __init__(self, key: str, upstream: socket.socket) -> None:
         self.key = key
         self.upstream = upstream
         self.last_io = time.monotonic()
+        # Claimed by one ws_client_acquire_evicting caller, under
+        # _ws_clients_lock, so concurrent callers each close their own.
+        self.evicting = False
 
 
 class GatewayHTTPServer(ThreadingHTTPServer):
@@ -317,18 +320,27 @@ class GatewayHTTPServer(ThreadingHTTPServer):
         Only splices with no byte in either direction for WS_EVICT_IDLE are
         closed, longest idle first and just enough for one more; then this
         waits up to WS_EVICT_WAIT for their threads to give the slots back.
-        A client whose splices are all busy still gets False (a 503).
+        Each caller claims its victims, so concurrent callers for one key
+        (a page load opening several flows at once) close one splice each
+        instead of all picking the same one. A client whose splices are all
+        busy, or already claimed, still gets False (a 503).
         """
         if self.ws_client_acquire(key):
             return True
         now = time.monotonic()
         with self._ws_clients_lock:
             idle = sorted(
-                (sess for sess in self._ws_sessions if sess.key == key and now - sess.last_io >= WS_EVICT_IDLE),
+                (
+                    sess
+                    for sess in self._ws_sessions
+                    if sess.key == key and not sess.evicting and now - sess.last_io >= WS_EVICT_IDLE
+                ),
                 key=lambda sess: sess.last_io,
             )
             surplus = self._ws_clients.get(key, 0) - self.ws_per_client + 1
             victims = idle[: max(1, surplus)] if idle else []
+            for sess in victims:
+                sess.evicting = True
         if not victims:
             return False
         for sess in victims:
@@ -877,6 +889,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 body.get("rx", 0),
                 body.get("tx", 0),
                 profile_version=body.get("profile_version"),
+                active=body.get("active"),
             )
         except (ValueError, OverflowError) as exc:
             self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)

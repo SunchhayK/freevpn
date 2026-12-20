@@ -1155,3 +1155,133 @@ func TestDialUsesCanonicalPort(t *testing.T) {
 		conn.Close()
 	}
 }
+
+func TestEventsCarryTheOpenTunnelCount(t *testing.T) {
+	sink, n := newEventSink(t)
+	echo := echoServer(t)
+	tr := startRelay(t, true, n)
+	resp, pw := tr.h2Connect(t, echo, keyHeaders())
+	roundTrip(t, pw, resp.Body, "one")
+	sink.waitFor(t, "connect", func(ev event) bool { return ev.Event == "connect" && ev.Active == 1 })
+	pw.Close()
+	_, _ = io.ReadAll(resp.Body)
+	sink.waitFor(t, "disconnect", func(ev event) bool { return ev.Event == "disconnect" && ev.Active == 0 })
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, raw := range sink.raw {
+		// Always present, 0 included: the gateway resyncs to it.
+		if _, has := raw["active"]; !has {
+			t.Fatalf("%v event has no active count", raw)
+		}
+	}
+}
+
+func TestEventCountsFollowQueueOrder(t *testing.T) {
+	sink, n := newEventSink(t)
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n.sendDelta(event{Event: "connect"}, 1)
+			n.sendDelta(event{Event: "disconnect"}, -1)
+		}()
+	}
+	wg.Wait()
+	deadline := time.Now().Add(5 * time.Second)
+	for sink.count(func(event) bool { return true }) < 100 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	// Delivered in the order they were counted: the last one says 0, and no
+	// connect ever reports fewer tunnels than the event before it implies.
+	prev := int64(0)
+	for _, ev := range sink.events {
+		want := prev + 1
+		if ev.Event == "disconnect" {
+			want = prev - 1
+		}
+		if ev.Active != want {
+			t.Fatalf("event %+v after count %d", ev, prev)
+		}
+		prev = ev.Active
+	}
+	if prev != 0 {
+		t.Fatalf("final count %d", prev)
+	}
+}
+
+func TestLostEventIsResynced(t *testing.T) {
+	var mu sync.Mutex
+	var events []event
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var ev event
+		_ = json.NewDecoder(r.Body).Decode(&ev)
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Event == "disconnect" {
+			// The gateway is stalled: this POST fails like a timeout would.
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		events = append(events, ev)
+	}))
+	defer gw.Close()
+	n := newNotifier(gw.URL, "internal-secret")
+	n.sendDelta(event{Event: "connect"}, 1)
+	n.sendDelta(event{Event: "disconnect"}, -1)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		for _, ev := range events {
+			if ev.Event == "activity" && ev.Active == 0 && ev.RX == 0 && ev.TX == 0 {
+				mu.Unlock()
+				if n.lost.Load() {
+					t.Fatal("resync delivered but still marked lost")
+				}
+				return
+			}
+		}
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	t.Fatalf("no resync after a lost disconnect: %+v", events)
+}
+
+func TestDroppedEventIsMarkedLost(t *testing.T) {
+	n := &notifier{queue: make(chan event, 1)} // no run(): the queue stays full
+	n.sendDelta(event{Event: "connect"}, 1)
+	if n.lost.Load() {
+		t.Fatal("queued event marked lost")
+	}
+	n.sendDelta(event{Event: "disconnect"}, -1)
+	if !n.lost.Load() {
+		t.Fatal("dropped event not marked lost")
+	}
+	if n.active != 0 {
+		t.Fatalf("count %d after a dropped disconnect, want 0", n.active)
+	}
+}
+
+func TestRejectedEventIsNotRetried(t *testing.T) {
+	done := make(chan struct{}, 4)
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden) // a wrong key stays wrong: no resync loop
+		done <- struct{}{}
+	}))
+	defer gw.Close()
+	n := newNotifier(gw.URL, "wrong")
+	n.sendDelta(event{Event: "connect"}, 1)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("event never posted")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n.lost.Load() {
+		t.Fatal("a 4xx answer marked the event lost")
+	}
+}
