@@ -4905,6 +4905,11 @@ class LinuxVpnGateway:
         if not ac.get("enabled") or self._is_openvpn_running():
             return False
         country = ac.get("country") or "US"
+        try:
+            provider = self._known_provider(ac.get("provider"))
+        except ValueError:
+            provider = None  # saved before an update removed it: Auto, not a failed boot
+        ac = {**ac, "provider": provider}
         if self._resume_country is not None:
             # The resume rides along so the kill switch stays closed while dialing.
             self.connect_async(country=country, provider=ac.get("provider"), _resume=True)

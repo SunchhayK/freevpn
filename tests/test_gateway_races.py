@@ -267,3 +267,23 @@ class TestStateSurvivesAFailedWrite(unittest.TestCase):
             self.assertEqual((Path(tmp) / "tunnel" / "relay_key").read_text(), "k" * 64 + "\n")
             leftovers = [p.name for p in Path(tmp).rglob(".*.tmp")]
             self.assertEqual(leftovers, [])
+
+
+class TestBootWithAStaleProvider(unittest.TestCase):
+    def test_boot_auto_connect_with_a_removed_provider_dials_auto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner = make_gateway(tmp)
+            gw._schedule.update({"auto_connect": {"enabled": True, "country": "US"}})
+            # Written by an older version whose provider list had this id.
+            gw._schedule._data["auto_connect"]["provider"] = "removed-provider"
+            seen = {}
+
+            def fake_connect(**kwargs):
+                seen.update(kwargs)
+                return {}
+
+            with mock.patch.object(gw, "connect", side_effect=fake_connect):
+                gw.bootstrap()  # must not raise
+                gw._async_thread.join(5)
+            self.assertEqual(seen["country"], "US")
+            self.assertIsNone(seen["provider"])
