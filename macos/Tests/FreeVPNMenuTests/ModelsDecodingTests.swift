@@ -332,4 +332,86 @@ final class ModelsDecodingTests: XCTestCase {
         XCTAssertEqual(refreshed.bestPingMs, 18)
         XCTAssertEqual(refreshed.providers, ["riseup"])
     }
+
+    /// One number written as 25.6 or "1194" (a state file from an older CLI,
+    /// a hand-edited cache) used to fail the whole status decode, and the
+    /// popover showed "The data couldn't be read because it isn't in the
+    /// correct format." instead of the tunnel. Optional numbers are now read
+    /// leniently; a value that is no number at all becomes nil.
+    func testNumbersInAnyJSONShapeNeverFailTheWholeStatus() throws {
+        let json = """
+        {
+          "ok": true,
+          "running": true,
+          "pid": 4242.0,
+          "country": "JP",
+          "ping_ms": 87.6,
+          "measured_ping_ms": "91",
+          "speed_mbps": "37.5",
+          "connected_at": 1797497376,
+          "bytes_in": 1.5e3,
+          "bytes_out": -4,
+          "servers": [{"ip": "219.100.37.109", "port": "443", "proto": "tcp"}],
+          "helper_installed": null,
+          "stop_reason": null,
+          "stopped_at": null
+        }
+        """
+        let status = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(json.utf8))
+        XCTAssertTrue(status.running)
+        XCTAssertEqual(status.pid, 4242)
+        XCTAssertEqual(status.pingMs, 88)
+        XCTAssertEqual(status.speedMbps, 37.5)
+        XCTAssertEqual(status.connectedAt, 1_797_497_376)
+        XCTAssertEqual(status.bytesIn, 1_500)
+        XCTAssertEqual(status.bytesOut, 0)
+        XCTAssertEqual(status.servers.first?.port, 443)
+        XCTAssertNil(status.helperInstalled)
+        XCTAssertEqual(status.stopReason, "")
+
+        let junk = try JSONDecoder().decode(
+            VPNStatusResponse.self,
+            from: Data(#"{"ok": true, "running": true, "pid": "n/a", "ping_ms": {"x": 1}, "bytes_in": "lots"}"#.utf8)
+        )
+        XCTAssertTrue(junk.running)
+        XCTAssertNil(junk.pid)
+        XCTAssertNil(junk.pingMs)
+        XCTAssertEqual(junk.bytesIn, 0)
+    }
+
+    func testListsSurviveFractionalCountsAndNullNames() throws {
+        let countries = try JSONDecoder().decode(CountriesResponse.self, from: Data("""
+        {"ok": true, "countries": [
+          {"code": "JP", "name": null, "servers": 18.0, "best_ping_ms": 95.4,
+           "provider_details": [{"id": "vpngate", "name": null, "servers": "12", "best_ping_ms": 95.4, "measured_ping_ms": 96.2}]}
+        ]}
+        """.utf8))
+        XCTAssertEqual(countries.countries.first?.name, "JP")
+        XCTAssertEqual(countries.countries.first?.servers, 18)
+        XCTAssertEqual(countries.countries.first?.bestPingMs, 95)
+        XCTAssertEqual(countries.countries.first?.providerDetails.first?.name, "vpngate")
+        XCTAssertEqual(countries.countries.first?.providerDetails.first?.servers, 12)
+        XCTAssertEqual(countries.countries.first?.providerDetails.first?.measuredPingMs, 96)
+
+        let providers = try JSONDecoder().decode(ProvidersResponse.self, from: Data(#"""
+        {"ok": true, "providers": [{"id": "riseup", "name": null, "server_count": 8.0, "country_count": null}]}
+        """#.utf8))
+        XCTAssertEqual(providers.providers.first?.name, "riseup")
+        XCTAssertEqual(providers.providers.first?.serverCount, 8)
+
+        let servers = try JSONDecoder().decode(ServersResponse.self, from: Data(#"""
+        {"ok": true, "servers": [{"id": "s1", "port": "1194", "score": 9000.7, "ping_ms": 30.2, "sessions": null, "uptime": 3600.0, "speed_mbps": 90}]}
+        """#.utf8))
+        let server = try XCTUnwrap(servers.servers.first)
+        XCTAssertEqual(server.port, 1194)
+        XCTAssertEqual(server.score, 9001)
+        XCTAssertEqual(server.pingMs, 30)
+        XCTAssertEqual(server.sessions, 0)
+        XCTAssertEqual(server.uptime, 3600)
+        XCTAssertEqual(server.speedMbps, 90)
+
+        let speed = try JSONDecoder().decode(SpeedTestResponse.self, from: Data(#"{"ok": true, "download_mbps": "12.5", "latency_ms": 30}"#.utf8))
+        XCTAssertEqual(speed.downloadMbps, 12.5)
+        XCTAssertEqual(speed.latencyMs, 30)
+    }
 }
