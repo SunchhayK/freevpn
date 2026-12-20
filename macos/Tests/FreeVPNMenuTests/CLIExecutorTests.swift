@@ -113,7 +113,9 @@ final class CLIExecutorTests: XCTestCase {
         let exec = ProcessCLIExecutor(cliPath: "/bin/sh", timeoutPolicy: { _ in 0.5 }, killGrace: 1)
         let started = Date()
         let result = await outcome(within: 10) {
-            try await exec.execute(arguments: ["-c", "sleep 20 & sleep 20"])
+            // The grandchild ignores SIGTERM (SIG_IGN survives exec), so it
+            // outlives the command and keeps stdout open for 20 s.
+            try await exec.execute(arguments: ["-c", "(trap '' TERM; sleep 20) & sleep 20"])
         }
         guard let result else { return XCTFail("execute() never returned") }
         guard case .failure(let error) = result, case CLIError.timedOut = error else {
@@ -169,6 +171,53 @@ final class CLIExecutorTests: XCTestCase {
         }
         XCTAssertFalse(launchFailures.isEmpty, "the limit never bit; the test proved nothing")
         print("descriptor exhaustion outcomes:", launchFailures)
+    }
+
+    /// The status poll, a start and a server list run at the same time. No
+    /// call may see another's output, wait on another's pipe, or leak.
+    func testConcurrentCallsKeepTheirOwnOutput() async throws {
+        let exec = ProcessCLIExecutor(cliPath: "/bin/sh", timeoutPolicy: { _ in 20 })
+        _ = try await exec.execute(arguments: ["-c", "true"])
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        let before = openDescriptorCount()
+        let started = Date()
+        try await withThrowingTaskGroup(of: (Int, String).self) { group in
+            for index in 0..<24 {
+                group.addTask {
+                    // Odd calls are slow, so fast ones finish while they run.
+                    let pause = index % 2 == 1 ? "sleep 1; " : ""
+                    let out = try await exec.execute(arguments: ["-c", "\(pause)echo call-\(index); echo err-\(index) >&2"])
+                    XCTAssertEqual(out.stderrString, "err-\(index)")
+                    return (index, out.stdoutString)
+                }
+            }
+            for try await (index, text) in group {
+                XCTAssertEqual(text, "call-\(index)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "fast calls waited on slow ones")
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertLessThan(openDescriptorCount() - before, 8)
+    }
+
+    /// More than a pipe buffer on both streams: the child blocks on a full
+    /// pipe unless both are drained while it runs.
+    func testLargeOutputOnBothStreamsIsReadWhole() async throws {
+        let exec = ProcessCLIExecutor(cliPath: "/bin/sh", timeoutPolicy: { _ in 20 })
+        let out = try await exec.execute(arguments: [
+            "-c", "head -c 300000 /dev/zero | tr '\\0' e >&2; head -c 500000 /dev/zero | tr '\\0' o",
+        ])
+        XCTAssertEqual(out.exitCode, 0)
+        XCTAssertEqual(out.stdout.count, 500_000)
+        XCTAssertEqual(out.stderr.count, 300_000)
+        XCTAssertTrue(out.stdout.allSatisfy { $0 == UInt8(ascii: "o") })
+    }
+
+    func testExitStatusIsReported() async throws {
+        let exec = ProcessCLIExecutor(cliPath: "/bin/sh", timeoutPolicy: { _ in 5 })
+        let out = try await exec.execute(arguments: ["-c", "echo '{\"ok\":false}'; exit 3"])
+        XCTAssertEqual(out.exitCode, 3)
+        XCTAssertEqual(out.stdoutString, #"{"ok":false}"#)
     }
 
     func testSpawnFailureIsALaunchError() async {
