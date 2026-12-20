@@ -807,7 +807,11 @@ class ResourceCapTests(ServerTestCase):
 
     async def test_idle_tunnel_is_closed_but_traffic_keeps_it_alive(self) -> None:
         self.assertIsNone(self.make(idle_timeout=0).idle_timeout)
-        proxy = await self.start(idle_timeout=0.15)
+        # Ping well inside the idle window: a loaded CI runner can stall the
+        # loop for several hundred milliseconds between iterations, and the
+        # tunnel must not be torn down because of that.
+        idle_timeout = 1.0
+        proxy = await self.start(idle_timeout=idle_timeout)
         async with Origin() as origin:
             reader, writer = await self.open(proxy)
             writer.write(f"CONNECT 127.0.0.1:{origin.port} HTTP/1.1\r\n\r\n".encode())
@@ -815,12 +819,12 @@ class ResourceCapTests(ServerTestCase):
             head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), IO_TIMEOUT)
             self.assertTrue(head.startswith(b"HTTP/1.1 200"))
             started = time.monotonic()
-            for _ in range(3):
-                await asyncio.sleep(0.07)
+            for _ in range(5):
+                await asyncio.sleep(idle_timeout / 4)
                 writer.write(b"ping")
                 await writer.drain()
                 self.assertEqual(await asyncio.wait_for(reader.readexactly(4), IO_TIMEOUT), b"ping")
-            self.assertGreater(time.monotonic() - started, 0.2)  # lived past the idle timeout
+            self.assertGreater(time.monotonic() - started, idle_timeout)  # lived past the idle timeout
             # Now go quiet: the proxy tears the tunnel down.
             self.assertEqual(await asyncio.wait_for(reader.read(), IO_TIMEOUT), b"")
             writer.close()
