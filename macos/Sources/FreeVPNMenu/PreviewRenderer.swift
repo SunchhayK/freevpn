@@ -75,6 +75,8 @@ enum PreviewRenderer {
             ("switching-exposed-dark.png", .dark, VPNStore.previewSwitching(killSwitch: false)),
             ("switching-stuck-dark.png", .dark, VPNStore.previewSwitching(stuckForSeconds: 42)),
             ("connecting-stuck-dark.png", .dark, VPNStore.previewConnectingStuck()),
+            ("connecting-stuck-long-light.png", .light, VPNStore.previewConnectingStuck(forSeconds: 7_830)),
+            ("cancel-stuck-dark.png", .dark, VPNStore.previewCancelStuck()),
             ("dropped-without-helper-dark.png", .dark, VPNStore.previewDroppedWithoutHelper()),
             ("dropped-without-helper-light.png", .light, VPNStore.previewDroppedWithoutHelper()),
             ("killswitch-blocked-dark.png", .dark, try resolve { await VPNStore.previewKillSwitchBlocked() }),

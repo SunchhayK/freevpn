@@ -185,3 +185,44 @@ final class CLIExecutorTests: XCTestCase {
         }
     }
 }
+
+@MainActor
+final class LoginItemCacheTests: XCTestCase {
+    /// Settings renders every second; smd must not be asked every time.
+    func testStatusIsQueriedAtMostOncePerLifetime() {
+        defer {
+            LoginItem.queryStatus = LoginItem.systemStatus
+            LoginItem.now = Date.init
+            LoginItem.invalidateStatus()
+        }
+        var queries = 0
+        var clock = Date(timeIntervalSince1970: 0)
+        LoginItem.queryStatus = { queries += 1; return 1 }
+        LoginItem.now = { clock }
+        LoginItem.invalidateStatus()
+
+        for _ in 0..<100 { _ = LoginItem.cachedStatusRaw() }
+        XCTAssertEqual(queries, 1)
+
+        clock = clock.addingTimeInterval(LoginItem.statusLifetime + 0.1)
+        XCTAssertEqual(LoginItem.cachedStatusRaw(), 1)
+        XCTAssertEqual(queries, 2)
+
+        LoginItem.invalidateStatus()  // what setEnabled does after it registers
+        _ = LoginItem.cachedStatusRaw()
+        XCTAssertEqual(queries, 3)
+    }
+}
+
+final class ElapsedTextTests: XCTestCase {
+    func testDurationsReadLikeSpeech() {
+        XCTAssertEqual(ElapsedText.humane(45), "45 s")
+        XCTAssertEqual(ElapsedText.humane(60), "1 min")
+        XCTAssertEqual(ElapsedText.humane(291), "4 min 51 s")
+        XCTAssertEqual(ElapsedText.humane(7_800), "2 h 10 min")
+        XCTAssertEqual(ElapsedText.humane(7_200), "2 h")
+        // The banner in the bug report: "Still connecting after 291036 s".
+        XCTAssertEqual(ElapsedText.humane(291_036), "3 d 8 h")
+        XCTAssertEqual(ElapsedText.humane(-5), "0 s")
+    }
+}

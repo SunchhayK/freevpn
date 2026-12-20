@@ -12,7 +12,7 @@ public enum LoginItem {
 
     public static var isEnabled: Bool {
         guard #available(macOS 13.0, *), isSupported else { return false }
-        switch SMAppService.mainApp.status {
+        switch cachedStatus() {
         case .enabled, .requiresApproval:
             return true
         default:
@@ -22,7 +22,40 @@ public enum LoginItem {
 
     public static var needsApproval: Bool {
         guard #available(macOS 13.0, *), isSupported else { return false }
-        return SMAppService.mainApp.status == .requiresApproval
+        return cachedStatus() == .requiresApproval
+    }
+
+    // `SMAppService.status` is a synchronous XPC round trip to smd. Settings
+    // reads it from SwiftUI bodies, which re-render every second while the
+    // popover ticks; uncached it took ~43% of the main thread's time.
+    private static var lastStatus: (value: Int, at: Date)?
+    static let statusLifetime: TimeInterval = 5
+    static let systemStatus: () -> Int = {
+        guard #available(macOS 13.0, *) else { return 0 }
+        return SMAppService.mainApp.status.rawValue
+    }
+    static var queryStatus: () -> Int = systemStatus
+    static var now: () -> Date = Date.init
+
+    @available(macOS 13.0, *)
+    private static func cachedStatus() -> SMAppService.Status {
+        SMAppService.Status(rawValue: cachedStatusRaw()) ?? .notRegistered
+    }
+
+    /// At most one query per `statusLifetime`; a change the app makes itself
+    /// invalidates it at once.
+    static func cachedStatusRaw() -> Int {
+        let current = now()
+        if let lastStatus, current.timeIntervalSince(lastStatus.at) < statusLifetime {
+            return lastStatus.value
+        }
+        let value = queryStatus()
+        lastStatus = (value, current)
+        return value
+    }
+
+    static func invalidateStatus() {
+        lastStatus = nil
     }
 
     /// Registers or unregisters the app. Returns an error message on failure.
@@ -34,6 +67,7 @@ public enum LoginItem {
         guard isSupported else {
             return "Launch at login only works from FreeVPN.app (run macos/build-app.sh)."
         }
+        defer { invalidateStatus() }
         do {
             if enabled {
                 try SMAppService.mainApp.register()
@@ -48,6 +82,8 @@ public enum LoginItem {
 
     public static func openSystemSettings() {
         guard #available(macOS 13.0, *) else { return }
+        // The user is about to approve or remove it there.
+        invalidateStatus()
         SMAppService.openSystemSettingsLoginItems()
     }
 }

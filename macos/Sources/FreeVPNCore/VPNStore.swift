@@ -1464,6 +1464,15 @@ public extension VPNStore {
         return store
     }
 
+    /// Cancel was pressed long ago and the start still has not answered
+    /// (the 3.4-day hang from the bug report): Force Stop is on offer.
+    static func previewCancelStuck(connectingFor seconds: TimeInterval = 291_036, cancelledFor cancelled: TimeInterval = 40) -> VPNStore {
+        let store = previewConnectingStuck(forSeconds: seconds)
+        store.cancelRequested = true
+        store.cancelRequestedAt = Date().addingTimeInterval(-cancelled)
+        return store
+    }
+
     /// The tunnel dropped, auto-reconnect is on, but the helper is not installed.
     static func previewDroppedWithoutHelper() -> VPNStore {
         let store = previewDisconnected()
