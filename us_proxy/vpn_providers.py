@@ -1714,7 +1714,8 @@ def fetch_all_servers(
     up to the hard deadline (``FETCH_ALL_DEADLINE_FACTOR`` times ``timeout``,
     at least ``FETCH_ALL_MIN_DEADLINE``).  A straggler left behind once others
     answered appears in neither result; providers still out at the hard
-    deadline with nothing returned are reported in ``provider_errors``.
+    deadline with nothing returned are reported in ``provider_errors``.  The
+    deadline holds for a single explicit ``provider`` as well.
     """
     wanted = (
         geo.normalize_country(country)
@@ -1743,58 +1744,57 @@ def fetch_all_servers(
         else:
             buckets[pid] = rows
 
-    if len(provs) == 1:
-        _record(*_run(provs[0]))
-    else:
-        # Daemon threads rather than an executor: a straggler left behind must
-        # not hold up the caller, nor interpreter exit in a short-lived CLI.
-        done: "queue.Queue[Tuple[str, List[VpnServer], Optional[str]]]" = queue.Queue()
+    # Daemon threads rather than an executor, for one provider as for many:
+    # a straggler left behind must not hold up the caller, nor interpreter
+    # exit in a short-lived CLI, and an explicit ``--provider`` whose DNS
+    # lookup hangs gets the same hard deadline as the auto path.
+    done: "queue.Queue[Tuple[str, List[VpnServer], Optional[str]]]" = queue.Queue()
 
-        def _worker(prov: VpnProvider) -> None:
-            outcome: Tuple[str, List[VpnServer], Optional[str]] = (
-                prov.id, [], "provider fetch did not finish"
-            )
-            try:
-                outcome = _run(prov)
-            finally:
-                done.put(outcome)
+    def _worker(prov: VpnProvider) -> None:
+        outcome: Tuple[str, List[VpnServer], Optional[str]] = (
+            prov.id, [], "provider fetch did not finish"
+        )
+        try:
+            outcome = _run(prov)
+        finally:
+            done.put(outcome)
 
+    for prov in provs:
+        threading.Thread(
+            target=_worker,
+            args=(prov,),
+            name=f"us-proxy-provider-{prov.id}",
+            daemon=True,
+        ).start()
+
+    pending = len(provs)
+    cutoff: Optional[float] = None
+    # However the grace resolves, a provider that never returns (a DNS
+    # lookup has no timeout of its own) must not hold up ``vpn list``,
+    # ``vpn countries`` or a connect past the app's time budget.
+    hard_limit = max(float(timeout) * FETCH_ALL_DEADLINE_FACTOR, FETCH_ALL_MIN_DEADLINE)
+    hard_deadline = time.monotonic() + hard_limit
+    answered: Set[str] = set()
+    while pending:
+        limit_at = hard_deadline if cutoff is None else min(cutoff, hard_deadline)
+        wait = limit_at - time.monotonic()
+        if wait <= 0:
+            break
+        try:
+            pid, rows, err = done.get(timeout=wait)
+        except queue.Empty:
+            break
+        pending -= 1
+        answered.add(pid)
+        _record(pid, rows, err)
+        if cutoff is None and grace is not None and rows:
+            cutoff = time.monotonic() + grace
+    if pending and cutoff is None:
+        # Nobody returned relays and the hard deadline passed: the ones
+        # still out count as failed, so "every provider failed" holds.
         for prov in provs:
-            threading.Thread(
-                target=_worker,
-                args=(prov,),
-                name=f"us-proxy-provider-{prov.id}",
-                daemon=True,
-            ).start()
-
-        pending = len(provs)
-        cutoff: Optional[float] = None
-        # However the grace resolves, a provider that never returns (a DNS
-        # lookup has no timeout of its own) must not hold up ``vpn list``,
-        # ``vpn countries`` or a connect past the app's time budget.
-        hard_limit = max(float(timeout) * FETCH_ALL_DEADLINE_FACTOR, FETCH_ALL_MIN_DEADLINE)
-        hard_deadline = time.monotonic() + hard_limit
-        answered: Set[str] = set()
-        while pending:
-            limit_at = hard_deadline if cutoff is None else min(cutoff, hard_deadline)
-            wait = limit_at - time.monotonic()
-            if wait <= 0:
-                break
-            try:
-                pid, rows, err = done.get(timeout=wait)
-            except queue.Empty:
-                break
-            pending -= 1
-            answered.add(pid)
-            _record(pid, rows, err)
-            if cutoff is None and grace is not None and rows:
-                cutoff = time.monotonic() + grace
-        if pending and cutoff is None:
-            # Nobody returned relays and the hard deadline passed: the ones
-            # still out count as failed, so "every provider failed" holds.
-            for prov in provs:
-                if prov.id not in answered and prov.id not in errors:
-                    errors[prov.id] = f"provider fetch timed out after {hard_limit:g}s"
+            if prov.id not in answered and prov.id not in errors:
+                errors[prov.id] = f"provider fetch timed out after {hard_limit:g}s"
 
     ordered_buckets = [buckets.get(prov.id, []) for prov in provs]
     if len(provs) == 1:
