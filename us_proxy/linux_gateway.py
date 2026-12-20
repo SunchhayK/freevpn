@@ -4543,9 +4543,35 @@ class LinuxVpnGateway:
     def stop_watchdog(self) -> None:
         self._watchdog_stop.set()
 
-    def _watchdog_failover(self, reason: str) -> str:
-        """Blacklist the active relay and reconnect to the next one in the same country."""
+    def _watchdog_busy(self) -> bool:
+        """A connect, disconnect or async job is in flight. Caller holds ``_lock``."""
+        return bool(
+            self._state.get("connecting")
+            or self._state.get("disconnecting")
+            or (self._async_thread is not None and self._async_thread.is_alive())
+        )
+
+    def _watchdog_stale(self, tunnel: Any) -> bool:
+        """The user acted since the tick judged ``tunnel``. Caller holds ``_lock``."""
+        return bool(
+            self._user_disconnected
+            or self._home_mode()
+            or self._watchdog_busy()
+            or self._state.get("connected_at") != tunnel
+        )
+
+    def _watchdog_failover(self, reason: str, tunnel: Any = None) -> str:
+        """Blacklist the active relay and reconnect to the next one in the same country.
+
+        ``tunnel`` is the ``connected_at`` the tick judged. The tick probes
+        the egress outside every lock, for seconds, so a user disconnect or
+        connect may have happened since: then the verdict is stale and the
+        watchdog stands down instead of blacklisting the relay and redialing
+        over the user's choice.
+        """
         with self._lock:
+            if self._watchdog_stale(tunnel):
+                return "idle"
             if self._wd_retries >= WATCHDOG_MAX_RETRIES:
                 if not self._state.get("error"):
                     self._state["error"] = (
@@ -4576,11 +4602,7 @@ class LinuxVpnGateway:
             return "firewall_retry"
 
         with self._lock:
-            busy = bool(
-                self._state.get("connecting")
-                or self._state.get("disconnecting")
-                or (self._async_thread is not None and self._async_thread.is_alive())
-            )
+            busy = self._watchdog_busy()
             if self._home_mode():
                 # eth0 is the exit: nothing to fail over to, never dial OpenVPN.
                 return "home"
@@ -4589,9 +4611,10 @@ class LinuxVpnGateway:
             proc_alive = self._is_openvpn_running()
             tun_up = proc_alive and self._is_tun_up()
             country = str(self._state.get("country") or "US").upper()
+            tunnel = self._state.get("connected_at")
 
         if not tun_up:
-            return self._watchdog_failover("Relay dropped")
+            return self._watchdog_failover("Relay dropped", tunnel)
 
         rx, _tx = _read_sys_net_bytes(TUN_INTERFACE)
         now = time.monotonic()
@@ -4613,11 +4636,13 @@ class LinuxVpnGateway:
                 self._wd_retries = 0
             return "healthy"
         with self._lock:
+            if self._watchdog_stale(tunnel):
+                return "idle"
             self._wd_probe_failures += 1
             failures = self._wd_probe_failures
         if failures < 2:
             return "probe_failed"
-        return self._watchdog_failover("Relay stopped passing traffic")
+        return self._watchdog_failover("Relay stopped passing traffic", tunnel)
 
     # -- session history + data usage ----------------------------------------
 
