@@ -626,6 +626,9 @@ class LinuxVpnGateway:
         self._tunnel_last_traffic_at = 0.0
         self._tunnel_rx_bytes = 0
         self._tunnel_tx_bytes = 0
+        # The share of _tunnel_active_conns that freevpn-relay reported. A
+        # relay that dies with tunnels open never sends their disconnects.
+        self._relay_active_conns = 0
         # Apple Network Relay (freevpn-relay). relay_key_file is the TLS
         # private key; the relay auth secret lives in tunnel/relay_key.
         self.relay_host = _clean_relay_host(relay_host)
@@ -2574,6 +2577,7 @@ class LinuxVpnGateway:
         if not binary:
             self._relay_ready = False
             return
+        self._forget_relay_tunnels()
         log_fp = open(self.tunnel_dir / "relay.log", "ab")
         try:
             self._relay_proc = subprocess.Popen(
@@ -2592,6 +2596,19 @@ class LinuxVpnGateway:
                 break
             time.sleep(0.2)
         self._relay_ready = self._relay_proc.poll() is None
+
+    def _forget_relay_tunnels(self) -> None:
+        """Drop the tunnels a dead freevpn-relay still had open from the stats.
+
+        Their disconnect events never come, so the phone would look connected
+        forever: ``tunnel_connected`` and ``phone_direct_active`` stuck on, and
+        no later relay connect counted as a phone arriving (auto-connect).
+        A new relay process starts with no tunnels.
+        """
+        with self._tunnel_lock:
+            stale, self._relay_active_conns = self._relay_active_conns, 0
+            if stale:
+                self._tunnel_active_conns = max(0, self._tunnel_active_conns - stale)
 
     def _relay_alive(self) -> bool:
         if not self.relay_enabled:
@@ -2768,10 +2785,16 @@ class LinuxVpnGateway:
                 # must not look connected.
                 return
         if event == "connect":
+            with self._tunnel_lock:
+                self._relay_active_conns += 1
             self.record_tunnel_connect(source="relay")
         elif event == "disconnect":
             if rx_n or tx_n:
                 self.record_tunnel_activity(rx_n, tx_n)
+            with self._tunnel_lock:
+                if self._relay_active_conns <= 0:
+                    return  # its connect was counted by a relay process that has since died
+                self._relay_active_conns -= 1
             self.record_tunnel_disconnect()
         else:
             self.record_tunnel_activity(rx_n, tx_n)

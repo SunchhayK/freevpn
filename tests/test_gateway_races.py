@@ -368,3 +368,40 @@ def time_now() -> float:
     import time
 
     return time.time()
+
+
+class TestDeadRelayTunnelsAreForgotten(unittest.TestCase):
+    """freevpn-relay dying with tunnels open never reports their disconnects."""
+
+    def _restart_relay(self, gw):
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        with mock.patch.object(gw, "_runner", linux_gateway._default_runner), \
+                mock.patch.object(linux_gateway.shutil, "which", return_value="/usr/local/bin/freevpn-relay"), \
+                mock.patch.object(linux_gateway.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(linux_gateway, "_tcp_reachable", return_value=True):
+            gw._relay_proc = None  # the old process exited
+            gw._ensure_relay()
+
+    def test_restart_drops_the_dead_relays_tunnels_only(self):
+        from tests.test_apple_relay import _relay_gateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner = _relay_gateway(tmp)
+            gw.bootstrap()
+            for _ in range(3):
+                gw.record_relay_event("connect", profile_version=2)
+            gw.record_tunnel_connect(source="ws")  # a Quick Tunnel splice, still open
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 4)
+
+            self._restart_relay(gw)
+
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 1)
+            # A late disconnect for a tunnel the dead relay owned cannot eat the ws splice.
+            gw.record_relay_event("disconnect")
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 1)
+            gw.record_tunnel_disconnect()
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 0)
+            # With the VPN off and the phone quiet, the direct notice clears.
+            later = time_now() + linux_gateway.DIRECT_TRAFFIC_WINDOW + 1
+            self.assertFalse(gw._phone_direct_active(vpn_off=True, now=later))
