@@ -209,6 +209,10 @@ type event struct {
 	RX             int64  `json:"rx"`
 	TX             int64  `json:"tx"`
 	ProfileVersion int    `json:"profile_version,omitempty"`
+	// Active is this relay's open-tunnel count once the event happened. The
+	// gateway adopts it, so a lost connect or disconnect self-corrects;
+	// gateways that predate the field ignore it.
+	Active int64 `json:"active"`
 }
 
 // notifier reports connect/activity/disconnect to the gateway web app so its
@@ -219,6 +223,13 @@ type notifier struct {
 	client *http.Client
 	queue  chan event
 	rx, tx atomic.Int64
+	// mu orders counting with queueing: events reach the gateway in the
+	// order their Active counts were taken.
+	mu     sync.Mutex
+	active int64
+	// lost is set when an event is dropped (queue full) or its POST fails;
+	// the next flush resends the current count.
+	lost atomic.Bool
 }
 
 func newNotifier(url, secret string) *notifier {
@@ -237,13 +248,22 @@ func newNotifier(url, secret string) *notifier {
 	return n
 }
 
-func (n *notifier) send(ev event) {
+func (n *notifier) send(ev event) { n.sendDelta(ev, 0) }
+
+// sendDelta moves the open-tunnel count by delta (+1 connect, -1 disconnect)
+// and queues ev stamped with the new count.
+func (n *notifier) sendDelta(ev event, delta int64) {
 	if n == nil {
 		return
 	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.active += delta
+	ev.Active = n.active
 	select {
 	case n.queue <- ev:
 	default: // never block a tunnel on the gateway being slow
+		n.lost.Store(true)
 	}
 }
 
@@ -260,7 +280,9 @@ func (n *notifier) flushLoop() {
 	defer t.Stop()
 	for range t.C {
 		rx, tx := n.rx.Swap(0), n.tx.Swap(0)
-		if rx != 0 || tx != 0 {
+		// After a lost event, any event carries the current count; a
+		// byte-less activity resends it when no bytes moved.
+		if rx != 0 || tx != 0 || n.lost.Swap(false) {
 			n.send(event{Event: "activity", RX: rx, TX: tx})
 		}
 	}
@@ -277,10 +299,15 @@ func (n *notifier) run() {
 		req.Header.Set(internalHeader, n.secret)
 		resp, err := n.client.Do(req)
 		if err != nil {
+			n.lost.Store(true)
 			continue
 		}
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			// A 4xx (wrong key, bad body) would fail again: no resync loop.
+			n.lost.Store(true)
+		}
 	}
 }
 
@@ -648,8 +675,8 @@ func (rl *relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rl.proxyError(w, target, status, errType, err)
 		return
 	}
-	rl.notify.send(event{Event: "connect", ProfileVersion: profileVer})
-	defer rl.notify.send(event{Event: "disconnect"})
+	rl.notify.sendDelta(event{Event: "connect", ProfileVersion: profileVer}, 1)
+	defer rl.notify.sendDelta(event{Event: "disconnect"}, -1)
 	// Both directions pass through the upstream socket, so refreshing its
 	// deadline on every read and write is a full idle timeout for the tunnel.
 	upstream = &idleConn{Conn: upstream, idle: tunnelIdle}

@@ -87,9 +87,6 @@ class TestWatchdogYieldsToUser(unittest.TestCase):
                 self.assertEqual(gw._watchdog_tick(), "healthy")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestConnectNeverStrandsState(unittest.TestCase):
     """A connect that cannot proceed must not tear down the tunnel, and one
@@ -148,6 +145,76 @@ class TestConnectNeverStrandsState(unittest.TestCase):
             self.assertNotIn("secret", st["error"])
             # The watchdog is no longer locked out by a phantom connect in flight.
             self.assertFalse(gw._watchdog_busy())
+
+    def test_unexpected_failure_mid_async_connect_stays_opaque(self):
+        # The PWA always posts async:true, so this is the path production uses.
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=RuntimeError("boom /secret")), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                gw.connect_async(country="US")
+                gw._async_thread.join(5)
+                st = gw.status()
+            self.assertFalse(st["connecting"])
+            self.assertFalse(st["running"])
+            self.assertIn("unexpectedly", st["error"])
+            self.assertNotIn("secret", st["error"])
+            self.assertFalse(gw._watchdog_busy())
+
+    def test_async_connect_failure_with_a_user_error_keeps_its_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+            err = linux_gateway.LinuxGatewayError("OpenVPN binary missing")
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=err), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                gw.connect_async(country="US")
+                gw._async_thread.join(5)
+            self.assertEqual(gw.status()["error"], "OpenVPN binary missing")
+            self.assertFalse(gw._state["connecting"])
+
+    def test_late_failure_of_an_automatic_connect_leaves_a_user_connect_alone(self):
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+            servers = [make_server("riseup", "198.51.100.11")]
+            b_fetching, release_b = threading.Event(), threading.Event()
+            results = {}
+
+            def user_connect():
+                results["b"] = gw.connect(country="US", timeout=5.0)
+
+            def fetch(**_kw):
+                if threading.current_thread().name == "user-connect":
+                    b_fetching.set()  # B holds _op_lock and owns the state now
+                    release_b.wait(10)
+                    return servers, {}
+                threading.Thread(target=user_connect, name="user-connect", daemon=True).start()
+                raise RuntimeError("provider parser bug")  # A fails mid-flight
+
+            real_settle = gw._settle_failed_connect
+
+            def settle_late(gen, exc):
+                self.assertTrue(b_fetching.wait(5))  # A's except lags behind B's claim
+                real_settle(gen, exc)
+
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fetch), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True), \
+                    mock.patch.object(gw, "_settle_failed_connect", side_effect=settle_late):
+                with self.assertRaises(RuntimeError):
+                    gw.connect(country="US", _automatic=True)
+                with gw._lock:
+                    mid = dict(gw._state)
+                    busy = gw._watchdog_busy()
+                release_b.set()
+                for t in threading.enumerate():
+                    if t.name == "user-connect":
+                        t.join(10)
+            self.assertTrue(mid["connecting"])
+            self.assertIsNone(mid["error"])
+            self.assertTrue(busy)
+            self.assertTrue(results["b"]["running"])
+            self.assertIsNone(gw._state["error"])
 
     def test_failure_after_a_disconnect_leaves_the_disconnect_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -405,3 +472,96 @@ class TestDeadRelayTunnelsAreForgotten(unittest.TestCase):
             # With the VPN off and the phone quiet, the direct notice clears.
             later = time_now() + linux_gateway.DIRECT_TRAFFIC_WINDOW + 1
             self.assertFalse(gw._phone_direct_active(vpn_off=True, now=later))
+
+
+    def test_restart_between_relay_and_tunnel_bookkeeping_keeps_them_in_step(self):
+        # freevpn-relay dies while a CONNECT event is being counted: the
+        # restart's forget must not land between the relay count and the
+        # tunnel count, or the tunnel count stays one too high forever.
+        from tests.test_apple_relay import _relay_gateway
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner = _relay_gateway(tmp)
+            gw.bootstrap()
+            gw.record_relay_event("connect", profile_version=2)
+            real = gw.record_tunnel_connect
+
+            def forget_first(**kw):
+                gw._forget_relay_tunnels()  # _relay_watch on the scheduler thread
+                real(**kw)
+
+            with mock.patch.object(gw, "record_tunnel_connect", side_effect=forget_first):
+                gw.record_relay_event("connect", profile_version=2)
+            gw.record_relay_event("disconnect")
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 0)
+            self.assertEqual(gw._relay_active_conns, 0)
+
+
+class TestRelayReportsItsOpenTunnels(unittest.TestCase):
+    """A lost relay connect/disconnect event self-corrects: each event carries
+    the relay's own open-tunnel count (``active``)."""
+
+    def _gateway(self, tmp):
+        from tests.test_apple_relay import _relay_gateway
+
+        gw, _runner = _relay_gateway(tmp)
+        gw.bootstrap()
+        return gw
+
+    def test_lost_disconnect_is_corrected_by_the_next_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = self._gateway(tmp)
+            gw.record_tunnel_connect(source="ws")  # a Quick Tunnel splice
+            gw.record_relay_event("connect", profile_version=2, active=1)
+            gw.record_relay_event("connect", profile_version=2, active=2)
+            # The disconnect bringing it to 1 was dropped (queue full, POST timed out).
+            gw.record_relay_event("connect", profile_version=2, active=2)
+            self.assertEqual(gw._relay_active_conns, 2)
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 3)
+            gw.record_relay_event("disconnect", active=0)  # another one was lost too
+            self.assertEqual(gw._relay_active_conns, 0)
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 1)  # the splice stays
+
+    def test_lost_connect_is_corrected_by_the_disconnect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = self._gateway(tmp)
+            gw.record_relay_event("connect", profile_version=2, active=2)  # the first was lost
+            gw.record_relay_event("disconnect", active=1)
+            gw.record_relay_event("disconnect", active=0)
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 0)
+
+    def test_count_only_activity_resyncs_without_looking_like_traffic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = self._gateway(tmp)
+            gw.record_relay_event("connect", profile_version=2, active=1)
+            # The relay's disconnect POST failed; its resync heartbeat arrives later.
+            later = time_now() + linux_gateway.TUNNEL_ACTIVITY_WINDOW + 1
+            with mock.patch.object(linux_gateway.time, "time", return_value=later - 1):
+                last = gw.tunnel_stats()["tunnel_last_activity"]
+                gw.record_relay_event("activity", active=0)
+            stats = gw.tunnel_stats()
+            self.assertEqual(stats["tunnel_active_conns"], 0)
+            self.assertEqual(stats["tunnel_last_activity"], last)  # no fake activity
+            with mock.patch.object(linux_gateway.time, "time", return_value=later):
+                self.assertFalse(gw.tunnel_stats()["tunnel_connected"])
+
+    def test_events_without_a_count_keep_the_old_behaviour(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = self._gateway(tmp)
+            gw.record_relay_event("connect", profile_version=2)
+            gw.record_relay_event("activity", rx=10, tx=20)
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 1)
+            gw.record_relay_event("disconnect")
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 0)
+
+    def test_bad_counts_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw = self._gateway(tmp)
+            for bad in (-1, True, 1.5, "2", linux_gateway.RELAY_ACTIVE_MAX + 1):
+                with self.subTest(active=bad), self.assertRaisesRegex(ValueError, "active"):
+                    gw.record_relay_event("connect", active=bad)
+            self.assertEqual(gw.tunnel_stats()["tunnel_active_conns"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

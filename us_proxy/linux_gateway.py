@@ -225,6 +225,9 @@ RELAY_EVENTS = ("connect", "activity", "disconnect")
 RELAY_COUNTER_MAX = 2**53
 #: Largest profile version a relay event may report (freevpn-relay's cap too).
 RELAY_PROFILE_VERSION_MAX = 10000
+#: Largest open-tunnel count (``active``) a relay event may report; far above
+#: freevpn-relay's --max-tunnels default of 512.
+RELAY_ACTIVE_MAX = 1 << 20
 #: ``relay_profile_outdated`` stays set this long after the last CONNECT from
 #: an outdated profile. A phone that still has one keeps refreshing it (iOS
 #: sends a CONNECT per flow); one that deleted it and switched to Hiddify, as
@@ -719,6 +722,12 @@ class LinuxVpnGateway:
         # older generation is cancelled at its next checkpoint, so Disconnect
         # never waits behind a minute of server fetches and dial attempts.
         self._connect_gen = 0
+        # The thread whose connect last set ``connecting`` (the async worker
+        # from the moment _run_async marks it). A failed connect settles the
+        # state only while it still owns it: connects do not bump
+        # _connect_gen, so a late settle from a failed watchdog or automatic
+        # connect would otherwise tear down a user connect that started since.
+        self._connect_owner: Optional[threading.Thread] = None
         # Wakes a cancelled connect() out of its per-attempt wait at once.
         self._cancel_wake = threading.Event()
         # Called when tun0 goes down or a new route replaces it, so open
@@ -2232,8 +2241,14 @@ class LinuxVpnGateway:
             return self._singbox_ready
         return self._singbox_proc is not None and self._singbox_proc.poll() is None
 
-    def record_tunnel_connect(self, *, source: str = "ws") -> None:
-        """Count a new phone tunnel stream; ``source`` is ``"ws"`` or ``"relay"``."""
+    def record_tunnel_connect(self, *, source: str = "ws", relay_active: Optional[int] = None) -> None:
+        """Count a new phone tunnel stream; ``source`` is ``"ws"`` or ``"relay"``.
+
+        A relay stream also counts in ``_relay_active_conns``, under the same
+        lock acquisition: a dead relay's tunnels forgotten in between would
+        otherwise leave the tunnel count one too high for good.
+        ``relay_active`` is the relay's own open-tunnel count, when it sent one.
+        """
         now = time.time()
         with self._tunnel_lock:
             # A connect after the tunnel went quiet is a phone (re)arriving.
@@ -2242,6 +2257,10 @@ class LinuxVpnGateway:
                 or now - self._tunnel_last_activity >= TUNNEL_ACTIVITY_WINDOW
             )
             self._tunnel_active_conns += 1
+            if source == "relay":
+                self._relay_active_conns += 1
+                if relay_active is not None:
+                    self._sync_relay_conns(relay_active)
             self._tunnel_total_conns += 1
             self._tunnel_last_activity = now
             self._tunnel_last_traffic_at = now
@@ -2597,6 +2616,18 @@ class LinuxVpnGateway:
             time.sleep(0.2)
         self._relay_ready = self._relay_proc.poll() is None
 
+    def _sync_relay_conns(self, active: int) -> None:
+        """Adopt freevpn-relay's own open-tunnel count. Caller holds ``_tunnel_lock``.
+
+        The relay drops an event when its queue is full or the POST fails, so
+        a per-event count drifts; the count it reports with each event does
+        not. The difference moves the shared tunnel count with it.
+        """
+        delta = active - self._relay_active_conns
+        self._relay_active_conns = active
+        if delta:
+            self._tunnel_active_conns = max(0, self._tunnel_active_conns + delta)
+
     def _forget_relay_tunnels(self) -> None:
         """Drop the tunnels a dead freevpn-relay still had open from the stats.
 
@@ -2738,7 +2769,12 @@ class LinuxVpnGateway:
         )
 
     def record_relay_event(
-        self, event: str, rx: Any = 0, tx: Any = 0, profile_version: Any = None
+        self,
+        event: str,
+        rx: Any = 0,
+        tx: Any = 0,
+        profile_version: Any = None,
+        active: Any = None,
     ) -> None:
         """Feed a freevpn-relay event into the shared tunnel stats.
 
@@ -2751,6 +2787,12 @@ class LinuxVpnGateway:
         CONNECT it refused under ``--min-profile-version``. A version below
         :data:`mobileconfig.PROFILE_VERSION` flags ``relay_profile_outdated``
         in :meth:`status`; a current one clears it.
+
+        ``active`` is the relay's open-tunnel count once the event happened.
+        When present it is authoritative (see :meth:`_sync_relay_conns`), and
+        a byte-less ``activity`` carrying only a count is the relay resending
+        it after a lost event: it resyncs and counts as no activity. Relays
+        that predate the field keep the per-event counting.
         """
         if event not in RELAY_EVENTS:
             raise ValueError(f"event must be one of {', '.join(RELAY_EVENTS)}")
@@ -2760,6 +2802,10 @@ class LinuxVpnGateway:
             or not 1 <= profile_version <= RELAY_PROFILE_VERSION_MAX
         ):
             raise ValueError(f"profile_version must be an integer from 1 to {RELAY_PROFILE_VERSION_MAX}")
+        if active is not None and (
+            isinstance(active, bool) or not isinstance(active, int) or not 0 <= active <= RELAY_ACTIVE_MAX
+        ):
+            raise ValueError(f"active must be an integer from 0 to {RELAY_ACTIVE_MAX}")
         counters = []
         for value in (rx, tx):
             # JSON numbers only when they are integers: json.loads also yields
@@ -2785,19 +2831,28 @@ class LinuxVpnGateway:
                 # must not look connected.
                 return
         if event == "connect":
-            with self._tunnel_lock:
-                self._relay_active_conns += 1
-            self.record_tunnel_connect(source="relay")
+            self.record_tunnel_connect(source="relay", relay_active=active)
         elif event == "disconnect":
             if rx_n or tx_n:
                 self.record_tunnel_activity(rx_n, tx_n)
             with self._tunnel_lock:
-                if self._relay_active_conns <= 0:
-                    return  # its connect was counted by a relay process that has since died
-                self._relay_active_conns -= 1
-            self.record_tunnel_disconnect()
+                # One acquisition, like record_tunnel_connect: a restart's
+                # forget cannot land between the two counts.
+                if self._relay_active_conns > 0:
+                    self._relay_active_conns -= 1
+                    self._tunnel_active_conns = max(0, self._tunnel_active_conns - 1)
+                    self._tunnel_last_activity = time.time()
+                # else its connect was counted by a relay process that has since died
+                if active is not None:
+                    self._sync_relay_conns(active)
+        elif active is not None and not (rx_n or tx_n):
+            with self._tunnel_lock:
+                self._sync_relay_conns(active)
         else:
             self.record_tunnel_activity(rx_n, tx_n)
+            if active is not None:
+                with self._tunnel_lock:
+                    self._sync_relay_conns(active)
 
     def _resolve_origin(self, public_origin: str = "") -> Tuple[str, str, str, int]:
         """Return (origin, scheme, host, port) for phone-facing tunnel URLs."""
@@ -3814,22 +3869,36 @@ class LinuxVpnGateway:
             self._settle_failed_connect(gen, exc)
             raise
 
+    def _owns_connect(self, gen: int) -> bool:
+        """This thread's connect still owns ``connecting``. Caller holds ``_lock``."""
+        return (
+            not self._connect_cancelled(gen)
+            and bool(self._state.get("connecting"))
+            and self._connect_owner is threading.current_thread()
+        )
+
+    @staticmethod
+    def _connect_error_message(exc: BaseException) -> str:
+        """The text a failed connect shows the user; never raw exception text."""
+        if isinstance(exc, (ValueError, LinuxGatewayError, vpn_providers.VpnProviderError)):
+            return str(exc)
+        print(f"connect failed: {type(exc).__name__}", flush=True)
+        return "Connect failed unexpectedly; see the gateway log."
+
     def _settle_failed_connect(self, gen: int, exc: BaseException) -> None:
         """Leave a consistent state after ``connect`` raised mid-flight."""
         with self._lock:
-            if self._connect_cancelled(gen) or not self._state.get("connecting"):
-                return  # disconnect() owns the state now, or the tunnel came up
+            if not self._owns_connect(gen):
+                # disconnect() owns the state now, the tunnel came up, or a
+                # newer connect started since and must not be torn down.
+                return
             running_vpn = self._is_openvpn_running()
         if running_vpn:
             self._stop_openvpn_process()
             self._route_changed()
-        if isinstance(exc, (ValueError, LinuxGatewayError, vpn_providers.VpnProviderError)):
-            message = str(exc)
-        else:
-            message = "Connect failed unexpectedly; see the gateway log."
-            print(f"connect failed: {type(exc).__name__}", flush=True)
+        message = self._connect_error_message(exc)
         with self._lock:
-            if self._connect_cancelled(gen):
+            if not self._owns_connect(gen):
                 return
             self._state.update(
                 {
@@ -3920,6 +3989,7 @@ class LinuxVpnGateway:
                     self._rotation_relays.pop(target, None)
                 self._state["running"] = False
                 self._state["connecting"] = True
+                self._connect_owner = threading.current_thread()
                 self._state["disconnecting"] = False
                 self._state["status_detail"] = f"Fetching {geo.country_name(target)} servers..."
                 self._state["error"] = None
@@ -4312,6 +4382,7 @@ class LinuxVpnGateway:
                 self._rotation_providers.pop(target, None)
                 self._rotation_relays.pop(target, None)
                 home_place = geo.format_location(home["city"], home["region"])
+                self._connect_owner = threading.current_thread()
                 self._state.update(
                     {
                         "running": False,
@@ -4583,13 +4654,21 @@ class LinuxVpnGateway:
                     return  # the user disconnected before this thread ran
                 try:
                     fn()
-                except Exception as exc:  # surface unexpected failures to the UI
+                except Exception as exc:  # surface failures to the UI, opaquely
                     with self._lock:
-                        self._state.update(
-                            {"connecting": False, "status_detail": "", "error": str(exc)}
-                        )
+                        if not self._owns_connect(gen):
+                            # connect() settled it already, or a disconnect or
+                            # a newer connect owns the state now.
+                            return
+                    message = self._connect_error_message(exc)
+                    with self._lock:
+                        if self._owns_connect(gen):
+                            self._state.update(
+                                {"connecting": False, "status_detail": "", "error": message}
+                            )
 
             self._async_thread = threading.Thread(target=_worker, name=name, daemon=True)
+            self._connect_owner = self._async_thread
             self._async_thread.start()
             return snapshot
 
