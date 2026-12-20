@@ -14,17 +14,18 @@ for scripts and CI.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from typing import Any, Dict
 
-from .. import diagnostics, leaktest, metrics
+from .. import diagnostics, json_contract, leaktest, metrics
 
 __all__ = ["register"]
 
 
 def _print_json(payload: Dict[str, Any]) -> None:
-    print(json.dumps(payload, indent=2, sort_keys=False))
+    # Through the --json contract: inside ``doctor --json`` the report is the
+    # one object on stdout; ``metrics --format json`` prints it plainly.
+    json_contract.emit(payload, indent=2)
 
 
 def _finish(report: Dict[str, Any], strict: bool) -> int:

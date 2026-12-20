@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, TextIO
 
 from . import __version__
+from . import json_contract
 from . import privileged_helper
 from . import web_app
 from .geo import (
@@ -65,9 +66,14 @@ from .vpn_backend import (
     EGRESS_DOWN,
     EGRESS_NOT_US,
     EGRESS_US,
+    ERROR_LOCK_BUSY,
+    ERROR_OPENVPN_NOT_FOUND,
+    ERROR_START_CANCELLED,
     LIVE_PROBE_MAX_WAIT,
     VpnBackend,
     VpnBackendError,
+    VpnLockBusy,
+    VpnStartCancelled,
     location_fields,
 )
 from . import latency
@@ -1100,7 +1106,7 @@ def _cities_text(cities: Any, limit: int = 3) -> str:
 
 
 def _print_json(payload: Dict[str, Any]) -> None:
-    print(json.dumps(payload))
+    json_contract.emit(payload)
 
 
 def _vpn_status_payload(
@@ -1130,13 +1136,13 @@ def _vpn_status_payload(
         "provider_name": str(data.get("provider_name") or ""),
         "server": str(data.get("server") or ""),
         "remote": str(data.get("remote") or ""),
+        "tunnel_state": str(data.get("tunnel_state") or ""),
         "hostname": str(data.get("hostname") or ""),
         "ip": str(data.get("ip") or ""),
         "city": str(data.get("city") or "") if running else "",
         "region": str(data.get("region") or "") if running else "",
         "server_city": str(data.get("server_city") or ""),
         "server_region": str(data.get("server_region") or ""),
-        "tunnel_state": str(data.get("tunnel_state") or ""),
         "egress": str(data.get("egress") or EGRESS_DOWN),
         "firewall": bool(data.get("firewall", False)),
         "dns": str(data.get("dns") or ""),
@@ -1406,8 +1412,15 @@ def _cmd_vpn_speedtest(args: argparse.Namespace) -> int:
     return 0
 
 
-def _helper_error_payload(error: str) -> Dict[str, Any]:
-    return {
+def _helper_error_payload(error: str, *, inspect: bool = False) -> Dict[str, Any]:
+    """A failed helper command's answer.
+
+    With ``inspect`` the helper's actual state is reported next to the error:
+    an install whose sudoers step failed (``/etc/sudoers.d`` read-only, say)
+    has already put the helper binary in place, and the app should offer the
+    repair rather than believe nothing is installed.
+    """
+    payload: Dict[str, Any] = {
         "ok": False,
         "installed": False,
         "up_to_date": False,
@@ -1416,6 +1429,15 @@ def _helper_error_payload(error: str) -> Dict[str, Any]:
         "sudoers_path": privileged_helper.SUDOERS_PATH,
         "error": error,
     }
+    if inspect:
+        try:
+            status = privileged_helper.helper_status()
+        except Exception:
+            status = {}
+        for key in ("installed", "up_to_date", "version"):
+            if key in status:
+                payload[key] = status[key]
+    return payload
 
 
 def _print_helper_status(status: Dict[str, Any], *, action: str = "status") -> None:
@@ -1459,7 +1481,7 @@ def _cmd_vpn_helper_install(args: argparse.Namespace) -> int:
         status = privileged_helper.install()
     except privileged_helper.PrivilegedHelperError as exc:
         if json_mode:
-            _print_json(_helper_error_payload(str(exc)))
+            _print_json(_helper_error_payload(str(exc), inspect=True))
         else:
             print(f"Could not install privileged helper: {exc}", file=sys.stderr)
         return 1
@@ -1486,7 +1508,7 @@ def _cmd_vpn_helper_uninstall(args: argparse.Namespace) -> int:
         status = privileged_helper.uninstall()
     except privileged_helper.PrivilegedHelperError as exc:
         if json_mode:
-            _print_json(_helper_error_payload(str(exc)))
+            _print_json(_helper_error_payload(str(exc), inspect=True))
         else:
             print(f"Could not uninstall privileged helper: {exc}", file=sys.stderr)
         return 1
@@ -1680,6 +1702,17 @@ def _require_macos(action: str, *, json_mode: bool = False) -> bool:
     return False
 
 
+def _vpn_error_code(exc: BaseException) -> Optional[str]:
+    """A stable ``error_code`` for a start/rotate/stop failure, or ``None``."""
+    if isinstance(exc, VpnStartCancelled):
+        return ERROR_START_CANCELLED
+    if isinstance(exc, VpnLockBusy):
+        return ERROR_LOCK_BUSY
+    if isinstance(exc, OpenVpnNotFoundError):
+        return ERROR_OPENVPN_NOT_FOUND
+    return None
+
+
 def _vpn_start_ok(result: Dict[str, Any]) -> bool:
     """Whether a start/rotate got the tunnel it asked for.
 
@@ -1771,6 +1804,7 @@ def _cmd_vpn_start(args: argparse.Namespace) -> int:
                     "started": False,
                     "already_running": False,
                     "error": str(exc),
+                    "error_code": _vpn_error_code(exc),
                 }
             )
         else:
@@ -1827,6 +1861,9 @@ def _cmd_vpn_stop(args: argparse.Namespace) -> int:
                 "stopped_at": state.get("stopped_at"),
                 "error": str(exc),
             }
+            error_code = _vpn_error_code(exc)
+            if error_code:
+                payload["error_code"] = error_code
             status = _vpn_stop_status(backend)
             if status is not None:
                 payload["status"] = status
@@ -2009,6 +2046,7 @@ def _cmd_vpn_rotate(args: argparse.Namespace) -> int:
                     "started": False,
                     "already_running": False,
                     "error": str(exc),
+                    "error_code": _vpn_error_code(exc),
                 }
             )
         else:
@@ -2692,7 +2730,18 @@ def main(args: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     user_config.propagate_global_arguments(parser)
     user_config.install_suggestions(parser)
-    parsed = parser.parse_args(argv)
+    json_argv = _json_contract_argv(argv)
+    try:
+        parsed = parser.parse_args(argv)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 2
+        if json_argv and code:
+            # argparse explained the problem on stderr; the app still needs
+            # an answer it can decode.
+            _emit_json_failure(
+                "invalid arguments: " + " ".join(argv), "invalid_arguments"
+            )
+        raise
 
     # Fill options the user did not type: env > profile > config > default.
     # ``config``/``profile``/``completion`` set ``lenient_config`` so a broken
@@ -2706,6 +2755,8 @@ def main(args: Optional[Sequence[str]] = None) -> int:
     except user_config.ConfigError as exc:
         if not lenient:
             print(f"Error: {exc}", file=sys.stderr)
+            if json_argv:
+                _emit_json_failure(f"configuration error: {exc}", "config_error")
             return 2
         layers = user_config.Layers(path=path)
     explicit = user_config.explicit_dests(parser, argv)
@@ -2713,6 +2764,8 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         applied = user_config.apply_to_namespace(parser, parsed, layers, explicit)
     except user_config.ConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        if json_argv:
+            _emit_json_failure(f"configuration error: {exc}", "config_error")
         return 2
     if not lenient:
         for warning in layers.warnings:
@@ -2747,12 +2800,130 @@ def main(args: Optional[Sequence[str]] = None) -> int:
         # A group such as ``pool`` without a subcommand.
         parser.print_help()
         return 1
+    if _json_contract_applies(parsed):
+        return _run_json_command(handler, parsed)
     try:
         result = handler(parsed)
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
     return int(result or 0)
+
+
+# ---------------------------------------------------------------------------
+# --json contract: one object on stdout, on every path
+# ---------------------------------------------------------------------------
+
+#: Top-level commands whose ``--json`` answer is a single object read by the
+#: macOS app (``vpn-watch`` streams one object per event and is not one).
+_JSON_CONTRACT_COMMANDS = frozenset({"vpn", "doctor", "leaktest"})
+
+
+class _Terminated(BaseException):
+    """SIGTERM turned into an exception so ``finally`` blocks still run.
+
+    A ``BaseException`` like ``KeyboardInterrupt``: the backend's ``except
+    Exception`` handlers must not swallow it and carry on.
+    """
+
+
+def _json_contract_argv(argv: Sequence[str]) -> bool:
+    """Whether ``argv`` asks a contract command for JSON (before parsing)."""
+    words = [word for word in argv if not word.startswith("-")]
+    return "--json" in argv and bool(words) and words[0] in _JSON_CONTRACT_COMMANDS
+
+
+def _json_contract_applies(parsed: argparse.Namespace) -> bool:
+    return bool(getattr(parsed, "json", False)) and (
+        getattr(parsed, "command", None) in _JSON_CONTRACT_COMMANDS
+    )
+
+
+def _emit_json_failure(error: str, error_code: str) -> None:
+    """The answer of a contract command that could not produce its own."""
+    channel = json_contract.active()
+    if channel is not None and channel.emitted:
+        return
+    json_contract.emit({"ok": False, "error": error, "error_code": error_code})
+
+
+def _command_label(parsed: argparse.Namespace) -> str:
+    parts = [str(getattr(parsed, "command", "") or "")]
+    for attr in ("vpn_command", "vpn_helper_command"):
+        value = getattr(parsed, attr, None)
+        if value:
+            parts.append(str(value))
+    return " ".join(part for part in parts if part) or "us-proxy"
+
+
+def _run_json_command(handler: Any, parsed: argparse.Namespace) -> int:
+    """Run a contract command so stdout always holds exactly one JSON object.
+
+    Stray prints go to stderr, an exception or an interrupt (Ctrl-C, or the
+    SIGTERM the app sends at its time budget) still answers with
+    ``{"ok": false, "error", "error_code"}``, and for ``vpn`` commands the
+    exit status follows ``ok``.  ``doctor`` keeps its documented exit 0 for a
+    report with failing checks (``--strict`` changes that).
+    """
+    label = _command_label(parsed)
+    previous_term: Any = None
+    installed = False
+
+    def _on_sigterm(signum: int, frame: Any) -> None:
+        # A second SIGTERM ends the process the default way.
+        with _suppress_signal_errors():
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        raise _Terminated()
+
+    with _suppress_signal_errors():
+        previous_term = signal.signal(signal.SIGTERM, _on_sigterm)
+        installed = True
+    code: int
+    try:
+        with json_contract.single_object() as channel:
+            try:
+                code = int(handler(parsed) or 0)
+            except KeyboardInterrupt:
+                print("\nInterrupted.", file=sys.stderr)
+                _emit_json_failure(f"{label} was interrupted before it finished", "interrupted")
+                code = 130
+            except _Terminated:
+                print(f"{label}: terminated (SIGTERM).", file=sys.stderr)
+                _emit_json_failure(
+                    f"{label} was stopped before it finished (SIGTERM)", "terminated"
+                )
+                code = 143
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+                if not channel.emitted:
+                    _emit_json_failure(f"{label} exited without an answer", "internal_error")
+            except Exception as exc:
+                import traceback
+
+                traceback.print_exc(file=sys.stderr)
+                detail = str(exc) or type(exc).__name__
+                _emit_json_failure(f"{label} failed: {detail}", "internal_error")
+                code = 1
+            if not channel.emitted:
+                _emit_json_failure(f"{label} produced no answer", "internal_error")
+                code = code or 1
+            payload = channel.payload or {}
+    finally:
+        if installed:
+            with _suppress_signal_errors():
+                signal.signal(signal.SIGTERM, previous_term or signal.SIG_DFL)
+    if getattr(parsed, "command", None) == "vpn" and "ok" in payload:
+        if payload.get("ok") is False:
+            return code or 1
+        return 0
+    return code
+
+
+def _suppress_signal_errors() -> Any:
+    """``signal.signal`` only works on the main thread; elsewhere it is a no-op."""
+    import contextlib
+
+    return contextlib.suppress(ValueError, OSError, TypeError)
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised via the root script

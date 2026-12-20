@@ -946,8 +946,20 @@ def install(
     tmp_helper = work_dir / f"us-proxy-helper.{os.getpid()}.tmp"
     tmp_sudoers = work_dir / f"us-proxy-sudoers.{os.getpid()}.tmp"
 
-    _write_private_file(tmp_helper, helper_src)
-    _write_private_file(tmp_sudoers, sudoers_src)
+    try:
+        _write_private_file(tmp_helper, helper_src)
+        _write_private_file(tmp_sudoers, sudoers_src)
+    except OSError as exc:
+        # A read-only or foreign-owned ~/.us-proxy/tmp: say so instead of a
+        # traceback where ``vpn helper install --json`` should answer.
+        for temp_path in (tmp_helper, tmp_sudoers):
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+        raise PrivilegedHelperError(
+            f"Could not stage the helper in {work_dir}: {exc}"
+        ) from exc
 
     uid: Optional[int] = None
     if pwd is not None:
@@ -995,9 +1007,17 @@ def install(
         detail = (
             getattr(completed, "stderr", "") or getattr(completed, "stdout", "") or ""
         ).strip()
+        if _prompt_cancelled(detail):
+            raise PrivilegedHelperError("The administrator prompt was cancelled; nothing was installed.")
         raise PrivilegedHelperError(detail or "Administrator command failed while installing helper")
 
     return helper_status()
+
+
+def _prompt_cancelled(detail: str) -> bool:
+    """True when osascript reports the user dismissed the password dialog."""
+    text = (detail or "").lower()
+    return "(-128)" in text or "user canceled" in text or "user cancelled" in text
 
 
 def uninstall(
@@ -1018,6 +1038,8 @@ def uninstall(
         detail = (
             getattr(completed, "stderr", "") or getattr(completed, "stdout", "") or ""
         ).strip()
+        if _prompt_cancelled(detail):
+            raise PrivilegedHelperError("The administrator prompt was cancelled; nothing was removed.")
         raise PrivilegedHelperError(detail or "Administrator command failed while uninstalling helper")
 
     return helper_status()
