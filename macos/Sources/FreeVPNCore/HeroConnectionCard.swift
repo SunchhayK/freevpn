@@ -64,7 +64,10 @@ public struct HeroConnectionCard: View {
         if blockedByKillSwitch { return "Internet blocked" }
         switch store.phase {
         case .connected: return "Protected"
-        case .connecting: return switching ? "Switching…" : (store.reconnectState.isActive ? "Reconnecting…" : "Connecting…")
+        case .connecting:
+            // Cancel was pressed: the start is being undone, not still tried.
+            if store.cancelRequested { return "Cancelling…" }
+            return switching ? "Switching…" : (store.reconnectState.isActive ? "Reconnecting…" : "Connecting…")
         case .rotating: return "Switching server…"
         case .disconnecting: return "Disconnecting…"
         case .disconnected: return running ? "Protected" : "Not protected"
