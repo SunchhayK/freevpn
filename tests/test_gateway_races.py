@@ -171,3 +171,52 @@ class TestConnectNeverStrandsState(unittest.TestCase):
             gw2, _r = make_gateway(tmp)
             self.assertIsNone(gw2._requested_provider)
             self.assertTrue(gw2.status()["auto_provider"])
+
+
+class TestEgressCheckDoesNotHoldTheLock(unittest.TestCase):
+    def _connected(self, tmp):
+        gw, runner = make_gateway(tmp)
+        gw.bootstrap()
+        with mock.patch.object(vpn_providers, "fetch_all_servers",
+                               return_value=([make_server("riseup", "198.51.100.10")], {})), \
+                mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+            self.assertTrue(gw.connect(country="US", timeout=5.0)["running"])
+        return gw, runner
+
+    def test_disconnect_is_not_held_up_by_a_slow_egress_check(self):
+        import threading
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+            probing, release = threading.Event(), threading.Event()
+
+            def slow_probe():
+                probing.set()
+                release.wait(10)
+                return US_GEO
+
+            gw._egress_probe = slow_probe
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                poll = threading.Thread(target=lambda: gw.status(check_egress=True), daemon=True)
+                poll.start()
+                self.assertTrue(probing.wait(5))
+                started = time.monotonic()
+                snap = gw.disconnect_async(delay=60)  # the worker never runs during the test
+                took = time.monotonic() - started
+                release.set()
+                poll.join(5)
+            self.assertLess(took, 1.0)
+            self.assertTrue(snap["disconnecting"])
+            # The probe answered for a tunnel the user is tearing down: not stored.
+            self.assertEqual(gw._state["ip"], "")
+
+    def test_egress_check_updates_a_live_tunnel(self):
+        import dataclasses
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+            gw._egress_probe = lambda: dataclasses.replace(US_GEO, ip="203.0.113.9")
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                st = gw.status(check_egress=True)
+            self.assertEqual(st["ip"], "203.0.113.9")

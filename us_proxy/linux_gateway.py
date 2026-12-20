@@ -4964,6 +4964,44 @@ class LinuxVpnGateway:
         return self.tailscale_status()
 
     def status(self, *, check_egress: bool = False) -> Dict[str, Any]:
+        """Gateway status for the PWA. ``check_egress`` refreshes the exit IP first.
+
+        The egress probe can take seconds (longer when its HTTPS sources
+        stall and the geo lookup falls back provider by provider), so it runs
+        before ``_lock`` is taken: a Disconnect tapped meanwhile is not held up.
+        """
+        if check_egress:
+            self._refresh_egress()
+        return self._status()
+
+    def _refresh_egress(self) -> None:
+        """Probe the exit outside ``_lock``; store it only if the same tunnel is still up."""
+        with self._lock:
+            up = bool(self._state.get("running")) and not (
+                self._state.get("connecting") or self._state.get("disconnecting")
+            )
+            tunnel = self._state.get("connected_at")
+            home_mode = self._home_mode()
+        if not up:
+            return
+        info = self._probe_egress()
+        if info is None:
+            return
+        with self._lock:
+            if (
+                not self._state.get("running")
+                or self._state.get("connecting")
+                or self._state.get("disconnecting")
+                or self._state.get("connected_at") != tunnel
+            ):
+                return  # the tunnel changed while we probed: the answer is stale
+            self._state["ip"] = info.ip
+            city, region = self._egress_location(info)
+            if city or (not home_mode and not self._state.get("city")):
+                self._state["city"] = city
+                self._state["region"] = region
+
+    def _status(self) -> Dict[str, Any]:
         # `tailscale status` can take seconds: never run it under _lock.
         ts = self._status_tailscale()
         with self._lock:
@@ -4999,15 +5037,6 @@ class LinuxVpnGateway:
                 self._end_session("dropped")
                 self._apply_firewall(vpn_running=False)
                 self._save_state()
-
-            if alive and check_egress:
-                info = self._probe_egress()
-                if info is not None:
-                    self._state["ip"] = info.ip
-                    city, region = self._egress_location(info)
-                    if city or (not home_mode and not self._state.get("city")):
-                        self._state["city"] = city
-                        self._state["region"] = region
 
             bytes_in, bytes_out = self._egress_bytes() if alive else (0, 0)
             if alive:
