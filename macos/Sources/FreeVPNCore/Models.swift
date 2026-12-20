@@ -23,9 +23,10 @@ extension KeyedDecodingContainer {
         if let value = try? decodeIfPresent(Int.self, forKey: key) {
             return value
         }
-        guard let value = lenientDouble(forKey: key),
-              value >= Double(Int.min), value <= Double(Int.max) else { return nil }
-        return Int(value.rounded())
+        // Int(exactly:) instead of a bounds check: Double(Int.max) rounds up
+        // to 2^63, so `value <= Double(Int.max)` let 2^63 through to a trap.
+        guard let value = lenientDouble(forKey: key) else { return nil }
+        return Int(exactly: value.rounded())
     }
 
     /// Byte counters: never negative.
@@ -35,7 +36,8 @@ extension KeyedDecodingContainer {
         }
         guard let value = lenientDouble(forKey: key) else { return nil }
         guard value > 0 else { return 0 }
-        return value >= Double(UInt64.max) ? UInt64.max : UInt64(value.rounded())
+        // Double(UInt64.max) is 2^64; anything that does not fit is the top.
+        return UInt64(exactly: value.rounded()) ?? UInt64.max
     }
 
     /// A string that may be null or missing.

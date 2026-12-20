@@ -570,7 +570,7 @@ public struct HeroConnectionCard: View {
 /// "3 d 9 h". Never "291036 s".
 public enum ElapsedText {
     public static func humane(_ interval: TimeInterval) -> String {
-        let total = max(0, Int(interval.rounded(.down)))
+        let total = wholeSeconds(interval)
         let days = total / 86_400
         let hours = (total % 86_400) / 3_600
         let minutes = (total % 3_600) / 60

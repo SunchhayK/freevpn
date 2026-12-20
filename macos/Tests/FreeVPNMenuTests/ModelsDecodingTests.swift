@@ -443,4 +443,36 @@ final class ModelsDecodingTests: XCTestCase {
         XCTAssertEqual(speed.downloadMbps, 12.5)
         XCTAssertEqual(speed.latencyMs, 30)
     }
+
+    /// Double(Int.max) rounds up to 2^63, so a number at 2^63 passed the old
+    /// bounds check and Int(_:) trapped: one odd value crashed the app.
+    func testNumbersAtTheEdgeOfIntDecodeToNilInsteadOfCrashing() throws {
+        for edge in ["9223372036854775808", "9223372036854775807.0", "9.3e18", "-9.3e18", "1e300"] {
+            let status = try JSONDecoder().decode(
+                VPNStatusResponse.self,
+                from: Data(#"{"ok": true, "running": true, "pid": \#(edge), "ping_ms": \#(edge), "bytes_in": \#(edge)}"#.utf8)
+            )
+            XCTAssertNil(status.pid, edge)
+            XCTAssertNil(status.pingMs, edge)
+        }
+        // Strings take the Double path: 2^64 and past clamp to the top.
+        let top = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(#"{"ok": true, "running": true, "bytes_in": "18446744073709551616", "bytes_out": "1.8e19"}"#.utf8))
+        XCTAssertEqual(top.bytesIn, UInt64.max)
+        XCTAssertEqual(top.bytesOut, 18_000_000_000_000_000_000)
+        let low = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(#"{"ok": true, "running": true, "pid": -9223372036854775808.0}"#.utf8))
+        XCTAssertEqual(low.pid, Int.min)
+    }
+
+    /// A connected_at far in the past (a corrupt state file) makes the
+    /// elapsed time huge; the duration texts must not trap on it.
+    @MainActor
+    func testDurationTextsSurviveAbsurdIntervals() {
+        for seconds in [1e300, -1e300, .infinity, -.infinity, .nan] {
+            _ = ByteFormatting.formatDuration(seconds: seconds)
+            _ = HistoryView.formatHours(seconds)
+            _ = ElapsedText.humane(seconds)
+        }
+        XCTAssertEqual(ByteFormatting.formatDuration(seconds: -5), "00:00:00")
+        XCTAssertEqual(ByteFormatting.formatDuration(seconds: 3_725), "01:02:05")
+    }
 }
