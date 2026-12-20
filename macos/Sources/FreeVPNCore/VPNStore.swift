@@ -73,6 +73,9 @@ public final class VPNStore: ObservableObject {
     /// When the pending cancel was asked for, so a cancel that drags on can
     /// offer Force Stop instead of reading "Cancelling…" forever.
     @Published public private(set) var cancelRequestedAt: Date? = nil
+    /// Force Stop's `vpn stop` is out. The card reads "Stopping…" and the
+    /// button stays disabled until it answers.
+    @Published public private(set) var forceStopInFlight: Bool = false
     /// When the current connect / switch / rotate began. Nil when settled.
     @Published public private(set) var transitionStartedAt: Date? = nil
     /// City / area of the server the user picked, while its connect is running.
@@ -107,6 +110,10 @@ public final class VPNStore: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     /// The `vpn stop` Cancel sent while the start was still running.
     private var cancelStopTask: Task<VPNStopResponse?, Never>?
+    /// Force Stop's run while its stop is out. A second press, or Quit,
+    /// waits on this one instead of sending another stop: a duplicate left
+    /// waiting on the backend lock could stop a tunnel started after it.
+    private var forceStopTask: Task<Void, Never>?
     /// A `vpn start` is still out, possibly after Force Stop gave up waiting
     /// on it. A second start beside it would erase its pending cancel.
     private var connectInFlight = false
@@ -1151,7 +1158,20 @@ public final class VPNStore: ObservableObject {
     /// and undo the pending start if it ever returns. Counts as the user's
     /// own disconnect, never as a drop.
     public func forceDisconnect() async {
+        if let running = forceStopTask {
+            await running.value
+            return
+        }
         guard phase == .connecting || phase == .rotating else { return }
+        let task = Task { await self.performForceStop() }
+        forceStopTask = task
+        forceStopInFlight = true
+        await task.value
+        forceStopTask = nil
+        forceStopInFlight = false
+    }
+
+    private func performForceStop() async {
         cancelRequested = true
         cancelAutoReconnect()
         transitionIntent = .disconnect
@@ -1439,8 +1459,17 @@ extension VPNStore {
                 reconnectTarget = nil
                 return
             }
-            if !networkOnline && settings.reconnectWhenNetworkReturns {
-                reconnectState = .waitingForNetwork(country: country)
+            if !networkOnline {
+                if settings.reconnectWhenNetworkReturns {
+                    reconnectState = .waitingForNetwork(country: country)
+                } else {
+                    // A start cannot work offline, and the setting says not
+                    // to wait for the network: end quietly, as a drop first
+                    // seen offline does, instead of failing every attempt.
+                    reconnectState = .idle
+                    reconnectTarget = nil
+                    reconnectTask = nil
+                }
                 return
             }
 
@@ -1630,6 +1659,22 @@ public extension VPNStore {
         let store = previewConnectingStuck(forSeconds: seconds)
         store.cancelRequested = true
         store.cancelRequestedAt = Date().addingTimeInterval(-cancelled)
+        return store
+    }
+
+    /// Force Stop was pressed and its stop is still out: the button reads
+    /// Stopping… and cannot be pressed again.
+    static func previewForceStopping() -> VPNStore {
+        let store = previewCancelStuck()
+        store.forceStopInFlight = true
+        return store
+    }
+
+    /// A switch that hung, after Disconnect was pressed on it.
+    static func previewSwitchStopping() -> VPNStore {
+        let store = previewSwitching(stuckForSeconds: 42)
+        store.cancelRequested = true
+        store.forceStopInFlight = true
         return store
     }
 

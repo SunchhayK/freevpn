@@ -75,7 +75,7 @@ public struct HistoryView: View {
     }
 
     static func formatHours(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
+        let total = wholeSeconds(seconds)
         let hours = total / 3600
         let minutes = (total % 3600) / 60
         if hours > 0 {

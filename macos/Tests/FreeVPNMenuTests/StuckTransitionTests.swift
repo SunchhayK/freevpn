@@ -185,6 +185,48 @@ final class StuckTransitionTests: XCTestCase {
         connect.cancel()
     }
 
+    /// Force Stop pressed again (or the stuck Cancel path) while its own stop
+    /// still waits on the backend: one stop, not one per press. A duplicate
+    /// left waiting on the lock could stop a tunnel started later.
+    func testForceStopPressedAgainWhileItsStopIsOutSendsNoSecondStop() async {
+        let stopGate = TestGate()
+        let cli = ScriptedCLI { args in
+            switch Array(args.prefix(2)) {
+            case ["vpn", "start"]: return try await ScriptedCLI.hang()
+            case ["vpn", "stop"]:
+                await stopGate.wait()
+                return ScriptedCLI.json(ScriptedCLI.stopped)
+            default: return ScriptedCLI.json(ScriptedCLI.disconnected)
+            }
+        }
+        let store = makeStore(cli)
+        let connect = Task { await store.connect(countryCode: "JP") }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        store.cancelConnect()
+        XCTAssertFalse(store.forceStopInFlight)
+
+        let first = Task { await store.forceDisconnect() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(store.forceStopInFlight, "the card cannot show Stopping…")
+        let stopsAfterFirstPress = cli.recorded.filter { $0.prefix(2) == ["vpn", "stop"] }.count
+
+        let second = Task { await store.forceDisconnect() }
+        let third = Task { await store.forceDisconnect() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let stops = cli.recorded.filter { $0.prefix(2) == ["vpn", "stop"] }.count
+        XCTAssertEqual(stops, stopsAfterFirstPress, "every press sent its own vpn stop")
+        XCTAssertEqual(store.phase, .connecting, "nothing settles before the stop answers")
+
+        stopGate.open()
+        await first.value
+        await second.value
+        await third.value
+        XCTAssertFalse(store.forceStopInFlight)
+        XCTAssertEqual(store.phase, .disconnected)
+        XCTAssertNil(store.lastError)
+        connect.cancel()
+    }
+
     /// After a forced stop the abandoned start may still be running in the
     /// CLI. A new connect must not start beside it and erase its cancel.
     func testANewConnectWaitsForAnAbandonedStart() async {

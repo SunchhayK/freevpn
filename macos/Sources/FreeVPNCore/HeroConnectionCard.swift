@@ -62,6 +62,7 @@ public struct HeroConnectionCard: View {
         // The retry is the live state; the kill switch becomes the badge beside it.
         if reconnectPending || relayReconnecting { return "Reconnecting…" }
         if blockedByKillSwitch { return "Internet blocked" }
+        if store.forceStopInFlight && store.phase.isTransitioning { return "Stopping…" }
         switch store.phase {
         case .connected: return "Protected"
         case .connecting:
@@ -257,7 +258,9 @@ public struct HeroConnectionCard: View {
     /// A fresh connect can be cancelled. A switch cannot: the start command
     /// has already replaced the old tunnel, so cancelling would only drop
     /// protection. It finishes in a few seconds instead.
-    private var canCancel: Bool { store.phase == .connecting && !switching && !store.cancelRequested }
+    private var canCancel: Bool {
+        store.phase == .connecting && !switching && !store.cancelRequested && !store.forceStopInFlight
+    }
 
     /// A switch or server change has run past its stuck threshold. Ticks
     /// with the TimelineView around the action row, so the button can change.
@@ -269,12 +272,15 @@ public struct HeroConnectionCard: View {
     /// past its threshold offers Disconnect; a Cancel that has waited too long
     /// offers Force Stop, so "Cancelling…" can never be the last word.
     private func escapeTitle(at date: Date) -> String? {
+        // Pressed once is enough: the button reads Stopping… and waits.
+        if store.forceStopInFlight { return nil }
         if store.cancelIsStuck(at: date) { return "Force Stop" }
         if switchStuck(at: date) { return "Disconnect" }
         return nil
     }
 
     private var primaryTitle: String {
+        if store.forceStopInFlight && store.phase.isTransitioning { return "Stopping…" }
         switch store.phase {
         case .connecting:
             // Locked for the first 20 s of a switch; the same button unlocks when it drags on.
@@ -297,6 +303,7 @@ public struct HeroConnectionCard: View {
 
     /// VoiceOver reads the flag emoji's name otherwise ("flag: United States").
     private var primaryAccessibilityLabel: String {
+        if store.forceStopInFlight && store.phase.isTransitioning { return "Stopping" }
         if replacingTunnel { return "Disconnect, available if the switch takes longer than 20 seconds" }
         if store.phase == .disconnected && !running && !reconnectPending {
             if !(store.lastError ?? "").isEmpty && !store.cliUnavailable { return "Retry \(store.activeCountryDisplayName)" }
@@ -309,6 +316,7 @@ public struct HeroConnectionCard: View {
         if reconnectPending { return "Give up on reconnecting automatically" }
         if offline { return "Reconnect to a network first" }
         if store.cliUnavailable && !running { return "FreeVPN cannot find its command line tool yet" }
+        if store.forceStopInFlight { return "Stopping the tunnel. This waits for the connection attempt to give up." }
         if canCancel { return "Stop connecting. You stay unprotected." }
         if store.phase == .disconnecting { return "Stopping the tunnel and restoring your normal connection." }
         if replacingTunnel {
@@ -375,7 +383,7 @@ public struct HeroConnectionCard: View {
                     if (!transitioning && !reconnectPending) || escaping {
                         Image(systemName: !escaping && primaryTitle.hasPrefix("Retry") ? "arrow.clockwise" : "power")
                             .font(.system(size: 13, weight: .bold))
-                    } else if replacingTunnel {
+                    } else if replacingTunnel && !store.forceStopInFlight {
                         // Locked, not broken: the lock swaps for the power glyph when it unlocks.
                         Image(systemName: "lock.fill")
                             .font(.system(size: 13, weight: .bold))
@@ -401,7 +409,7 @@ public struct HeroConnectionCard: View {
             .disabled(!escaping && ((transitioning && !canCancel) || (offline && !reconnectPending) || (store.cliUnavailable && !running)))
             .accessibilityLabel(escapeTitle ?? primaryAccessibilityLabel)
             .help(escapeTitle == "Force Stop"
-                ? "Stop the tunnel now instead of waiting for the connection attempt to give up"
+                ? "Take the tunnel down without waiting for the connection attempt to finish"
                 : escaping ? "Stop waiting for the switch and disconnect" : helpText)
 
             // An unlabeled icon read as "refresh"; the label says what it does.
@@ -489,8 +497,10 @@ public struct HeroConnectionCard: View {
                     let elapsed = ElapsedText.humane(TimeInterval(seconds))
                     InlineAlert(
                         symbol: "clock.badge.exclamationmark",
-                        message: store.cancelIsStuck(at: context.date)
-                            ? "Still cancelling after \(ElapsedText.humane(context.date.timeIntervalSince(store.cancelRequestedAt ?? context.date))). Force Stop ends it now."
+                        message: store.forceStopInFlight
+                            ? "Stopping the tunnel. This waits for the connection attempt to give up."
+                            : store.cancelIsStuck(at: context.date)
+                            ? "Still cancelling after \(ElapsedText.humane(context.date.timeIntervalSince(store.cancelRequestedAt ?? context.date))). Force Stop takes the tunnel down without waiting for the attempt to finish."
                             : store.cancelRequested
                             ? "Still connecting after \(elapsed). Cancelling…"
                             : replacingTunnel
@@ -570,7 +580,7 @@ public struct HeroConnectionCard: View {
 /// "3 d 9 h". Never "291036 s".
 public enum ElapsedText {
     public static func humane(_ interval: TimeInterval) -> String {
-        let total = max(0, Int(interval.rounded(.down)))
+        let total = wholeSeconds(interval)
         let days = total / 86_400
         let hours = (total % 86_400) / 3_600
         let minutes = (total % 3_600) / 60

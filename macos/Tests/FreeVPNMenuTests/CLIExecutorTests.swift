@@ -107,6 +107,24 @@ final class CLIExecutorTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 5)
     }
 
+    /// The command exits inside its budget, but a grandchild keeps stdout open
+    /// until after the deadline. The command was not late: its own answer
+    /// stands, it is not reported as timed out.
+    func testACommandThatExitedBeforeTheDeadlineIsNotTimedOutWhileTheDrainFinishes() async {
+        let exec = ProcessCLIExecutor(cliPath: "/bin/sh", timeoutPolicy: { _ in 0.5 }, killGrace: 1, drainGrace: 1.5)
+        let result = await outcome(within: 10) {
+            try await exec.execute(arguments: ["-c", "sleep 20 & echo '{\"ok\":true}'"])
+        }
+        guard let result else { return XCTFail("execute() never returned") }
+        switch result {
+        case .success(let out):
+            XCTAssertEqual(out.exitCode, 0)
+            XCTAssertEqual(out.stdoutString, #"{"ok":true}"#)
+        case .failure(let error):
+            XCTFail("a command that finished in time was reported as \(error)")
+        }
+    }
+
     /// Same, but past the budget: the command is gone and a grandchild holds
     /// the pipe, so killing the command does not produce EOF.
     func testTimeoutResolvesEvenWhenAGrandchildHoldsThePipe() async {
