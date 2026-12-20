@@ -90,6 +90,9 @@ public final class VPNStore: ObservableObject {
     /// The `vpn stop` Cancel sent while the start was still running.
     private var cancelStopTask: Task<VPNStopResponse?, Never>?
     private var serversCacheProviderKey: [String: String] = [:]
+    /// The newest server probe per country. Changing the provider filter
+    /// starts another; only the newest one's answer is applied.
+    private var serverLoadTokens: [String: UUID] = [:]
     private var settingsObserver: AnyCancellable?
     private var networkMonitor: NetworkMonitor?
     private var transitionIntent: TransitionIntent = .poll
@@ -590,10 +593,23 @@ public final class VPNStore: ObservableObject {
         let code = countryCode.uppercased()
         let filterKey = selectedProviderId ?? ""
         if !forceProbe && serversByCountry[code] != nil && serversCacheProviderKey[code] == filterKey {
+            // Back to a filter whose list is cached: a probe still out for
+            // the abandoned filter no longer applies.
+            serverLoadTokens[code] = nil
+            loadingServersFor.remove(code)
             return
         }
+        let token = UUID()
+        serverLoadTokens[code] = token
         loadingServersFor.insert(code)
-        defer { loadingServersFor.remove(code) }
+        defer {
+            // An older probe finishing first must not stop the spinner of the
+            // newer one still running.
+            if serverLoadTokens[code] == token {
+                serverLoadTokens[code] = nil
+                loadingServersFor.remove(code)
+            }
+        }
 
         var args = ["vpn", "list", "--country", code, "--probe"]
         if let pid = selectedProviderId, !pid.isEmpty {
@@ -603,6 +619,8 @@ public final class VPNStore: ObservableObject {
 
         do {
             let response = try await cli.runJSON(args, as: ServersResponse.self)
+            // A newer probe (another provider filter) owns this country now.
+            guard serverLoadTokens[code] == token else { return }
             if response.ok {
                 serversByCountry[code] = response.servers
                 serversCacheProviderKey[code] = filterKey
@@ -637,6 +655,7 @@ public final class VPNStore: ObservableObject {
                 lastError = UserFacingError.describe(message: err)
             }
         } catch {
+            guard serverLoadTokens[code] == token else { return }
             fail(error)
         }
     }

@@ -141,6 +141,15 @@ final class EdgeCaseCLI: CLIExecuting, @unchecked Sendable {
             return #"{"ok": true, "download_mbps": 42.5, "latency_ms": 30.1, "ip": "\#(ip)", "country_code": "\#(country)"}"#
         case "helper":
             return #"{"ok": true, "installed": \#(helperInstalled), "up_to_date": \#(helperUpToDate), "version": "6"}"#
+        case "list":
+            let cc = Self.value(after: "--country", in: args) ?? "US"
+            let only = Self.value(after: "--provider", in: args)
+            let providers = only.map { [$0] } ?? ["vpngate", "riseup"]
+            let rows = providers.map { pid in
+                #"{"id": "\#(cc.lowercased())-\#(pid)", "provider": "\#(pid)", "hostname": "\#(pid).example", "country_code": "\#(cc)"}"#
+            }
+            let details = providers.map { pid in #"{"id": "\#(pid)", "name": "\#(pid)", "servers": 1}"# }
+            return #"{"ok": true, "country": "\#(cc)", "servers": [\#(rows.joined(separator: ","))], "providers": [\#(details.joined(separator: ","))]}"#
         case "providers":
             return #"{"ok": true, "providers": []}"#
         case "countries":
@@ -605,6 +614,60 @@ final class StateMachineEdgeCaseTests: XCTestCase {
         gate.open()
         await test.value
         XCTAssertNil(h.store.speedTestResult)
+    }
+
+    // MARK: Server lists
+
+    /// Picking a provider and then Any in quick succession starts two probes
+    /// of the expanded country. The older, filtered one finishing last used to
+    /// replace the full list and leave the spinner off while the newer probe
+    /// was still running.
+    func testAnOlderServerProbeCannotOverwriteTheCurrentFilter() async {
+        let h = makeHarness()
+        let filteredGate = h.cli.hold { $0.count > 1 && $0[1] == "list" && $0.contains("--provider") }
+        let unfilteredGate = h.cli.hold { $0.count > 1 && $0[1] == "list" && !$0.contains("--provider") }
+        h.store.selectedProviderId = "riseup"
+        let first = Task { await h.store.toggleExpandedCountry("JP") }
+        _ = await waitFor { h.cli.recordedCalls.contains { $0.count > 1 && $0[1] == "list" } }
+
+        h.store.selectProvider(nil)
+        _ = await waitFor { h.cli.recordedCalls.filter { $0.count > 1 && $0[1] == "list" }.count == 2 }
+        filteredGate.open()
+        await first.value
+        XCTAssertTrue(h.store.loadingServersFor.contains("JP"), "the newer probe is still running")
+
+        unfilteredGate.open()
+        _ = await waitFor { !h.store.loadingServersFor.contains("JP") }
+        XCTAssertEqual(Set(h.store.serversByCountry["JP"]?.map(\.provider) ?? []), ["vpngate", "riseup"])
+        XCTAssertEqual(Set(h.store.providerDetailsByCountry["JP"]?.map(\.id) ?? []), ["vpngate", "riseup"])
+
+        // And the reverse order: the filtered answer is stale, so it is dropped.
+        let h2 = makeHarness()
+        let g1 = h2.cli.hold { $0.count > 1 && $0[1] == "list" && $0.contains("--provider") }
+        h2.store.selectedProviderId = "riseup"
+        let a = Task { await h2.store.toggleExpandedCountry("JP") }
+        _ = await waitFor { h2.cli.recordedCalls.contains { $0.count > 1 && $0[1] == "list" } }
+        h2.store.selectProvider(nil)
+        _ = await waitFor { h2.store.serversByCountry["JP"]?.count == 2 }
+        g1.open()
+        await a.value
+        XCTAssertEqual(h2.store.serversByCountry["JP"]?.count, 2, "a stale filtered probe replaced the full list")
+        XCTAssertFalse(h2.store.loadingServersFor.contains("JP"))
+
+        // Back to a filter whose list is cached: no new probe, and the one
+        // still out for the abandoned filter must not land either.
+        let h3 = makeHarness()
+        await h3.store.toggleExpandedCountry("JP")
+        XCTAssertEqual(h3.store.serversByCountry["JP"]?.count, 2)
+        let g3 = h3.cli.hold { $0.count > 1 && $0[1] == "list" && $0.contains("--provider") }
+        h3.store.selectProvider("riseup")
+        _ = await waitFor { h3.cli.recordedCalls.filter { $0.count > 1 && $0[1] == "list" }.count == 2 }
+        h3.store.selectProvider(nil)
+        _ = await waitFor { !h3.store.loadingServersFor.contains("JP") }
+        g3.open()
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(h3.store.serversByCountry["JP"]?.count, 2)
+        XCTAssertFalse(h3.store.loadingServersFor.contains("JP"))
     }
 
     // MARK: Menu bar label and VoiceOver
