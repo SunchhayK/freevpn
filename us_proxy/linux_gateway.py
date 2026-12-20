@@ -225,6 +225,11 @@ RELAY_EVENTS = ("connect", "activity", "disconnect")
 RELAY_COUNTER_MAX = 2**53
 #: Largest profile version a relay event may report (freevpn-relay's cap too).
 RELAY_PROFILE_VERSION_MAX = 10000
+#: ``relay_profile_outdated`` stays set this long after the last CONNECT from
+#: an outdated profile. A phone that still has one keeps refreshing it (iOS
+#: sends a CONNECT per flow); one that deleted it and switched to Hiddify, as
+#: the notice suggests, never sends a current-version CONNECT to clear it.
+RELAY_OUTDATED_WINDOW = 10 * 60.0
 #: Phone Setup version the PWA must have completed. A browser that finished
 #: an older setup is sent through Phone Setup again, so existing iPhones pick
 #: up the current relay profile (or switch to Hiddify). Raise it with
@@ -2659,7 +2664,9 @@ class LinuxVpnGateway:
         return {
             "setup_version": self.setup_version,
             "relay_profile_version": mobileconfig.PROFILE_VERSION,
-            "relay_profile_outdated": bool(self.relay_enabled and outdated_at),
+            "relay_profile_outdated": bool(
+                self.relay_enabled and outdated_at and time.time() - outdated_at < RELAY_OUTDATED_WINDOW
+            ),
             "app_version": __version__,
         }
 

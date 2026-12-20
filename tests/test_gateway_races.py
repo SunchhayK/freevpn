@@ -341,3 +341,30 @@ class TestForkFailuresAreNotVerdicts(unittest.TestCase):
             self.assertFalse(st["running"])
             self.assertFalse(st["disconnecting"])
             self.assertIsNone(gw._history.active)
+
+
+class TestRelayOutdatedExpires(unittest.TestCase):
+    def test_flag_clears_once_the_old_profile_stops_connecting(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"FREEVPN_SETUP_VERSION": ""}):
+            gw, _runner = make_gateway(tmp, relay_host="relay.example.com")
+            gw.record_relay_event("connect", profile_version=1)
+            self.assertIs(gw.status()["relay_profile_outdated"], True)
+            gw.record_relay_event("disconnect")
+            # The phone deleted the v1 profile and moved to Hiddify: no relay
+            # CONNECT (current or not) ever comes again.
+            later = time_now() + linux_gateway.RELAY_OUTDATED_WINDOW + 1
+            with mock.patch.object(linux_gateway.time, "time", return_value=later):
+                self.assertIs(gw.status()["relay_profile_outdated"], False)
+            # Still connecting with the old profile: flagged again at once.
+            with mock.patch.object(linux_gateway.time, "time", return_value=later):
+                gw.record_relay_event("connect", profile_version=1)
+                self.assertIs(gw.status()["relay_profile_outdated"], True)
+
+
+def time_now() -> float:
+    import time
+
+    return time.time()
