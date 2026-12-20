@@ -1,5 +1,52 @@
 import Foundation
 
+// MARK: - Lenient numbers
+
+/// The CLI is Python: a number can arrive as 25, 25.0, 25.6 or "25" (state
+/// files written by an older version, caches). One such value used to fail
+/// the whole response with "The data couldn't be read because it isn't in
+/// the correct format." These read any of those shapes and give nil for
+/// null, a missing key or something that is no number at all.
+extension KeyedDecodingContainer {
+    func lenientDouble(forKey key: Key) -> Double? {
+        if let value = try? decodeIfPresent(Double.self, forKey: key) {
+            return value.isFinite ? value : nil
+        }
+        if let text = try? decodeIfPresent(String.self, forKey: key),
+           let value = Double(text.trimmingCharacters(in: .whitespaces)), value.isFinite {
+            return value
+        }
+        return nil
+    }
+
+    func lenientInt(forKey key: Key) -> Int? {
+        if let value = try? decodeIfPresent(Int.self, forKey: key) {
+            return value
+        }
+        // Int(exactly:) instead of a bounds check: Double(Int.max) rounds up
+        // to 2^63, so `value <= Double(Int.max)` let 2^63 through to a trap.
+        guard let value = lenientDouble(forKey: key) else { return nil }
+        return Int(exactly: value.rounded())
+    }
+
+    /// Byte counters: never negative.
+    func lenientUInt64(forKey key: Key) -> UInt64? {
+        if let value = try? decodeIfPresent(UInt64.self, forKey: key) {
+            return value
+        }
+        guard let value = lenientDouble(forKey: key) else { return nil }
+        guard value > 0 else { return 0 }
+        // Double(UInt64.max) is 2^64; anything that does not fit is the top.
+        return UInt64(exactly: value.rounded()) ?? UInt64.max
+    }
+
+    /// A string that may be null or missing.
+    func lenientString(forKey key: Key) -> String? {
+        guard let value = try? decodeIfPresent(String.self, forKey: key), !value.isEmpty else { return nil }
+        return value
+    }
+}
+
 // MARK: - Providers (`vpn providers --json`)
 
 public struct ProvidersResponse: Codable, Sendable, Equatable {
@@ -65,12 +112,12 @@ public struct ProviderInfo: Codable, Identifiable, Sendable, Equatable, Hashable
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
-        name = try container.decode(String.self, forKey: .name)
+        name = container.lenientString(forKey: .name) ?? id
         description = try container.decodeIfPresent(String.self, forKey: .description) ?? ""
         requiresAuth = try container.decodeIfPresent(Bool.self, forKey: .requiresAuth) ?? false
         available = try container.decodeIfPresent(Bool.self, forKey: .available) ?? true
-        serverCount = try container.decodeIfPresent(Int.self, forKey: .serverCount) ?? 0
-        countryCount = try container.decodeIfPresent(Int.self, forKey: .countryCount) ?? 0
+        serverCount = container.lenientInt(forKey: .serverCount) ?? 0
+        countryCount = container.lenientInt(forKey: .countryCount) ?? 0
         error = try container.decodeIfPresent(String.self, forKey: .error)
     }
 }
@@ -156,12 +203,12 @@ public struct CountryProviderInfo: Codable, Identifiable, Sendable, Equatable, H
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
-        name = try container.decodeIfPresent(String.self, forKey: .name) ?? id
-        servers = try container.decodeIfPresent(Int.self, forKey: .servers) ?? 0
-        bestPingMs = try container.decodeIfPresent(Int.self, forKey: .bestPingMs)
-        measuredPingMs = try container.decodeIfPresent(Int.self, forKey: .measuredPingMs)
+        name = container.lenientString(forKey: .name) ?? id
+        servers = container.lenientInt(forKey: .servers) ?? 0
+        bestPingMs = container.lenientInt(forKey: .bestPingMs)
+        measuredPingMs = container.lenientInt(forKey: .measuredPingMs)
         reachable = try container.decodeIfPresent(Bool.self, forKey: .reachable)
-        bestSpeedMbps = try container.decodeIfPresent(Double.self, forKey: .bestSpeedMbps)
+        bestSpeedMbps = container.lenientDouble(forKey: .bestSpeedMbps)
         cities = try container.decodeIfPresent([String].self, forKey: .cities) ?? []
     }
 }
@@ -219,12 +266,12 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         code = try container.decode(String.self, forKey: .code)
-        name = try container.decode(String.self, forKey: .name)
+        name = container.lenientString(forKey: .name) ?? code.uppercased()
         region = try container.decodeIfPresent(String.self, forKey: .region) ?? "Other"
-        servers = try container.decodeIfPresent(Int.self, forKey: .servers) ?? 0
+        servers = container.lenientInt(forKey: .servers) ?? 0
         providers = try container.decodeIfPresent([String].self, forKey: .providers) ?? []
-        bestPingMs = try container.decodeIfPresent(Int.self, forKey: .bestPingMs)
-        bestSpeedMbps = try container.decodeIfPresent(Double.self, forKey: .bestSpeedMbps)
+        bestPingMs = container.lenientInt(forKey: .bestPingMs)
+        bestSpeedMbps = container.lenientDouble(forKey: .bestSpeedMbps)
         providerDetails = try container.decodeIfPresent([CountryProviderInfo].self, forKey: .providerDetails) ?? []
         bestProvider = try container.decodeIfPresent(String.self, forKey: .bestProvider)
         latencyMeasured = try container.decodeIfPresent(Bool.self, forKey: .latencyMeasured) ?? false
@@ -239,12 +286,17 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
     /// A copy carrying freshly probed per-provider latency (fastest first).
     public func withProviderLatency(_ details: [CountryProviderInfo]) -> CountryInfo {
         guard let best = details.first else { return self }
+        // Probed providers first (fastest first), then any the probe did not
+        // return: a provider whose feed failed during the probe still serves
+        // this country, and dropping it hid the row from that provider filter.
+        let probed = details.map(\.id)
+        let missing = providers.filter { id in !probed.contains { $0.caseInsensitiveCompare(id) == .orderedSame } }
         return CountryInfo(
             code: code,
             name: name,
             region: region,
             servers: servers,
-            providers: details.map(\.id),
+            providers: probed + missing,
             bestPingMs: best.bestPingMs ?? bestPingMs,
             bestSpeedMbps: bestSpeedMbps,
             providerDetails: details,
@@ -380,18 +432,18 @@ public struct ServerInfo: Codable, Identifiable, Sendable, Equatable, Hashable {
         providerName = try container.decodeIfPresent(String.self, forKey: .providerName) ?? provider
         hostname = try container.decodeIfPresent(String.self, forKey: .hostname) ?? ""
         ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
-        port = try container.decodeIfPresent(Int.self, forKey: .port) ?? 1194
+        port = container.lenientInt(forKey: .port) ?? 1194
         proto = try container.decodeIfPresent(String.self, forKey: .proto) ?? "udp"
         countryCode = try container.decodeIfPresent(String.self, forKey: .countryCode) ?? ""
         countryName = try container.decodeIfPresent(String.self, forKey: .countryName) ?? ""
         city = try container.decodeIfPresent(String.self, forKey: .city) ?? ""
         region = try container.decodeIfPresent(String.self, forKey: .region) ?? ""
-        score = try container.decodeIfPresent(Int.self, forKey: .score) ?? 0
-        pingMs = try container.decodeIfPresent(Int.self, forKey: .pingMs)
-        speedMbps = try container.decodeIfPresent(Double.self, forKey: .speedMbps)
-        sessions = try container.decodeIfPresent(Int.self, forKey: .sessions) ?? 0
-        uptime = try container.decodeIfPresent(Int.self, forKey: .uptime) ?? 0
-        measuredPingMs = try container.decodeIfPresent(Int.self, forKey: .measuredPingMs)
+        score = container.lenientInt(forKey: .score) ?? 0
+        pingMs = container.lenientInt(forKey: .pingMs)
+        speedMbps = container.lenientDouble(forKey: .speedMbps)
+        sessions = container.lenientInt(forKey: .sessions) ?? 0
+        uptime = container.lenientInt(forKey: .uptime) ?? 0
+        measuredPingMs = container.lenientInt(forKey: .measuredPingMs)
         reachable = try container.decodeIfPresent(Bool.self, forKey: .reachable)
     }
 }
@@ -414,7 +466,7 @@ public struct ActiveServerEndpoint: Codable, Sendable, Equatable, Hashable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
-        port = try container.decodeIfPresent(Int.self, forKey: .port) ?? 0
+        port = container.lenientInt(forKey: .port) ?? 0
         proto = try container.decodeIfPresent(String.self, forKey: .proto) ?? ""
         hostname = try container.decodeIfPresent(String.self, forKey: .hostname) ?? ""
     }
@@ -464,6 +516,9 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
     /// "switched", "rotated", "rollback"; "" while running or after a crash.
     public let stopReason: String
     public let stoppedAt: Double?
+    /// OpenVPN's own state ("CONNECTED", "RECONNECTING", "WAIT", …) from
+    /// its management socket; "" from an older CLI or when nothing runs.
+    public let tunnelState: String
     public let error: String?
 
     public init(
@@ -501,6 +556,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         autoProvider: Bool? = nil,
         stopReason: String = "",
         stoppedAt: Double? = nil,
+        tunnelState: String = "",
         error: String? = nil
     ) {
         self.ok = ok
@@ -544,6 +600,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         self.autoProvider = autoProvider ?? requestedProvider.isEmpty
         self.stopReason = stopReason
         self.stoppedAt = stoppedAt
+        self.tunnelState = tunnelState
         self.error = error
     }
 
@@ -567,13 +624,14 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         case autoProvider = "auto_provider"
         case stopReason = "stop_reason"
         case stoppedAt = "stopped_at"
+        case tunnelState = "tunnel_state"
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ok = try container.decode(Bool.self, forKey: .ok)
         running = try container.decodeIfPresent(Bool.self, forKey: .running) ?? false
-        pid = try container.decodeIfPresent(Int.self, forKey: .pid)
+        pid = container.lenientInt(forKey: .pid)
         country = try container.decodeIfPresent(String.self, forKey: .country) ?? ""
         countryName = try container.decodeIfPresent(String.self, forKey: .countryName) ?? ""
         provider = try container.decodeIfPresent(String.self, forKey: .provider) ?? ""
@@ -599,11 +657,11 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         firewall = try container.decodeIfPresent(Bool.self, forKey: .firewall) ?? false
         dns = try container.decodeIfPresent(String.self, forKey: .dns) ?? ""
         tunnelIf = try container.decodeIfPresent(String.self, forKey: .tunnelIf) ?? ""
-        connectedAt = try container.decodeIfPresent(Double.self, forKey: .connectedAt)
-        pingMs = try container.decodeIfPresent(Int.self, forKey: .pingMs)
-        speedMbps = try container.decodeIfPresent(Double.self, forKey: .speedMbps)
-        bytesIn = try container.decodeIfPresent(UInt64.self, forKey: .bytesIn) ?? 0
-        bytesOut = try container.decodeIfPresent(UInt64.self, forKey: .bytesOut) ?? 0
+        connectedAt = container.lenientDouble(forKey: .connectedAt)
+        pingMs = container.lenientInt(forKey: .pingMs)
+        speedMbps = container.lenientDouble(forKey: .speedMbps)
+        bytesIn = container.lenientUInt64(forKey: .bytesIn) ?? 0
+        bytesOut = container.lenientUInt64(forKey: .bytesOut) ?? 0
         servers = try container.decodeIfPresent([ActiveServerEndpoint].self, forKey: .servers) ?? []
         started = try container.decodeIfPresent(Bool.self, forKey: .started)
         alreadyRunning = try container.decodeIfPresent(Bool.self, forKey: .alreadyRunning)
@@ -611,7 +669,8 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         requestedProvider = try container.decodeIfPresent(String.self, forKey: .requestedProvider) ?? ""
         autoProvider = try container.decodeIfPresent(Bool.self, forKey: .autoProvider) ?? requestedProvider.isEmpty
         stopReason = try container.decodeIfPresent(String.self, forKey: .stopReason) ?? ""
-        stoppedAt = try container.decodeIfPresent(Double.self, forKey: .stoppedAt)
+        stoppedAt = container.lenientDouble(forKey: .stoppedAt)
+        tunnelState = (try? container.decodeIfPresent(String.self, forKey: .tunnelState)) ?? ""
         error = try container.decodeIfPresent(String.self, forKey: .error)
     }
 
@@ -645,6 +704,13 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
 
     public var killSwitchBlocked: Bool {
         !running && firewall
+    }
+
+    /// OpenVPN is alive but not connected to its relay (after sleep or a
+    /// relay reset it retries inside one process for up to a minute). The
+    /// pid alone would call this Protected; no traffic flows meanwhile.
+    public var relayReconnecting: Bool {
+        running && !tunnelState.isEmpty && tunnelState != "CONNECTED"
     }
 
     /// Stop reasons a person (or a deliberate switch / rotate) writes. A tunnel
@@ -690,6 +756,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
             helperInstalled: helperInstalled ?? previous.helperInstalled,
             requestedProvider: requestedProvider,
             autoProvider: autoProvider,
+            tunnelState: tunnelState,
             error: error
         )
     }
@@ -778,8 +845,8 @@ public struct SpeedTestResponse: Codable, Sendable, Equatable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         ok = try container.decode(Bool.self, forKey: .ok)
-        downloadMbps = try container.decodeIfPresent(Double.self, forKey: .downloadMbps) ?? 0
-        latencyMs = try container.decodeIfPresent(Double.self, forKey: .latencyMs) ?? 0
+        downloadMbps = container.lenientDouble(forKey: .downloadMbps) ?? 0
+        latencyMs = container.lenientDouble(forKey: .latencyMs) ?? 0
         ip = try container.decodeIfPresent(String.self, forKey: .ip) ?? ""
         countryCode = try container.decodeIfPresent(String.self, forKey: .countryCode) ?? ""
         error = try container.decodeIfPresent(String.self, forKey: .error)

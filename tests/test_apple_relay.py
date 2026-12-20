@@ -987,6 +987,17 @@ class TestRelayEventRoute(RelayHttpTestCase):
         self.assertEqual((stats["tunnel_rx_bytes"], stats["tunnel_tx_bytes"]), (1000, 2000))
         self.assertEqual(stats["tunnel_active_conns"], 0)
 
+    def test_open_tunnel_count_resyncs_the_gateway(self):
+        self.post({"event": "connect", "active": 1}, self.internal())
+        self.post({"event": "connect", "active": 2}, self.internal())
+        # Both disconnects were lost; the relay resends its count.
+        status, data = self.post({"event": "activity", "rx": 0, "tx": 0, "active": 0}, self.internal())
+        self.assertEqual((status, data), (200, {"ok": True}))
+        self.assertEqual(self.server.gw.tunnel_stats()["tunnel_active_conns"], 0)
+        status, data = self.post({"event": "connect", "active": "1"}, self.internal())
+        self.assertEqual(status, 400)
+        self.assertIn("active", data["error"])
+
     def test_rejects_without_internal_key(self):
         for headers in (
             {},

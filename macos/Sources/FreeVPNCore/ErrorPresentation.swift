@@ -13,11 +13,52 @@ public enum UserFacingError {
                     + "If this keeps happening, open Settings › Diagnostics."
             case .nonZeroExit(_, let message), .backendError(let message):
                 return describe(message: message)
-            case .invalidJSON(let detail):
-                return describe(message: detail)
+            case .invalidJSON:
+                // The decoder's own words ("The data couldn't be read…") help
+                // nobody here; Diagnostics keeps them.
+                return "The us-proxy tool sent a reply FreeVPN could not read. Try again. "
+                    + "If this keeps happening, open Settings › Diagnostics."
+            case .emptyOutput:
+                return "The us-proxy tool returned nothing. It may have been interrupted; try again."
+            case .launchFailed:
+                return "FreeVPN could not start its us-proxy tool. Quit and reopen FreeVPN, then try again. "
+                    + "If this keeps happening, open Settings › Diagnostics."
             }
         }
+        if error is DecodingError {
+            return "The us-proxy tool sent a reply FreeVPN could not read. Try again."
+        }
         return describe(message: error.localizedDescription)
+    }
+
+    /// The technical text behind a failure, for Diagnostics and tooltips.
+    /// Never the popover's main line.
+    public static func technicalDetail(_ error: Error) -> String {
+        if let cliError = error as? CLIError, let text = cliError.errorDescription {
+            return text
+        }
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code): \(nsError.localizedDescription)"
+    }
+
+    /// Foundation's and Swift's stock sentences. They name no cause a person
+    /// can act on ("The operation couldn't be completed. (NSPOSIXErrorDomain
+    /// error 9.)"), so they never reach the popover as they are.
+    static func isSystemBoilerplate(_ text: String) -> Bool {
+        let lower = text.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
+        let phrases = [
+            "the data couldn't be read",
+            "isn't in the correct format",
+            "the operation couldn't be completed",
+            "couldn't be opened",
+            "error domain=",
+            "nscocoaerrordomain",
+            "nsposixerrordomain",
+            "nsosstatuserrordomain",
+            "swift.decodingerror",
+            "decodingerror",
+        ]
+        return phrases.contains { lower.contains($0) }
     }
 
     /// The same mapping for an `error` string the CLI put in its JSON.
@@ -28,6 +69,10 @@ public enum UserFacingError {
         }
         let lower = text.lowercased()
 
+        if isSystemBoilerplate(text) && !lower.contains("traceback (most recent call last)") {
+            return "Something went wrong while talking to the us-proxy tool. Try again. "
+                + "If this keeps happening, open Settings › Diagnostics."
+        }
         if lower.contains("openvpn binary not found") || lower.contains("openvpn is not installed") {
             return "OpenVPN is not installed. In Terminal, run: brew install openvpn"
         }
@@ -36,6 +81,13 @@ public enum UserFacingError {
         }
         if lower.contains("found 0 candidate") || lower.contains("no servers") || lower.contains("no usable server") {
             return "No servers are available for that country right now. Retry, or try another country or provider."
+        }
+        if lower.contains("connect cancelled") || lower.contains("a stop was requested") {
+            return "The connection was cancelled before it finished."
+        }
+        if lower.contains("(sigterm)") || lower.contains("was stopped before it finished")
+            || lower.contains("was interrupted before it finished") {
+            return "The us-proxy tool was stopped before it finished. Try again."
         }
         if lower.contains("is already running") {
             return "Another tunnel is already running. Disconnect it first, then try again."

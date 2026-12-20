@@ -141,9 +141,26 @@ public final class TrafficMeter: ObservableObject {
             return
         }
 
+        // The interface counters and the CLI's byte counts start from
+        // different zeros. When the source changes (the utun vanished for a
+        // moment, or came back) only re-baseline; a difference across the two
+        // is not traffic.
+        if previous.is32BitCounter != counters.is32BitCounter {
+            lastCounters = counters
+            lastSampleTime = now
+            downloadBytesPerSec = 0
+            uploadBytesPerSec = 0
+            if !counters.is32BitCounter {
+                sessionBytesIn = max(sessionBytesIn, counters.bytesIn)
+                sessionBytesOut = max(sessionBytesOut, counters.bytesOut)
+            }
+            appendSample(down: 0, up: 0)
+            return
+        }
+
         let elapsed = max(0.25, now - prevTime)
-        let deltaIn = computeDelta(previous: previous.bytesIn, current: counters.bytesIn, is32Bit: counters.is32BitCounter && previous.is32BitCounter)
-        let deltaOut = computeDelta(previous: previous.bytesOut, current: counters.bytesOut, is32Bit: counters.is32BitCounter && previous.is32BitCounter)
+        let deltaIn = computeDelta(previous: previous.bytesIn, current: counters.bytesIn, is32Bit: counters.is32BitCounter, elapsed: elapsed)
+        let deltaOut = computeDelta(previous: previous.bytesOut, current: counters.bytesOut, is32Bit: counters.is32BitCounter, elapsed: elapsed)
 
         let downRate = Double(deltaIn) / elapsed
         let upRate = Double(deltaOut) / elapsed
@@ -182,12 +199,27 @@ public final class TrafficMeter: ObservableObject {
         }
     }
 
-    private func computeDelta(previous: UInt64, current: UInt64, is32Bit: Bool) -> UInt64 {
+    /// Fastest link a wrap can be believed on: 10 Gbit/s.
+    static let maxPlausibleBytesPerSec: Double = 1_250_000_000
+    /// The longest gap the wrap test scales with. Samples are a second
+    /// apart; a longer gap is sleep or a stalled tick, and scaling with it
+    /// let any reset pass as a wrap once the gap passed about 3.4 s.
+    static let maxWrapWindow: TimeInterval = 2
+
+    private func computeDelta(previous: UInt64, current: UInt64, is32Bit: Bool, elapsed: TimeInterval) -> UInt64 {
         if current >= previous {
             return current - previous
         }
         if is32Bit {
-            return (UInt64(UInt32.max) - previous) + current + 1
+            // A 32-bit counter that went down either wrapped past 4 GiB or was
+            // reset (OpenVPN recreated the utun under the same name). Only a
+            // counter that was close to the top can have wrapped in one sample.
+            // Past a short gap there is no telling the two apart, and a reset
+            // read as a wrap is a 4 GiB spike, so the window stays short.
+            let wrapped = (UInt64(UInt32.max) - previous) + current + 1
+            if Double(wrapped) <= Self.maxPlausibleBytesPerSec * min(elapsed, Self.maxWrapWindow) {
+                return wrapped
+            }
         }
         return current
     }

@@ -169,6 +169,33 @@ final class ModelsDecodingTests: XCTestCase {
         XCTAssertEqual(blocked.displayIP, "")
     }
 
+    func testTunnelStateMarksARelayThatIsReconnecting() throws {
+        func status(_ extra: String) throws -> VPNStatusResponse {
+            let json = """
+            {"ok": true, "running": true, "pid": 7, "country": "JP", "egress": "UNKNOWN", "servers": []\(extra)}
+            """
+            return try JSONDecoder().decode(VPNStatusResponse.self, from: Data(json.utf8))
+        }
+        // An older CLI sends no tunnel_state: the pid alone still counts as connected.
+        XCTAssertEqual(try status("").tunnelState, "")
+        XCTAssertFalse(try status("").relayReconnecting)
+        XCTAssertFalse(try status(", \"tunnel_state\": \"CONNECTED\"").relayReconnecting)
+        XCTAssertTrue(try status(", \"tunnel_state\": \"RECONNECTING\"").relayReconnecting)
+        XCTAssertTrue(try status(", \"tunnel_state\": \"WAIT\"").relayReconnecting)
+        // A null or odd value cannot fail the decode.
+        XCTAssertFalse(try status(", \"tunnel_state\": null").relayReconnecting)
+        XCTAssertFalse(try status(", \"tunnel_state\": 3").relayReconnecting)
+        // Nothing running is never "reconnecting", whatever the state says.
+        let down = try JSONDecoder().decode(
+            VPNStatusResponse.self,
+            from: Data(#"{"ok": true, "running": false, "tunnel_state": "RECONNECTING", "servers": []}"#.utf8)
+        )
+        XCTAssertFalse(down.relayReconnecting)
+        // The state rides along when a bare poll is merged over the last detailed one.
+        let merged = try status(", \"tunnel_state\": \"RECONNECTING\"").preservingDetails(from: VPNStatusResponse(running: true, ip: "1.2.3.4"))
+        XCTAssertTrue(merged.relayReconnecting)
+    }
+
     func testDecodeStopAndSpeedTestResponses() throws {
         let stopJSON = Data("""
         {"ok": true, "stopped": true, "was_running": true, "firewall": false, "error": null}
@@ -330,6 +357,122 @@ final class ModelsDecodingTests: XCTestCase {
         ])
         XCTAssertEqual(refreshed.bestProvider, "riseup")
         XCTAssertEqual(refreshed.bestPingMs, 18)
-        XCTAssertEqual(refreshed.providers, ["riseup"])
+        // Probed first; providers the probe did not return (a feed that failed
+        // mid-probe) stay listed so a provider filter still finds the country.
+        XCTAssertEqual(refreshed.providers, ["riseup", "coopvpn", "vpngate"])
+    }
+
+    /// One number written as 25.6 or "1194" (a state file from an older CLI,
+    /// a hand-edited cache) used to fail the whole status decode, and the
+    /// popover showed "The data couldn't be read because it isn't in the
+    /// correct format." instead of the tunnel. Optional numbers are now read
+    /// leniently; a value that is no number at all becomes nil.
+    func testNumbersInAnyJSONShapeNeverFailTheWholeStatus() throws {
+        let json = """
+        {
+          "ok": true,
+          "running": true,
+          "pid": 4242.0,
+          "country": "JP",
+          "ping_ms": 87.6,
+          "measured_ping_ms": "91",
+          "speed_mbps": "37.5",
+          "connected_at": 1797497376,
+          "bytes_in": 1.5e3,
+          "bytes_out": -4,
+          "servers": [{"ip": "219.100.37.109", "port": "443", "proto": "tcp"}],
+          "helper_installed": null,
+          "stop_reason": null,
+          "stopped_at": null
+        }
+        """
+        let status = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(json.utf8))
+        XCTAssertTrue(status.running)
+        XCTAssertEqual(status.pid, 4242)
+        XCTAssertEqual(status.pingMs, 88)
+        XCTAssertEqual(status.speedMbps, 37.5)
+        XCTAssertEqual(status.connectedAt, 1_797_497_376)
+        XCTAssertEqual(status.bytesIn, 1_500)
+        XCTAssertEqual(status.bytesOut, 0)
+        XCTAssertEqual(status.servers.first?.port, 443)
+        XCTAssertNil(status.helperInstalled)
+        XCTAssertEqual(status.stopReason, "")
+
+        let junk = try JSONDecoder().decode(
+            VPNStatusResponse.self,
+            from: Data(#"{"ok": true, "running": true, "pid": "n/a", "ping_ms": {"x": 1}, "bytes_in": "lots"}"#.utf8)
+        )
+        XCTAssertTrue(junk.running)
+        XCTAssertNil(junk.pid)
+        XCTAssertNil(junk.pingMs)
+        XCTAssertEqual(junk.bytesIn, 0)
+    }
+
+    func testListsSurviveFractionalCountsAndNullNames() throws {
+        let countries = try JSONDecoder().decode(CountriesResponse.self, from: Data("""
+        {"ok": true, "countries": [
+          {"code": "JP", "name": null, "servers": 18.0, "best_ping_ms": 95.4,
+           "provider_details": [{"id": "vpngate", "name": null, "servers": "12", "best_ping_ms": 95.4, "measured_ping_ms": 96.2}]}
+        ]}
+        """.utf8))
+        XCTAssertEqual(countries.countries.first?.name, "JP")
+        XCTAssertEqual(countries.countries.first?.servers, 18)
+        XCTAssertEqual(countries.countries.first?.bestPingMs, 95)
+        XCTAssertEqual(countries.countries.first?.providerDetails.first?.name, "vpngate")
+        XCTAssertEqual(countries.countries.first?.providerDetails.first?.servers, 12)
+        XCTAssertEqual(countries.countries.first?.providerDetails.first?.measuredPingMs, 96)
+
+        let providers = try JSONDecoder().decode(ProvidersResponse.self, from: Data(#"""
+        {"ok": true, "providers": [{"id": "riseup", "name": null, "server_count": 8.0, "country_count": null}]}
+        """#.utf8))
+        XCTAssertEqual(providers.providers.first?.name, "riseup")
+        XCTAssertEqual(providers.providers.first?.serverCount, 8)
+
+        let servers = try JSONDecoder().decode(ServersResponse.self, from: Data(#"""
+        {"ok": true, "servers": [{"id": "s1", "port": "1194", "score": 9000.7, "ping_ms": 30.2, "sessions": null, "uptime": 3600.0, "speed_mbps": 90}]}
+        """#.utf8))
+        let server = try XCTUnwrap(servers.servers.first)
+        XCTAssertEqual(server.port, 1194)
+        XCTAssertEqual(server.score, 9001)
+        XCTAssertEqual(server.pingMs, 30)
+        XCTAssertEqual(server.sessions, 0)
+        XCTAssertEqual(server.uptime, 3600)
+        XCTAssertEqual(server.speedMbps, 90)
+
+        let speed = try JSONDecoder().decode(SpeedTestResponse.self, from: Data(#"{"ok": true, "download_mbps": "12.5", "latency_ms": 30}"#.utf8))
+        XCTAssertEqual(speed.downloadMbps, 12.5)
+        XCTAssertEqual(speed.latencyMs, 30)
+    }
+
+    /// Double(Int.max) rounds up to 2^63, so a number at 2^63 passed the old
+    /// bounds check and Int(_:) trapped: one odd value crashed the app.
+    func testNumbersAtTheEdgeOfIntDecodeToNilInsteadOfCrashing() throws {
+        for edge in ["9223372036854775808", "9223372036854775807.0", "9.3e18", "-9.3e18", "1e300"] {
+            let status = try JSONDecoder().decode(
+                VPNStatusResponse.self,
+                from: Data(#"{"ok": true, "running": true, "pid": \#(edge), "ping_ms": \#(edge), "bytes_in": \#(edge)}"#.utf8)
+            )
+            XCTAssertNil(status.pid, edge)
+            XCTAssertNil(status.pingMs, edge)
+        }
+        // Strings take the Double path: 2^64 and past clamp to the top.
+        let top = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(#"{"ok": true, "running": true, "bytes_in": "18446744073709551616", "bytes_out": "1.8e19"}"#.utf8))
+        XCTAssertEqual(top.bytesIn, UInt64.max)
+        XCTAssertEqual(top.bytesOut, 18_000_000_000_000_000_000)
+        let low = try JSONDecoder().decode(VPNStatusResponse.self, from: Data(#"{"ok": true, "running": true, "pid": -9223372036854775808.0}"#.utf8))
+        XCTAssertEqual(low.pid, Int.min)
+    }
+
+    /// A connected_at far in the past (a corrupt state file) makes the
+    /// elapsed time huge; the duration texts must not trap on it.
+    @MainActor
+    func testDurationTextsSurviveAbsurdIntervals() {
+        for seconds in [1e300, -1e300, .infinity, -.infinity, .nan] {
+            _ = ByteFormatting.formatDuration(seconds: seconds)
+            _ = HistoryView.formatHours(seconds)
+            _ = ElapsedText.humane(seconds)
+        }
+        XCTAssertEqual(ByteFormatting.formatDuration(seconds: -5), "00:00:00")
+        XCTAssertEqual(ByteFormatting.formatDuration(seconds: 3_725), "01:02:05")
     }
 }

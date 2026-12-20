@@ -65,19 +65,12 @@ enum SingleInstance {
     /// Posted by a second launch so the running copy opens its popover.
     static let openRequest = Notification.Name("com.usproxy.freevpn.openPopover")
 
-    /// The first of `pids` that is not `currentPID`. A bare binary (`swift run`)
-    /// has no bundle identifier and is never matched.
-    static func otherInstancePID(bundleIdentifier: String?, runningPIDs pids: [pid_t], currentPID: pid_t) -> pid_t? {
-        guard let bundleIdentifier, !bundleIdentifier.isEmpty else { return nil }
-        return pids.first { $0 != currentPID }
-    }
-
     static func otherRunningInstance() -> NSRunningApplication? {
         guard let bundleID = Bundle.main.bundleIdentifier else { return nil }
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-        let pid = otherInstancePID(
+        let pid = SingleInstancePolicy.instanceToHandOffTo(
             bundleIdentifier: bundleID,
-            runningPIDs: apps.map(\.processIdentifier),
+            candidates: apps.map { .init(pid: $0.processIdentifier, isTerminated: $0.isTerminated) },
             currentPID: ProcessInfo.processInfo.processIdentifier
         )
         return apps.first { $0.processIdentifier == pid }
@@ -194,28 +187,6 @@ private struct MenuBarStatusLabel: View {
     }
 
     private var accessibilityText: String {
-        "FreeVPN, \(stateTitle)"
-    }
-
-    private var stateTitle: String {
-        let country = store.countryName(for: store.activeCountryCode)
-        switch store.phase {
-        case .connected:
-            return "Connected to \(country)"
-        case .connecting:
-            return "Connecting to \(country)"
-        case .disconnecting:
-            return "Disconnecting"
-        case .rotating:
-            return "Changing server"
-        case .disconnected:
-            if store.status.killSwitchBlocked {
-                return "Internet blocked by the kill switch"
-            }
-            if store.reconnectState.isActive {
-                return "Reconnecting to \(country)"
-            }
-            return store.networkOnline ? "Disconnected" : "Offline"
-        }
+        store.menuBarAccessibilityLabel
     }
 }

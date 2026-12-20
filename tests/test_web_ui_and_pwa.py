@@ -468,7 +468,7 @@ class TestForcedSetupUpdate(unittest.TestCase):
         self.assertIn('{ focus: "setupUpdateBanner", locked: true }', setup)
         self.assertIn("renderSetupGate();", setup)
         # Checked after every /api/status render.
-        for fn in ("loadAll", "pollStatus"):
+        for fn in ("loadAllOnce", "pollStatus"):
             body = self.app[self.app.index(f"async function {fn}("):]
             body = body[:body.index("\n  }\n")]
             self.assertLess(body.index("renderStatus();"), body.index("maybeForceSetup();"), fn)
@@ -546,6 +546,201 @@ class TestForcedSetupUpdate(unittest.TestCase):
         self.assertIn("position: sticky;", footer[:footer.index("}")])
         self.assertNotRegex(self.setup, r'\sstyle="')
         self.assertNotRegex(self.setup, r'\son[a-z]+="')
+
+
+
+class TestMobileWebFixes(unittest.TestCase):
+    """Phone web app regressions found driving the UI at 390x844 and 360x800."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = (WEB_UI / "app.js").read_text(encoding="utf-8")
+        cls.sheets = (STATIC / "sheets.js").read_text(encoding="utf-8")
+        cls.css = (WEB_UI / "style.css").read_text(encoding="utf-8")
+        cls.i18n = (STATIC / "i18n.js").read_text(encoding="utf-8")
+
+    def _fn(self, name: str, src: Optional[str] = None) -> str:
+        src = self.app if src is None else src
+        start = src.index(f"function {name}(")
+        return src[start:src.index("\n  }\n", start)]
+
+    def test_tiles_wait_for_the_token(self):
+        # /setup?pair=CODE: a tokenless /api/devices at load answered 401 and
+        # locked the token dialog over Phone Setup while the pairing claim ran.
+        tail = self.sheets[self.sheets.index("I18N.apply(document);"):]
+        self.assertNotRegex(tail, r"^\s*primeTiles\(\);\s*loadVersion\(\);", "no tile fetch at load")
+        self.assertIn('document.addEventListener("freevpn:loaded", () => {\n    primeTiles();\n    loadVersion();', tail)
+        once = self._fn("loadAllOnce")
+        self.assertIn('if (!st.error && (!retry || firstAnswer)) document.dispatchEvent(new CustomEvent("freevpn:loaded"));',
+                      once)
+        # A request sent before the token arrived is retried once with it.
+        fetcher = self._fn("authedFetch")
+        self.assertIn("const sent = state.token;", fetcher)
+        self.assertIn("res.status === 401 && state.token && state.token !== sent", fetcher)
+        for fn in ("api", "apiOptional"):
+            self.assertIn("await authedFetch(path, options)", self._fn(fn), fn)
+
+    def test_back_button_closes_the_top_sheet(self):
+        self.assertIn('history.pushState({ freevpnSheet: id }, "");', self._fn("pushSheetEntry"))
+        self.assertIn("history.back();", self._fn("popSheetEntry"))
+        pop = self.app[self.app.index('window.addEventListener("popstate", () => {'):]
+        pop = pop[:pop.index("\n  });\n")]
+        self.assertIn("if (top.locked) pushSheetEntry(top.id);", pop)
+        self.assertIn("else closeSheet(top.id, { fromHistory: true });", pop)
+        self.assertIn("if (!wasOpen) pushSheetEntry(id);", self._fn("openSheet"))
+        self.assertIn("if (wasOpen && !fromHistory) popSheetEntry();", self._fn("closeSheet"))
+        # Back from /install reloads onto Phone Setup's own entry.
+        boot = self.app[self.app.index("(async function boot() {"):]
+        self.assertIn('restored === "setupModal"', boot)
+        self.assertIn('sheetHistory.adopt = "setupModal";', boot)
+        self.assertLess(boot.index("sheetHistory.adopt"), boot.index("cleanLaunchUrl(launch)"))
+
+    def test_reload_with_a_sheet_open_does_not_eat_a_back_press(self):
+        # A reload kept another sheet's entry with no sheet behind it: the
+        # first Back popped onto the same page and did nothing.
+        boot = self.app[self.app.index("(async function boot() {"):]
+        restored = boot[boot.index("} else if (restored) {"):]
+        restored = restored[:restored.index("\n    }\n")]
+        self.assertIn("history.back();", restored)
+        self.assertNotIn("replaceState", restored)
+        pop = self.app[self.app.index('window.addEventListener("popstate", () => {'):]
+        pop = pop[:pop.index("\n  });\n")]
+        stale = pop[pop.index("if (sheetHistory.depth <= 0) {"):pop.index("sheetHistory.depth -= 1;")]
+        self.assertIn("if (history.state && history.state.freevpnSheet) {", stale)
+        self.assertIn("history.back();", stale)
+
+    def test_sheets_trap_focus(self):
+        layers = self._fn("syncSheetLayers")
+        self.assertIn('app.toggleAttribute("inert", open.length > 0);', layers)
+        for fn in ("openSheet", "closeSheet"):
+            self.assertIn("syncSheetLayers();", self._fn(fn), fn)
+        trap = self.app[self.app.index('if (e.key !== "Tab" || e.defaultPrevented) return;'):]
+        trap = trap[:trap.index("\n  });\n")]
+        self.assertIn('from.closest("details:not([open])")', trap)
+        self.assertIn("(e.shiftKey ? last : first).focus();", trap)
+        top = self._fn("topSheet")
+        self.assertLess(top.index('$("tokenModal").hidden'), top.index("sheetStack.length - 1"))
+
+    def test_banners_are_announced_while_a_sheet_makes_them_inert(self):
+        # Both banners live inside the inert .app: an error raised from a
+        # sheet (or the gateway going away under one) went unannounced.
+        html = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        app_at = html.index('<div class="app">')
+        for el in ('id="errorBanner"', 'id="offlineBanner"'):
+            self.assertGreater(html.index(el), app_at, el)
+        self.assertLess(html.index('id="liveRegion"'), app_at)
+        err = self._fn("showError")
+        self.assertIn("if (changed && topSheet()) announce(clean);", err)
+        net = self._fn("renderNetBanner")
+        self.assertIn('const appeared = (offline || down) && $("offlineBanner").hidden;', net)
+        self.assertIn("if (appeared && topSheet()) announce(text);", net)
+
+    def test_unreachable_gateway_is_shown(self):
+        self.assertIn("const GATEWAY_DOWN_AFTER = 2;", self.app)
+        banner = self._fn("renderNetBanner")
+        self.assertIn('t(offline ? "net.offline" : "net.unreachable")', banner)
+        self.assertIn('if (ok && state.errorSource === "network") showError("");', self._fn("noteGateway"))
+        status = self.app[self.app.index("function renderStatus()"):]
+        self.assertIn('} else if ((running && state.errorSource === "status") || settledAsAsked) {\n      showError("");',
+                      status)
+        self.assertIn('showError(t("net.unreachable"), "network")', self._fn("runTransition"))
+        poll = self._fn("pollStatus")
+        self.assertIn("noteGateway(true);", poll)
+        self.assertIn("if (!(err instanceof UnauthorizedError)) noteGateway(false);", poll)
+        # Route switches drop a poll or two mid-connect: no banner for those.
+        wait = self._fn("waitForTransition")
+        self.assertIn("if (failures > TRANSITION_DROPS_OK) noteGateway(false);", wait)
+        self.assertEqual(wait.count("noteGateway(false)"), 1)
+        self.assertIn("const TRANSITION_DROPS_OK = 3;", self.app)
+        # sheets.js routes online/offline through app.js instead of its own text.
+        self.assertIn("A.setBrowserOffline(offline)", self.sheets)
+
+    def test_slow_banner_goes_once_the_action_ends_as_asked(self):
+        # "Taking longer than expected" stayed over a connect that came up on
+        # a later poll: it was an "action" error, which nothing clears.
+        run = self._fn("runTransition")
+        self.assertIn("state.transitionExpect = expectRunning;", run)
+        self.assertIn('showError(t("err.slow"), "transition");', run)
+        self.assertNotIn('else if (!settled) showError(t("err.slow"));', run)
+        status = self.app[self.app.index("function renderStatus()"):]
+        self.assertIn('const settledAsAsked = state.errorSource === "transition" && !state.action &&\n'
+                      '      !st.connecting && !st.disconnecting && running === state.transitionExpect;', status)
+
+    def test_first_load_keeps_what_arrived(self):
+        once = self._fn("loadAllOnce")
+        self.assertIn("const settle = (p) => p.then((value) => ({ value }), (error) => ({ error }));", once)
+        self.assertNotRegex(once, r"Promise\.all\(\[\s*api\(")
+        self.assertIn("if (countries.value) {\n        renderCountries();", once)
+        poll = self._fn("pollStatus")
+        self.assertIn("if (!state.action && (!state.loaded || !state.catalogLoaded)) {", poll)
+        self.assertIn("return loadAll({ retry: true });", poll)
+        self.assertIn("loadAllInflight = loadAllOnce(retry === true)", self._fn("loadAll"))
+
+    def test_incomplete_catalog_retry_is_cheap_and_backs_off(self):
+        # Each idle poll re-ran the whole first load while /api/providers kept
+        # failing: status, providers, countries, a country-list rebuild, a
+        # /api/probe POST and freevpn:loaded (devices, usage, version) again.
+        once = self._fn("loadAllOnce")
+        self.assertIn("const catalogDue = !retry || Date.now() >= state.catalogRetryAt;", once)
+        self.assertIn("(catalogDue && !(retry && loaded) ? settle(api(path)) : Promise.resolve({ skipped: true }));",
+                      once)
+        self.assertIn('part(state.providersLoaded, "/api/providers"),', once)
+        self.assertIn('part(state.countriesLoaded, "/api/countries"),', once)
+        self.assertIn("CATALOG_RETRY_MS[Math.min(state.catalogFailures, CATALOG_RETRY_MS.length) - 1];", once)
+        self.assertIn("state.catalogLoaded = state.providersLoaded && state.countriesLoaded;", once)
+        # Re-render and re-probe only for a part that just arrived.
+        self.assertIn("if (countries.value) {\n        renderCountries();", once)
+        self.assertIn("const CATALOG_RETRY_MS = [5000, 10000, 20000, 40000, 60000];", self.app)
+        # Refresh is wired straight to loadAll: a click event must not turn it into a retry.
+        self.assertIn('$("refreshBtn").onclick = loadAll;', self.app)
+
+    def test_a_render_error_never_stops_the_status_poll(self):
+        once = self._fn("loadAllOnce")
+        body = once[once.index("    try {\n"):]
+        self.assertIn("} catch (err) {", body)
+        self.assertTrue(body.rstrip().endswith("schedulePoll(POLL_IDLE_MS);"), body[-200:])
+        self.assertLess(body.index("} catch (err) {"), body.rindex("schedulePoll(POLL_IDLE_MS);"))
+
+    def test_android_never_gets_ios_settings_advice(self):
+        status = self.app[self.app.index("function renderStatus()"):]
+        self.assertIn('const viaRelay = Boolean(st.relay_enabled) && state.platform !== "android";', status)
+
+    def test_relay_iphone_is_not_told_to_use_hiddify(self):
+        status = self.app[self.app.index("function renderStatus()"):]
+        self.assertIn('relayPrimary() ? "notice.bypassedPhoneRelay" : "notice.bypassedPhone"', status)
+        self.assertIn('t(relayPrimary() ? "setup.notRoutedRelay" : "setup.notRouted")', self.app)
+        en = self.i18n[self.i18n.index("en: {"):self.i18n.index("es: {")]
+        for key in ("notice.bypassedPhoneRelay", "setup.notRoutedRelay"):
+            line = en[en.index(f'"{key}"'):].split("\n", 1)[0]
+            self.assertNotIn("Hiddify", line, key)
+            self.assertIn("VPN & Device Management", line, key)
+
+    def test_provider_filter_only_where_it_has_servers(self):
+        connect = self._fn("connectCountry")
+        self.assertIn("(row.providers || []).includes(state.selectedProvider)", connect)
+        self.assertIn('const chosen = provider || (filterFits ? state.selectedProvider : "auto");', connect)
+
+    def test_sticky_bars_and_tap_targets(self):
+        css = self.css
+        self.assertNotIn("html, body { overflow-x: hidden; }", css)
+        self.assertNotIn("body.sheet-open { overflow: hidden; }", css)
+        self.assertIn("html { overflow-x: hidden; }", css)
+        self.assertIn("body { overflow-x: clip; }", css)
+        self.assertIn("html:has(> body.sheet-open) { overflow: hidden; }", css)
+        coarse = css[css.index("@media (pointer: coarse) {"):]
+        coarse = coarse[:coarse.index("\n}\n")]
+        self.assertIn(".expand-btn { width: 40px; height: 44px; }", coarse)
+        self.assertIn(".close-x::after { inset: -7px; }", coarse)
+
+    def test_new_strings_in_every_language(self):
+        blocks = re.split(r"^    (en|es|km|zh): \{", self.i18n, flags=re.M)
+        langs = dict(zip(blocks[1::2], blocks[2::2]))
+        self.assertEqual(set(langs), {"en", "es", "km", "zh"})
+        for lang, block in langs.items():
+            for key in ("net.unreachable", "tools.devicesSubOne"):
+                self.assertRegex(block, rf'"{re.escape(key)}": "[^"]+"', f"{lang} {key}")
+            self.assertIn("{online}", block[block.index('"tools.devicesSubOne"'):].split("\n", 1)[0], lang)
+        self.assertIn('"tools.devicesSubOne" : "tools.devicesSub"', self.sheets)
 
 
 if __name__ == "__main__":

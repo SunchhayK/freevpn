@@ -574,9 +574,18 @@ final class ConnectionEventsTests: XCTestCase {
     func testPollsWithoutChangesAreSilent() {
         let up = status(running: true)
         XCTAssertNil(ConnectionEventClassifier.classify(previous: up, current: up, intent: .poll))
+        // Same OpenVPN process with other details (an exit lookup that failed
+        // and left the country empty) is not a new tunnel.
         XCTAssertNil(ConnectionEventClassifier.classify(
-            previous: up, current: status(running: true, country: "JP", pid: 99), intent: .poll
+            previous: up, current: status(running: true, country: ""), intent: .poll
         ))
+        // A new process the app did not start (terminal switch, `vpn watch`)
+        // is a new tunnel, so History closes the old session.
+        let replaced = status(running: true, country: "JP", pid: 99)
+        XCTAssertEqual(
+            ConnectionEventClassifier.classify(previous: up, current: replaced, intent: .poll),
+            .connected(TunnelSnapshot(status: replaced), reconnected: false)
+        )
         XCTAssertNil(ConnectionEventClassifier.classify(previous: status(running: false), current: status(running: false), intent: .poll))
         XCTAssertNil(ConnectionEventClassifier.classify(previous: up, current: status(running: true, ip: "x"), intent: .disconnect))
     }
@@ -1168,13 +1177,15 @@ final class VPNStoreNewFeaturesTests: XCTestCase {
         XCTAssertEqual(h.cli.startCalls.count, 2)
     }
 
-    func testNetworkReturnWithoutReconnectSettingClearsBanner() async {
+    func testOfflineDropWithoutNetworkReturnReconnectPromisesNothing() async {
         let h = makeHarness { $0.reconnectWhenNetworkReturns = false }
         await h.store.connect(countryCode: "US", providerId: nil, serverId: nil)
         h.store.handleNetworkChange(online: false)
         h.cli.setRunning(false)
         await h.store.refreshStatus(checkEgress: false)
-        XCTAssertEqual(h.store.reconnectState, .waitingForNetwork(country: "US"))
+        // "Will reconnect when the network is back" would be a promise the
+        // app does not keep with this setting off.
+        XCTAssertEqual(h.store.reconnectState, .idle)
 
         h.store.handleNetworkChange(online: true)
 

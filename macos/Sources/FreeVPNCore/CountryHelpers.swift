@@ -216,7 +216,7 @@ public enum ByteFormatting {
     }
 
     public static func formatDuration(seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
+        let total = wholeSeconds(seconds)
         let hours = total / 3600
         let minutes = (total % 3600) / 60
         let secs = total % 60
@@ -249,4 +249,13 @@ public enum PlaceFormatter {
         let extra = cleaned.count - max(1, limit)
         return extra > 0 ? "\(head) +\(extra)" : head
     }
+}
+
+/// Whole seconds for a duration text, never negative. A corrupt
+/// `connected_at` can make the interval absurd (or not a number), and
+/// Int(_:) traps on any Double it cannot hold.
+func wholeSeconds(_ interval: TimeInterval) -> Int {
+    guard interval.isFinite, interval > 0 else { return 0 }
+    // About 31,000 years: past any real session, far inside Int.
+    return Int(min(interval, 1e12).rounded(.down))
 }

@@ -109,6 +109,8 @@ LOCK_FILE_NAME = "vpn.lock"
 #: start (or rotate) holding that lock gives up at its next check instead of
 #: making the stop wait out relay probing and the egress verdict.
 STOP_REQUEST_FILE_NAME = "stop.requested"
+#: A stop request stamped further than this in the future is stale (clock skew).
+STOP_REQUEST_FUTURE_SLACK = 5.0
 #: The ``pf`` anchor ruleset written before :func:`firewall.install_commands`
 #: copies it to ``/etc/pf.anchors/com.usproxy``.
 ANCHOR_FILE_NAME = "pf.anchor"
@@ -215,6 +217,8 @@ LEAK_PROTECTION_KEYS = ("firewall", "dns", "tunnel_if", "service", "dns_previous
 #: ``error_code`` of a start refused because another country's tunnel is up.
 ERROR_OTHER_TUNNEL_RUNNING = "other_tunnel_running"
 ERROR_START_CANCELLED = "start_cancelled"
+ERROR_LOCK_BUSY = "busy"
+ERROR_OPENVPN_NOT_FOUND = "openvpn_not_found"
 START_CANCELLED = "connect cancelled: a stop was requested"
 
 DEFAULT_REMOTE_PORT = 1194
@@ -280,6 +284,10 @@ class VpnBackendError(RuntimeError):
 
 class VpnStartCancelled(VpnBackendError):
     """A ``vpn stop`` asked a start (or rotate) in progress to give up."""
+
+
+class VpnLockBusy(VpnBackendError):
+    """Another us-proxy command held the lifecycle lock past the wait."""
 
 
 # ---------------------------------------------------------------------------
@@ -412,6 +420,46 @@ def _process_comm(pid: int) -> str:
     except (OSError, ValueError):
         return ""
     return (completed.stdout or "").strip()
+
+
+#: How much later than ``openvpn.pid`` was written its process may have
+#: started and still be the one that wrote it.  OpenVPN starts first and
+#: writes the file after; ``ps`` reports whole seconds, so honest pids land
+#: within a second.  A pid reused after a reboot started at least a boot later.
+PID_START_SLACK = 5.0
+
+_ETIME_RE = re.compile(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)")
+
+
+def _process_started_at(pid: int) -> Optional[float]:
+    """Wall-clock time ``pid`` started, or ``None`` when it cannot be told.
+
+    macOS only.  XNU stamps ``p_start`` with the wall clock at fork and never
+    moves it, and ``ps`` reports ``etime`` as now minus that stamp, so
+    ``now - etime`` is the stamp itself: a clock step after the process
+    started shifts both terms alike.  (Linux ``ps`` derives ``etime`` from
+    the uptime, which a clock step does not move, so the result would shift
+    by the step there.)
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        completed = subprocess.run(
+            ["ps", "-o", "etime=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3.0,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    now = time.time()
+    match = _ETIME_RE.fullmatch((getattr(completed, "stdout", "") or "").strip())
+    if completed.returncode != 0 or match is None:
+        return None
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return now - (((days * 24 + hours) * 60 + minutes) * 60 + seconds)
 
 
 # OpenVPN profile sanitisation is shared with the root helper and the Linux
@@ -689,6 +737,35 @@ def _connected_remote(text: str) -> str:
     return remote
 
 
+#: OpenVPN client states (management ``state`` answer, second CSV field).
+_OPENVPN_STATES = frozenset(
+    {
+        "CONNECTING", "WAIT", "AUTH", "GET_CONFIG", "ASSIGN_IP", "ADD_ROUTES",
+        "CONNECTED", "RECONNECTING", "EXITING", "RESOLVE", "TCP_CONNECT",
+        "AUTH_PENDING",
+    }
+)
+
+
+def _tunnel_state(text: str) -> str:
+    """The current OpenVPN state from a management ``state`` answer ('' if none).
+
+    The answer is a history; the last state line is the current one, e.g.
+    ``1797497381,RECONNECTING,connection-reset,,,,,``.  After a sleep or a
+    relay reset OpenVPN stays alive in ``RECONNECTING``/``WAIT`` while no
+    traffic flows, which a live pid alone cannot tell.
+    """
+    current = ""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith(">STATE:"):
+            line = line[len(">STATE:"):]
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) >= 2 and fields[0].isdigit() and fields[1] in _OPENVPN_STATES:
+            current = fields[1]
+    return current
+
+
 def _management_bytes(text: str) -> Tuple[int, int]:
     """``(bytes_in, bytes_out)`` from a management ``status`` answer, or ``(0, 0)``.
 
@@ -832,6 +909,8 @@ class VpnBackend:
         #: request newer than this cancels it (``None`` outside one).
         self._cancel_since: Optional[float] = None
         self._helper_ready: Optional[Tuple[float, bool]] = None
+        #: ``kern.boottime`` seconds, read once (0.0 when unknown).
+        self._boot_time: Optional[float] = None
 
     # -- cross-process lifecycle lock ------------------------------------------
 
@@ -856,7 +935,7 @@ class VpnBackend:
             " in a moment"
         )
         if not self._thread_lock.acquire(timeout=max(0.0, timeout)):
-            raise VpnBackendError(busy_message)
+            raise VpnLockBusy(busy_message)
         try:
             if self._lock_depth:
                 self._lock_depth += 1
@@ -893,7 +972,7 @@ class VpnBackend:
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
                         handle.close()
-                        raise VpnBackendError(busy_message)
+                        raise VpnLockBusy(busy_message)
                     time.sleep(0.2)
                 except OSError:
                     break  # flock unsupported on this filesystem: run unlocked
@@ -949,6 +1028,12 @@ class VpnBackend:
                 return False
             at = float(raw_at)
         except (OSError, ValueError, TypeError):
+            return False
+        if at > time.time() + STOP_REQUEST_FUTURE_SLACK:
+            # Written while the clock ran ahead (a reboot before NTP synced,
+            # a manual change) and left behind by a stop that was killed:
+            # without this every start until the clock catches up would be
+            # cancelled the moment it began.
             return False
         return at >= since
 
@@ -1137,7 +1222,10 @@ class VpnBackend:
     def read_state(self) -> Dict[str, Any]:
         try:
             text = self.state_file.read_text(encoding="utf-8")
-        except OSError:
+        except (OSError, UnicodeDecodeError):
+            # Bytes that are not UTF-8 (disk damage, a foreign write) read
+            # as no state, like any other damaged file, instead of a
+            # traceback where ``vpn status --json`` should answer.
             return {}
         try:
             data = json.loads(text)
@@ -1149,6 +1237,8 @@ class VpnBackend:
         """True when vpn.state exists but is not a JSON object (a torn write)."""
         try:
             text = self.state_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return True
         except OSError:
             return False
         try:
@@ -1175,12 +1265,48 @@ class VpnBackend:
     def read_pid(self) -> Optional[int]:
         try:
             text = self.pid_file.read_text(encoding="utf-8").strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             return None
         try:
-            return int(text.split()[0])
+            pid = int(text.split()[0])
         except (IndexError, ValueError):
             return None
+        if pid <= 0 or self._pid_file_is_stale(pid):
+            return None
+        return pid
+
+    def _pid_file_is_stale(self, pid: int) -> bool:
+        """True when ``openvpn.pid`` names a process that did not write it.
+
+        A pid file that survived a reboot names whatever the new boot handed
+        that number to.  Treating it as ours made ``vpn stop`` refuse ("does
+        not look like OpenVPN") until the file was deleted by hand, or, with
+        an unreadable command name, trusted a stranger's pid.
+
+        A live process that started after the file was written is not its
+        writer.  That compares two stamps taken when OpenVPN started, so a
+        later clock step cannot change the verdict.  ``kern.boottime`` alone
+        could: XNU moves it with every ``settimeofday`` step, so a forward
+        step made a live tunnel's pid file look older than the boot and the
+        backend lost sight of its own tunnel.  The boot time is consulted
+        only when the start time cannot be read (a dead pid, no ``ps``), and
+        an unknown boot time too (not macOS, sysctl failed) skips the check.
+        """
+        try:
+            mtime = self.pid_file.stat().st_mtime
+        except OSError:
+            return False
+        started = _process_started_at(pid) if _pid_alive(pid) else None
+        if started is not None:
+            return started > mtime + PID_START_SLACK
+        if self._boot_time is None:
+            try:
+                self._boot_time = float(_boot_id() or 0.0)
+            except ValueError:
+                self._boot_time = 0.0
+        if not self._boot_time:
+            return False
+        return mtime < self._boot_time
 
     def running_pid(self) -> Optional[int]:
         """PID of the tunnel we started, or ``None``.
@@ -3691,7 +3817,7 @@ class VpnBackend:
                 pending = ""
         return committed
 
-    def current_remote(self, timeout: float = 1.0) -> str:
+    def current_remote(self, timeout: float = 1.0, *, answer: Optional[str] = None) -> str:
         """``ip:port`` of the relay actually carrying traffic, or ''.
 
         The profile lists every candidate remote and OpenVPN fails over between
@@ -3700,7 +3826,8 @@ class VpnBackend:
         last completed ``Peer Connection Initiated with`` is used instead, with
         any later restart or failure clearing it.
         """
-        remote = _connected_remote(self._management_state(timeout))
+        text = self._management_state(timeout) if answer is None else answer
+        remote = _connected_remote(text)
         if remote:
             return remote
         return self._log_peer()
@@ -3726,14 +3853,30 @@ class VpnBackend:
         self._close_session(reason, counters)
         state = self.read_state()
         bad_servers = state.get("bad_servers")
+        stop_reason = str(reason or "stopped")
+        stopped_at = time.time()
+        if (
+            stop_reason == "lost"
+            and state.get("running") is False
+            and state.get("stop_reason")
+        ):
+            # Nothing was running and the last stop was already recorded: a
+            # second ``vpn stop`` (the app's cancel path sends two) found the
+            # tunnel gone because that stop took it down, not because it was
+            # lost.  Rewriting the reason turned a user's "stopped" into
+            # "lost" hours later, which the app reads as a drop and
+            # auto-reconnects.  The teardown above still ran.
+            stop_reason = str(state["stop_reason"])
+            with contextlib.suppress(TypeError, ValueError):
+                stopped_at = float(state.get("stopped_at") or stopped_at)
         state.update(
             {
                 "running": False,
                 "started": False,
                 "pid": None,
                 "egress": EGRESS_DOWN,
-                "stop_reason": str(reason or "stopped"),
-                "stopped_at": time.time(),
+                "stop_reason": stop_reason,
+                "stopped_at": stopped_at,
             }
         )
         if bad_servers:
@@ -3895,6 +4038,8 @@ class VpnBackend:
             if session_started_at
             else None
         )
+        state_answer = self._management_state() if pid is not None else ""
+        tunnel_state = _tunnel_state(state_answer)
         result: Dict[str, Any] = {
             "running": pid is not None,
             "pid": pid,
@@ -3902,7 +4047,11 @@ class VpnBackend:
             "hostname": hostname,
             "provider": str(archived.get("provider") or ""),
             "provider_name": str(archived.get("provider_name") or ""),
-            "remote": self.current_remote() if pid else "",
+            "remote": self.current_remote(answer=state_answer) if pid else "",
+            # OpenVPN's own state ('' when the socket did not answer).  A live
+            # pid in RECONNECTING/WAIT (after a sleep, a relay reset) carries
+            # no traffic, so a client must not read ``running`` as "online".
+            "tunnel_state": tunnel_state,
             "servers": endpoints,
             "index": archived.get("index", 0),
             "count": archived.get("count", len(endpoints)),
@@ -3968,10 +4117,22 @@ class VpnBackend:
         if tunnel_if:
             result["tunnel_if"] = tunnel_if
         if pid is None:
+            # The relay fields above describe the last tunnel, so the country
+            # must too: a start records ``target_country`` only for non-US
+            # targets, so a recorded relay without one was a US tunnel.  Only
+            # with no relay on record does the caller's country stand in.
+            # Without this the CLI paired the default country ("US") with the
+            # last JP relay.
+            result["target_country"] = (
+                geo.normalize_country(archived.get("target_country") or "US")
+                if server
+                else target
+            )
             result.update(location_fields(result))
             return result
         if target != "US":
             result["target_country"] = target
+        reconnecting = bool(tunnel_state) and tunnel_state != "CONNECTED"
         if check_egress:
             result.update(self._verify_egress(timeout, target_country=target))
         elif archived.get("pid") == pid:
@@ -3979,6 +4140,15 @@ class VpnBackend:
                 val = archived.get(key)
                 if val:
                     result[key] = val
+            if reconnecting:
+                # The verdict on disk was taken while the tunnel was up; it
+                # says nothing about a tunnel that is reconnecting now.
+                result["egress"] = EGRESS_UNKNOWN
+        if reconnecting and result.get("egress") != EGRESS_US and not result.get("warning"):
+            result["warning"] = (
+                f"OpenVPN is not connected to the relay right now ({tunnel_state}); "
+                "traffic waits until it reconnects, or stop the tunnel"
+            )
         result.update(location_fields(result))
         return result
 

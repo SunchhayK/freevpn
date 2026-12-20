@@ -41,6 +41,13 @@ public final class VPNStore: ObservableObject {
     @Published public private(set) var hasLoadedOnce: Bool = false
     @Published public private(set) var copiedIP: Bool = false
     @Published public var lastError: String?
+    /// The technical text behind `lastError` when a command failed, for the
+    /// error banner's tooltip. Nil once the message changes.
+    public var lastErrorDetail: String? {
+        guard let lastFailure, lastFailure.message == lastError else { return nil }
+        return lastFailure.detail
+    }
+    private var lastFailure: (message: String, detail: String)?
     /// The last One-Click Connect install or removal failure, for the rows that offer it.
     @Published public private(set) var helperError: String?
     @Published public var showQuitChoice: Bool = false
@@ -54,7 +61,21 @@ public final class VPNStore: ObservableObject {
     /// mid-flight (that could leave the tunnel half-up); a `vpn stop` sent at
     /// once asks it to give up at its next check, and whatever it leaves is
     /// undone the moment it returns.
-    @Published public private(set) var cancelRequested: Bool = false
+    @Published public private(set) var cancelRequested: Bool = false {
+        didSet {
+            if !cancelRequested {
+                cancelRequestedAt = nil
+            } else if cancelRequestedAt == nil {
+                cancelRequestedAt = clock()
+            }
+        }
+    }
+    /// When the pending cancel was asked for, so a cancel that drags on can
+    /// offer Force Stop instead of reading "Cancelling…" forever.
+    @Published public private(set) var cancelRequestedAt: Date? = nil
+    /// Force Stop's `vpn stop` is out. The card reads "Stopping…" and the
+    /// button stays disabled until it answers.
+    @Published public private(set) var forceStopInFlight: Bool = false
     /// When the current connect / switch / rotate began. Nil when settled.
     @Published public private(set) var transitionStartedAt: Date? = nil
     /// City / area of the server the user picked, while its connect is running.
@@ -89,7 +110,22 @@ public final class VPNStore: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     /// The `vpn stop` Cancel sent while the start was still running.
     private var cancelStopTask: Task<VPNStopResponse?, Never>?
+    /// Force Stop's run while its stop is out. A second press, or Quit,
+    /// waits on this one instead of sending another stop: a duplicate left
+    /// waiting on the backend lock could stop a tunnel started after it.
+    private var forceStopTask: Task<Void, Never>?
+    /// A `vpn start` is still out, possibly after Force Stop gave up waiting
+    /// on it. A second start beside it would erase its pending cancel.
+    private var connectInFlight = false
+    /// The store's own limit on a tunnel command, past the executor's budget
+    /// and kill grace, so a call that never comes back still settles the card.
+    var commandDeadline: @Sendable ([String]) -> TimeInterval = { CLITimeouts.seconds(for: $0) + 30 }
+    /// How long "Cancelling…" waits before Force Stop is offered.
+    public static let cancelEscapeAfter: TimeInterval = 10
     private var serversCacheProviderKey: [String: String] = [:]
+    /// The newest server probe per country. Changing the provider filter
+    /// starts another; only the newest one's answer is applied.
+    private var serverLoadTokens: [String: UUID] = [:]
     private var settingsObserver: AnyCancellable?
     private var networkMonitor: NetworkMonitor?
     private var transitionIntent: TransitionIntent = .poll
@@ -101,6 +137,15 @@ public final class VPNStore: ObservableObject {
     /// bump describes a tunnel that is being replaced, and is dropped.
     private var transitionEpoch = 0
     private var lastHealthCheckAt: Date?
+    /// The background status read in flight. Each new one waits for it, so
+    /// a slow read (a health check looking up the exit) can never land after
+    /// a newer one and undo what it saw.
+    private var statusReadChain: Task<Void, Never>?
+    /// The last auto-reconnect that brought the tunnel back. A drop soon
+    /// after it continues that attempt count instead of starting a fresh one.
+    private var lastReconnectSuccess: (attempt: Int, at: Date)?
+    /// Auto-connect at launch found no network; it runs when the network comes up.
+    private var launchConnectPending = false
     public private(set) var activeSession: ActiveSession?
 
     private struct ReconnectTarget: Equatable {
@@ -193,7 +238,16 @@ public final class VPNStore: ObservableObject {
             return status.countryName
         }
         return countries.first(where: { $0.code.caseInsensitiveCompare(code) == .orderedSame })?.name
-            ?? (code.uppercased() == "US" ? "United States" : code.uppercased())
+            ?? Self.fallbackCountryName(code)
+    }
+
+    /// English name for a code the location list has not supplied (it has
+    /// not loaded, or the CLI is unreachable), so the popover and VoiceOver
+    /// say "Japan" rather than "JP". English matches the CLI's own names.
+    static func fallbackCountryName(_ code: String) -> String {
+        let upper = code.uppercased()
+        guard upper.count == 2 else { return upper }
+        return Locale(identifier: "en_US").localizedString(forRegionCode: upper) ?? upper
     }
 
     public func dismissSpeedTestResult() {
@@ -207,7 +261,7 @@ public final class VPNStore: ObservableObject {
         if let found = countries.first(where: { $0.code.caseInsensitiveCompare(activeCountryCode) == .orderedSame }) {
             return found.name
         }
-        return activeCountryCode == "US" ? "United States" : activeCountryCode
+        return Self.fallbackCountryName(activeCountryCode)
     }
 
     /// The 📍 line under the country name: the verified exit once connected,
@@ -298,6 +352,47 @@ public final class VPNStore: ObservableObject {
         return base
     }
 
+    /// What VoiceOver reads for the menu bar item, in every phase.
+    public var menuBarAccessibilityLabel: String {
+        "FreeVPN, \(menuBarStateTitle)"
+    }
+
+    private var menuBarStateTitle: String {
+        switch phase {
+        case .connected:
+            if status.relayReconnecting {
+                return "Reconnecting to \(countryName(for: activeCountryCode))"
+            }
+            return "Connected to \(countryName(for: activeCountryCode))"
+        case .connecting:
+            // The pick, not the tunnel being replaced: during a switch
+            // `activeCountryCode` still names the old country.
+            let target = countryName(for: selectedCountryCode)
+            if case .connecting = reconnectState {
+                return "Reconnecting to \(target)"
+            }
+            return status.running ? "Switching to \(target)" : "Connecting to \(target)"
+        case .disconnecting:
+            return "Disconnecting"
+        case .rotating:
+            return "Changing server"
+        case .disconnected:
+            if status.killSwitchBlocked {
+                return "Internet blocked by the kill switch"
+            }
+            switch reconnectState {
+            case .waiting(let country, _, _, _), .connecting(let country, _, _):
+                return "Reconnecting to \(countryName(for: country))"
+            case .waitingForNetwork(let country):
+                return "Offline, will reconnect to \(countryName(for: country)) when the network is back"
+            case .failed(let country, _):
+                return "Could not reconnect to \(countryName(for: country))"
+            case .idle:
+                return networkOnline ? "Disconnected" : "Offline"
+            }
+        }
+    }
+
     /// Menu bar glyph. The kill switch blocking with no tunnel is an alert,
     /// not a plain "off": nothing loads until the user acts.
     public var menuBarSymbolName: String {
@@ -348,7 +443,7 @@ public final class VPNStore: ObservableObject {
                     try? await Task.sleep(for: .seconds(8))
                     guard !Task.isCancelled, let self else { break }
                     if !self.phase.isTransitioning {
-                        await self.refreshStatus(checkEgress: false, surfaceErrors: false)
+                        await self.pollStatus()
                     }
                 }
             }
@@ -362,6 +457,31 @@ public final class VPNStore: ObservableObject {
         statusPollTask = nil
         networkMonitor?.stop()
         networkMonitor = nil
+    }
+
+    /// The 8 s background poll.
+    public func pollStatus() async {
+        await readStatusInOrder(checkEgress: false, surfaceErrors: false)
+    }
+
+    /// `refreshStatus` for the readers that run on their own schedule (the
+    /// poll, wake and network checks, the refresh button). They used to
+    /// overlap: a health check formed "running" before the tunnel died, the
+    /// poll saw the drop, then the health check's answer landed last and
+    /// brought the dead tunnel back with a second Connected notification.
+    /// Now each read starts after the previous one has been applied.
+    /// A read still queued when a connect, switch or stop begins is dropped:
+    /// it would describe the tunnel being replaced.
+    func readStatusInOrder(checkEgress: Bool, surfaceErrors: Bool) async {
+        let previous = statusReadChain
+        let epoch = transitionEpoch
+        let read = Task { [weak self] in
+            await previous?.value
+            guard let self, self.transitionEpoch == epoch, !self.phase.isTransitioning else { return }
+            await self.refreshStatus(checkEgress: checkEgress, surfaceErrors: surfaceErrors)
+        }
+        statusReadChain = read
+        await read.value
     }
 
     public func tickSecond(now: TimeInterval = Date().timeIntervalSince1970) {
@@ -395,14 +515,14 @@ public final class VPNStore: ObservableObject {
             hasLoadedOnce = true
         }
 
-        async let statusTask: Void = refreshStatus(checkEgress: false)
+        async let statusTask: Void = readStatusInOrder(checkEgress: false, surfaceErrors: true)
         async let providersTask: Void = fetchProviders()
         async let countriesTask: Void = fetchCountries(providerId: nil)
         async let helperTask: Void = fetchHelperStatus()
         _ = await (statusTask, providersTask, countriesTask, helperTask)
 
         if status.running && status.ip.isEmpty {
-            await refreshStatus(checkEgress: true)
+            await readStatusInOrder(checkEgress: true, surfaceErrors: true)
         }
     }
 
@@ -411,7 +531,7 @@ public final class VPNStore: ObservableObject {
         lastError = nil
         defer { isRefreshing = false }
 
-        async let statusTask: Void = refreshStatus(checkEgress: true)
+        async let statusTask: Void = readStatusInOrder(checkEgress: true, surfaceErrors: true)
         async let providersTask: Void = fetchProviders()
         async let countriesTask: Void = fetchCountries(providerId: nil)
         async let helperTask: Void = fetchHelperStatus()
@@ -439,11 +559,17 @@ public final class VPNStore: ObservableObject {
 
         let epoch = transitionEpoch
         do {
-            let response = try await cli.runJSON(args, as: VPNStatusResponse.self)
+            let response = try await runCommand(args, as: VPNStatusResponse.self)
             // A connect, switch or stop began while this ran: the answer is
             // about the tunnel being replaced, and applying it would flip the
             // phase back and bring the power button out mid-transition.
             guard transitionEpoch == epoch else { return }
+            // {"ok": false, "running": false, "error": …} means the CLI could
+            // not read the state, not that the tunnel is down. Applying it
+            // would record a drop and start an auto-reconnect over a live tunnel.
+            guard response.ok else {
+                throw CLIError.backendError(response.error ?? "")
+            }
             applyStatus(response)
         } catch {
             guard transitionEpoch == epoch, surfaceErrors, !phase.isTransitioning else { return }
@@ -452,7 +578,9 @@ public final class VPNStore: ObservableObject {
     }
 
     private func fail(_ error: Error) {
-        lastError = UserFacingError.describe(error)
+        let message = UserFacingError.describe(error)
+        lastError = message
+        lastFailure = (message, UserFacingError.technicalDetail(error))
         if case CLIError.executableNotFound = error {
             cliUnavailable = true
         }
@@ -509,10 +637,23 @@ public final class VPNStore: ObservableObject {
         let code = countryCode.uppercased()
         let filterKey = selectedProviderId ?? ""
         if !forceProbe && serversByCountry[code] != nil && serversCacheProviderKey[code] == filterKey {
+            // Back to a filter whose list is cached: a probe still out for
+            // the abandoned filter no longer applies.
+            serverLoadTokens[code] = nil
+            loadingServersFor.remove(code)
             return
         }
+        let token = UUID()
+        serverLoadTokens[code] = token
         loadingServersFor.insert(code)
-        defer { loadingServersFor.remove(code) }
+        defer {
+            // An older probe finishing first must not stop the spinner of the
+            // newer one still running.
+            if serverLoadTokens[code] == token {
+                serverLoadTokens[code] = nil
+                loadingServersFor.remove(code)
+            }
+        }
 
         var args = ["vpn", "list", "--country", code, "--probe"]
         if let pid = selectedProviderId, !pid.isEmpty {
@@ -522,6 +663,8 @@ public final class VPNStore: ObservableObject {
 
         do {
             let response = try await cli.runJSON(args, as: ServersResponse.self)
+            // A newer probe (another provider filter) owns this country now.
+            guard serverLoadTokens[code] == token else { return }
             if response.ok {
                 serversByCountry[code] = response.servers
                 serversCacheProviderKey[code] = filterKey
@@ -556,6 +699,7 @@ public final class VPNStore: ObservableObject {
                 lastError = UserFacingError.describe(message: err)
             }
         } catch {
+            guard serverLoadTokens[code] == token else { return }
             fail(error)
         }
     }
@@ -601,8 +745,45 @@ public final class VPNStore: ObservableObject {
         // the whole connect. It cannot overtake the start: it waits for the
         // start's lock before it stops anything.
         guard cancelStopTask == nil else { return }
+        let args = ["vpn", "stop", "--json"]
+        let deadline = commandDeadline(args)
         cancelStopTask = Task { [cli] in
-            try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+            try? await CLIDeadline.run(seconds: deadline, command: "vpn stop") {
+                try await cli.runJSON(args, as: VPNStopResponse.self)
+            }
+        }
+    }
+
+    /// "Cancelling…" has waited long enough: the card offers Force Stop.
+    public func cancelIsStuck(at date: Date) -> Bool {
+        guard phase == .connecting, cancelRequested, let asked = cancelRequestedAt else { return false }
+        return date.timeIntervalSince(asked) >= Self.cancelEscapeAfter
+    }
+
+    /// A tunnel command under the store's own deadline.
+    private func runCommand<T: Decodable & Sendable>(_ args: [String], as type: T.Type) async throws -> T {
+        let cli = self.cli
+        return try await CLIDeadline.run(seconds: commandDeadline(args), command: args.prefix(2).joined(separator: " ")) {
+            try await cli.runJSON(args, as: T.self)
+        }
+    }
+
+    /// After a tunnel command failed: read the real state, and if even that
+    /// fails, fall back to the last one known. Only a successful status used
+    /// to move the phase, so a failed start plus a failed status left the card
+    /// on "Connecting…" for days.
+    private func resettle() async {
+        await refreshStatus(checkEgress: false)
+        settleIfStillTransitioning()
+    }
+
+    private func settleIfStillTransitioning() {
+        guard phase.isTransitioning else { return }
+        phase = status.running ? .connected : .disconnected
+        transitionStartedAt = nil
+        if !status.running {
+            elapsedSeconds = 0
+            trafficMeter.reset()
         }
     }
 
@@ -613,6 +794,11 @@ public final class VPNStore: ObservableObject {
         forceAuto: Bool
     ) async {
         guard !phase.isTransitioning else { return }
+        guard !connectInFlight else {
+            // Force Stop gave up on a start that is still running in the CLI.
+            lastError = "FreeVPN is still stopping the last connection attempt. Try again in a moment."
+            return
+        }
         let normalizedCode = countryCode.uppercased()
         selectCountry(normalizedCode)
         lastError = nil
@@ -645,7 +831,9 @@ public final class VPNStore: ObservableObject {
         connectingTargetLocation = serverId.flatMap { sid in
             serversByCountry[normalizedCode]?.first(where: { $0.id == sid })?.location
         } ?? ""
+        connectInFlight = true
         defer {
+            connectInFlight = false
             transitionIntent = .poll
             connectingTargetLocation = ""
         }
@@ -668,7 +856,7 @@ public final class VPNStore: ObservableObject {
         var response: VPNStatusResponse?
         var failure: Error?
         do {
-            response = try await cli.runJSON(args, as: VPNStatusResponse.self)
+            response = try await runCommand(args, as: VPNStatusResponse.self)
         } catch {
             failure = error
         }
@@ -691,16 +879,14 @@ public final class VPNStore: ObservableObject {
             // reached its lock yet), so it is stopped once more.
             if response?.running != false {
                 phase = .disconnecting
-                let stopResponse = try? await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+                let stopResponse = try? await runCommand(["vpn", "stop", "--json"], as: VPNStopResponse.self)
                 trafficMeter.reset()
-                if let embedded = stopResponse?.status {
-                    applyStatus(embedded)
-                } else {
-                    await refreshStatus(checkEgress: false)
-                }
+                await applyStopStatus(stopResponse)
             } else {
-                await refreshStatus(checkEgress: false)
+                await resettle()
             }
+            // Force Stop may have settled the card already; either way it ends here.
+            settleIfStillTransitioning()
             transitionIntent = .poll
             return
         }
@@ -712,7 +898,7 @@ public final class VPNStore: ObservableObject {
             }
         } else if let failure {
             fail(failure)
-            await refreshStatus(checkEgress: false)
+            await resettle()
         }
     }
 
@@ -726,7 +912,7 @@ public final class VPNStore: ObservableObject {
         defer { transitionIntent = .poll }
 
         do {
-            let response = try await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+            let response = try await runCommand(["vpn", "stop", "--json"], as: VPNStopResponse.self)
             if !response.ok, let err = response.error {
                 lastError = UserFacingError.describe(message: err)
             }
@@ -735,7 +921,7 @@ public final class VPNStore: ObservableObject {
             await applyStopStatus(response)
         } catch {
             fail(error)
-            await refreshStatus(checkEgress: false)
+            await resettle()
         }
     }
 
@@ -745,7 +931,7 @@ public final class VPNStore: ObservableObject {
         if let embedded = response?.status {
             applyStatus(embedded)
         } else {
-            await refreshStatus(checkEgress: false)
+            await resettle()
         }
     }
 
@@ -777,20 +963,22 @@ public final class VPNStore: ObservableObject {
         args.append("--json")
 
         do {
-            let response = try await cli.runJSON(args, as: VPNStatusResponse.self)
+            let response = try await runCommand(args, as: VPNStatusResponse.self)
             applyStatus(response)
             if !response.ok, let err = response.error {
                 lastError = UserFacingError.describe(message: err)
             }
         } catch {
             fail(error)
-            await refreshStatus(checkEgress: false)
+            await resettle()
         }
     }
 
     /// Identity of the current tunnel, for results that must not outlive it.
+    /// The OpenVPN process, relay and start time; not the exit IP, which the
+    /// first exit lookup fills in on the same tunnel.
     private var tunnelKey: String {
-        "\(status.running)|\(status.pid.map(String.init) ?? "-")|\(status.ip)|\(status.server)|\(status.connectedAt ?? 0)"
+        "\(status.running)|\(status.pid.map(String.init) ?? "-")|\(status.server)|\(status.connectedAt ?? 0)"
     }
 
     public func runSpeedTest() async {
@@ -970,7 +1158,20 @@ public final class VPNStore: ObservableObject {
     /// and undo the pending start if it ever returns. Counts as the user's
     /// own disconnect, never as a drop.
     public func forceDisconnect() async {
+        if let running = forceStopTask {
+            await running.value
+            return
+        }
         guard phase == .connecting || phase == .rotating else { return }
+        let task = Task { await self.performForceStop() }
+        forceStopTask = task
+        forceStopInFlight = true
+        await task.value
+        forceStopTask = nil
+        forceStopInFlight = false
+    }
+
+    private func performForceStop() async {
         cancelRequested = true
         cancelAutoReconnect()
         transitionIntent = .disconnect
@@ -979,7 +1180,7 @@ public final class VPNStore: ObservableObject {
         do {
             // The stop asks the hung start to give up and then takes the
             // tunnel down, instead of queueing behind the whole start.
-            let response = try await cli.runJSON(["vpn", "stop", "--json"], as: VPNStopResponse.self)
+            let response = try await runCommand(["vpn", "stop", "--json"], as: VPNStopResponse.self)
             stopResponse = response
             if !response.ok, let err = response.error {
                 lastError = UserFacingError.describe(message: err)
@@ -991,6 +1192,10 @@ public final class VPNStore: ObservableObject {
         }
         trafficMeter.reset()
         await applyStopStatus(stopResponse)
+        // With no start left to undo, nothing else would clear the request.
+        if !connectInFlight {
+            cancelRequested = false
+        }
         transitionIntent = .poll
     }
 
@@ -1003,7 +1208,7 @@ public final class VPNStore: ObservableObject {
         guard !isPreviewMode, !phase.isTransitioning else { return }
         if let last = lastHealthCheckAt, clock().timeIntervalSince(last) < 10 { return }
         lastHealthCheckAt = clock()
-        await refreshStatus(checkEgress: true, surfaceErrors: false)
+        await readStatusInOrder(checkEgress: true, surfaceErrors: false)
         guard status.running, !phase.isTransitioning, status.egress == "NOT_US" else { return }
         await rotate()
     }
@@ -1040,9 +1245,14 @@ extension VPNStore {
         }
         // Without the helper an unattended connect is a password dialog at
         // login; the hero's One-Click notice explains how to turn it on.
-        if settings.autoConnectOnLaunch && !phase.isTransitioning && isOneClickEnabled {
-            await connect(countryCode: activeCountryCode, providerId: selectedProviderId, serverId: nil)
+        guard settings.autoConnectOnLaunch && !phase.isTransitioning && isOneClickEnabled else { return }
+        // At login Wi-Fi often joins after the app starts. A connect now can
+        // only fail, once, with nobody watching; wait for the network instead.
+        guard networkOnline else {
+            launchConnectPending = true
+            return
         }
+        await connect(countryCode: activeCountryCode, providerId: selectedProviderId, serverId: nil)
     }
 
     /// Feed from `NWPathMonitor`. Coming back online refreshes status and, when
@@ -1051,6 +1261,15 @@ extension VPNStore {
         guard online != networkOnline else { return }
         networkOnline = online
         guard online else { return }
+
+        if launchConnectPending {
+            launchConnectPending = false
+            if !status.running && !phase.isTransitioning && !reconnectState.isActive
+                && settings.autoConnectOnLaunch && isOneClickEnabled && !isPreviewMode {
+                Task { await self.connect(countryCode: self.activeCountryCode, providerId: self.selectedProviderId, serverId: nil) }
+                return
+            }
+        }
 
         if case .waitingForNetwork = reconnectState {
             if settings.reconnectWhenNetworkReturns, reconnectTarget != nil {
@@ -1071,6 +1290,10 @@ extension VPNStore {
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnectTarget = nil
+        // The user took over: a later drop starts a fresh attempt count, and
+        // a launch connect still waiting for the network is not wanted now.
+        lastReconnectSuccess = nil
+        launchConnectPending = false
         if reconnectState != .idle {
             reconnectState = .idle
         }
@@ -1108,18 +1331,28 @@ extension VPNStore {
         ) else { return }
 
         let now = clock()
+        // A stop the poll noticed late happened when the CLI recorded it.
+        let endedAt: Date = {
+            guard intent == .poll, let stoppedAt = current.stoppedAt, !current.running else { return now }
+            let recorded = Date(timeIntervalSince1970: stoppedAt)
+            guard let started = activeSession?.startedAt, recorded >= started, recorded <= now else { return now }
+            return recorded
+        }()
         if case .reconnectFailed = event {} else {
             // The tunnel changed identity; a speed test measured the old one.
             speedTestResult = nil
         }
+        // Before the reconnect is scheduled: a reconnect that gives up at once
+        // posts its own notice, which must land after (and replace) this one.
+        notify(event)
         switch event {
         case .connected(let snap, _):
             finishActiveSession(at: now, reason: .switched)
             activeSession = ActiveSession(snapshot: snap, startedAt: now)
         case .disconnected:
-            finishActiveSession(at: now, reason: .user)
+            finishActiveSession(at: endedAt, reason: .user)
         case .dropped(let snap):
-            finishActiveSession(at: now, reason: .dropped)
+            finishActiveSession(at: endedAt, reason: .dropped)
             let pinned: String? = previous.autoProvider
                 ? nil
                 : (previous.requestedProvider.isEmpty ? previous.provider : previous.requestedProvider)
@@ -1130,7 +1363,6 @@ extension VPNStore {
         case .reconnectFailed:
             break
         }
-        notify(event)
     }
 
     private func finishActiveSession(at date: Date, reason: ConnectionSession.EndReason) {
@@ -1157,31 +1389,61 @@ extension VPNStore {
             return
         }
 
+        // A relay that takes the reconnect and dies again within a minute is
+        // the same failure, not a new one: carry on counting, so a flapping
+        // relay ends in "Could not reconnect" instead of looping forever.
+        var firstAttempt = 1
+        if let last = lastReconnectSuccess, clock().timeIntervalSince(last.at) < Self.quickDropWindow {
+            firstAttempt = last.attempt + 1
+        }
+        lastReconnectSuccess = nil
+
         if !networkOnline {
-            guard settings.autoReconnectEnabled || settings.reconnectWhenNetworkReturns else { return }
+            // Only park when the network's return will really reconnect;
+            // the banner says so.
+            guard settings.reconnectWhenNetworkReturns else { return }
             reconnectTarget = ReconnectTarget(snapshot: snapshot, providerId: providerId)
             reconnectState = .waitingForNetwork(country: snapshot.countryCode)
             return
         }
         guard settings.autoReconnectEnabled else { return }
-        reconnectTarget = ReconnectTarget(snapshot: snapshot, providerId: providerId)
-        startReconnectLoop()
+        let target = ReconnectTarget(snapshot: snapshot, providerId: providerId)
+        reconnectTarget = target
+        guard firstAttempt <= reconnectPolicy.maxAttempts else {
+            giveUpReconnecting(target: target, attempts: reconnectPolicy.maxAttempts)
+            return
+        }
+        startReconnectLoop(firstAttempt: firstAttempt)
     }
 
-    private func startReconnectLoop() {
+    /// How soon after a successful auto-reconnect a drop counts as the same failure.
+    static let quickDropWindow: TimeInterval = 60
+
+    private func startReconnectLoop(firstAttempt: Int = 1) {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
-            await self?.runReconnectLoop()
+            await self?.runReconnectLoop(firstAttempt: firstAttempt)
         }
     }
 
+    private func giveUpReconnecting(target: ReconnectTarget, attempts: Int) {
+        reconnectState = .failed(country: target.snapshot.countryCode, attempts: attempts)
+        reconnectTarget = nil
+        reconnectTask = nil
+        notify(.reconnectFailed(target.snapshot, attempts: attempts))
+    }
+
     /// Retries the dropped country with exponential backoff, then gives up.
-    func runReconnectLoop() async {
+    func runReconnectLoop(firstAttempt: Int = 1) async {
         guard let target = reconnectTarget else { return }
         let country = target.snapshot.countryCode
         let maxAttempts = reconnectPolicy.maxAttempts
+        guard firstAttempt <= maxAttempts else {
+            giveUpReconnecting(target: target, attempts: maxAttempts)
+            return
+        }
 
-        for attempt in 1...maxAttempts {
+        for attempt in firstAttempt...maxAttempts {
             guard let delay = reconnectPolicy.delay(beforeAttempt: attempt) else { break }
             reconnectState = .waiting(country: country, attempt: attempt, maxAttempts: maxAttempts, delay: delay)
             do {
@@ -1198,7 +1460,16 @@ extension VPNStore {
                 return
             }
             if !networkOnline {
-                reconnectState = .waitingForNetwork(country: country)
+                if settings.reconnectWhenNetworkReturns {
+                    reconnectState = .waitingForNetwork(country: country)
+                } else {
+                    // A start cannot work offline, and the setting says not
+                    // to wait for the network: end quietly, as a drop first
+                    // seen offline does, instead of failing every attempt.
+                    reconnectState = .idle
+                    reconnectTarget = nil
+                    reconnectTask = nil
+                }
                 return
             }
 
@@ -1216,14 +1487,12 @@ extension VPNStore {
             if status.running {
                 reconnectState = .idle
                 reconnectTarget = nil
+                lastReconnectSuccess = (attempt, clock())
                 return
             }
         }
 
-        reconnectState = .failed(country: country, attempts: maxAttempts)
-        reconnectTarget = nil
-        reconnectTask = nil
-        notify(.reconnectFailed(target.snapshot, attempts: maxAttempts))
+        giveUpReconnecting(target: target, attempts: maxAttempts)
     }
 
     /// Clears the "Could not reconnect" banner.
@@ -1381,6 +1650,31 @@ public extension VPNStore {
     static func previewConnectingStuck(forSeconds seconds: TimeInterval = 52) -> VPNStore {
         let store = previewConnecting()
         store.transitionStartedAt = Date().addingTimeInterval(-seconds)
+        return store
+    }
+
+    /// Cancel was pressed long ago and the start still has not answered
+    /// (the 3.4-day hang from the bug report): Force Stop is on offer.
+    static func previewCancelStuck(connectingFor seconds: TimeInterval = 291_036, cancelledFor cancelled: TimeInterval = 40) -> VPNStore {
+        let store = previewConnectingStuck(forSeconds: seconds)
+        store.cancelRequested = true
+        store.cancelRequestedAt = Date().addingTimeInterval(-cancelled)
+        return store
+    }
+
+    /// Force Stop was pressed and its stop is still out: the button reads
+    /// Stopping… and cannot be pressed again.
+    static func previewForceStopping() -> VPNStore {
+        let store = previewCancelStuck()
+        store.forceStopInFlight = true
+        return store
+    }
+
+    /// A switch that hung, after Disconnect was pressed on it.
+    static func previewSwitchStopping() -> VPNStore {
+        let store = previewSwitching(stuckForSeconds: 42)
+        store.cancelRequested = true
+        store.forceStopInFlight = true
         return store
     }
 

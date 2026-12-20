@@ -158,6 +158,21 @@
     verifyTickTimer: null,
     verifyPrevRunning: false,
     protection: { kind: "off", visual: "", verified: false, bypassed: false, source: "" },
+    // What put the error banner up (see showError).
+    errorSource: "",
+    // Consecutive /api/status requests that got no answer (see noteGateway).
+    gatewayFailures: 0,
+    browserOffline: false,
+    // /api/providers and /api/countries both answered at least once.
+    catalogLoaded: false,
+    providersLoaded: false,
+    countriesLoaded: false,
+    // Backoff for refetching a catalog part that failed (see loadAllOnce).
+    catalogFailures: 0,
+    catalogRetryAt: 0,
+    // What a connect, rotate or disconnect that ran out of time was after
+    // (see runTransition): true = running, false = stopped.
+    transitionExpect: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -257,10 +272,23 @@
     }
   }
 
-  async function api(path, options = {}) {
+  // apiFetch with the bearer token. A 401 for a request that left before the
+  // token changed (a pairing claim or an unlock landed meanwhile) is retried
+  // once with the new token instead of asking for one.
+  async function authedFetch(path, options) {
+    const sent = state.token;
     const headers = { "Content-Type": "application/json" };
-    if (state.token) headers.Authorization = "Bearer " + state.token;
-    const res = await apiFetch(path, options, headers);
+    if (sent) headers.Authorization = "Bearer " + sent;
+    let res = await apiFetch(path, options, headers);
+    if (res.status === 401 && state.token && state.token !== sent) {
+      headers.Authorization = "Bearer " + state.token;
+      res = await apiFetch(path, options, headers);
+    }
+    return res;
+  }
+
+  async function api(path, options = {}) {
+    const res = await authedFetch(path, options);
     if (res.status === 401) {
       showTokenModal(Boolean(state.token));
       throw new UnauthorizedError("Gateway token required");
@@ -322,9 +350,7 @@
   // For endpoints newer gateways add: resolves to null on 404 (feature absent)
   // so callers can hide that feature; otherwise behaves like api().
   async function apiOptional(path, options = {}) {
-    const headers = { "Content-Type": "application/json" };
-    if (state.token) headers.Authorization = "Bearer " + state.token;
-    const res = await apiFetch(path, options, headers);
+    const res = await authedFetch(path, options);
     if (res.status === 404 || res.status === 405 || res.status === 501) return null;
     if (res.status === 401) {
       showTokenModal(Boolean(state.token));
@@ -352,39 +378,129 @@
   // A stack keeps Esc and focus return correct when one sheet opens another.
   const sheetStack = [];
 
+  // Android's Back button (and the iOS edge swipe in the Home Screen app)
+  // walks browser history. Each open sheet owns one history entry, so Back
+  // closes the top sheet instead of leaving FreeVPN; a locked sheet re-arms
+  // its entry and stays.
+  const sheetHistory = { depth: 0, skipPops: 0, adopt: "" };
+
+  function pushSheetEntry(id) {
+    if (sheetHistory.adopt === id && history.state && history.state.freevpnSheet === id) {
+      // Back from /install reloaded the page onto this sheet's own entry.
+      sheetHistory.adopt = "";
+      sheetHistory.depth += 1;
+      return;
+    }
+    try {
+      history.pushState({ freevpnSheet: id }, "");
+      sheetHistory.depth += 1;
+    } catch (_) {}
+  }
+
+  function popSheetEntry() {
+    if (sheetHistory.depth <= 0) return;
+    sheetHistory.depth -= 1;
+    sheetHistory.skipPops += 1;
+    try { history.back(); } catch (_) { sheetHistory.skipPops -= 1; }
+  }
+
+  window.addEventListener("popstate", () => {
+    if (sheetHistory.skipPops > 0) {
+      sheetHistory.skipPops -= 1;
+      return;
+    }
+    if (sheetHistory.depth <= 0) {
+      // An entry whose sheet a reload closed: step over it so Back leaves.
+      if (history.state && history.state.freevpnSheet) {
+        try { history.back(); } catch (_) {}
+      }
+      return;
+    }
+    sheetHistory.depth -= 1;
+    const top = topSheet();
+    if (!top) return;
+    if (top.locked) pushSheetEntry(top.id);
+    else closeSheet(top.id, { fromHistory: true });
+  });
+
+  // Only the top sheet takes taps, focus and screen-reader swipes: the page
+  // and any sheet under it are inert while it is open.
+  function syncSheetLayers() {
+    const open = Array.from(document.querySelectorAll(".modal-backdrop:not([hidden])"));
+    const top = topSheet();
+    const app = document.querySelector(".app");
+    if (app) app.toggleAttribute("inert", open.length > 0);
+    open.forEach((el) => el.toggleAttribute("inert", Boolean(top) && el.id !== top.id));
+    document.querySelectorAll(".modal-backdrop[hidden][inert]").forEach((el) => el.removeAttribute("inert"));
+  }
+
   function openSheet(id, { focus = null, locked = false } = {}) {
     const el = $(id);
     if (!el) return;
     const idx = sheetStack.findIndex((s) => s.id === id);
-    if (idx >= 0) sheetStack.splice(idx, 1);
-    sheetStack.push({ id, locked, returnTo: document.activeElement });
+    const wasOpen = idx >= 0 && !el.hidden;
+    const prev = idx >= 0 ? sheetStack.splice(idx, 1)[0] : null;
+    sheetStack.push({ id, locked, returnTo: wasOpen && prev ? prev.returnTo : document.activeElement });
     el.hidden = false;
+    if (!wasOpen) pushSheetEntry(id);
     document.body.classList.add("sheet-open");
+    syncSheetLayers();
     const target = (focus && $(focus)) ||
       el.querySelector("[data-autofocus]") ||
-      el.querySelector(".close-x, button, input, select, a[href]");
+      el.querySelector(".close-x:not([hidden]), button:not([hidden]), input, select, a[href]");
     if (target) setTimeout(() => target.focus({ preventScroll: true }), 30);
     document.dispatchEvent(new CustomEvent("freevpn:sheetopen", { detail: { id } }));
   }
 
-  function closeSheet(id) {
+  function closeSheet(id, { fromHistory = false } = {}) {
     const entry = id ? sheetStack.find((s) => s.id === id) : sheetStack[sheetStack.length - 1];
     const el = $(id || (entry && entry.id));
+    const wasOpen = Boolean(el && !el.hidden);
     if (el) el.hidden = true;
-    if (entry) {
-      sheetStack.splice(sheetStack.indexOf(entry), 1);
-      if (entry.returnTo && document.contains(entry.returnTo)) {
-        try { entry.returnTo.focus({ preventScroll: true }); } catch (_) {}
-      }
-    }
+    if (wasOpen && !fromHistory) popSheetEntry();
+    if (entry) sheetStack.splice(sheetStack.indexOf(entry), 1);
     if (!document.querySelector(".modal-backdrop:not([hidden])")) {
       document.body.classList.remove("sheet-open");
+    }
+    syncSheetLayers();
+    // Focus returns after the layers update: an inert opener cannot take it.
+    if (entry && entry.returnTo && document.contains(entry.returnTo)) {
+      try { entry.returnTo.focus({ preventScroll: true }); } catch (_) {}
     }
     if (el) document.dispatchEvent(new CustomEvent("freevpn:sheetclose", { detail: { id: el.id } }));
   }
 
-  // Esc target: the newest open sheet that the user may dismiss.
+  // Tab and Shift+Tab wrap inside the top sheet (browsers without `inert`
+  // would otherwise walk into the page behind it).
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Tab" || e.defaultPrevented) return;
+    const top = topSheet();
+    const el = top && $(top.id);
+    if (!el) return;
+    const items = Array.from(el.querySelectorAll(
+      "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea, summary, [tabindex]:not([tabindex='-1'])"
+    )).filter((n) => {
+      if (!n.getClientRects().length || n.closest("[hidden], [inert]")) return false;
+      // A closed <details> keeps its body laid out; only its summary counts.
+      const from = n.tagName === "SUMMARY" && n.parentElement ? n.parentElement.parentElement : n;
+      return !(from && from.closest("details:not([open])"));
+    });
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    const inside = el.contains(document.activeElement);
+    if (!inside || (e.shiftKey && document.activeElement === first) || (!e.shiftKey && document.activeElement === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+    }
+  });
+
+  // Esc target: the newest open sheet that the user may dismiss. The token
+  // dialog sits above everything while it is open.
   function topSheet() {
+    if (!$("tokenModal").hidden) {
+      return sheetStack.find((s) => s.id === "tokenModal") || { id: "tokenModal", locked: true };
+    }
     for (let i = sheetStack.length - 1; i >= 0; i--) {
       const el = $(sheetStack[i].id);
       if (el && !el.hidden) return sheetStack[i];
@@ -408,15 +524,65 @@
     openSheet("tokenModal", { focus: "tokenInput", locked: true });
   }
 
-  function showError(msg) {
+  // source: "status" (st.error, cleared by the next good status), "network"
+  // (cleared once the gateway answers again), "catalog" (providers or
+  // countries failed, cleared once both load), "transition" (a connect or
+  // disconnect ran out of time, cleared once it ends as asked) or "action"
+  // (stays until the next action or a tap on ✕).
+  function showError(msg, source = "action") {
     const clean = (msg || "").trim();
+    state.errorSource = clean ? source : "";
     if (!clean) {
       $("errorText").textContent = "";
       $("errorBanner").hidden = true;
       return;
     }
+    const changed = $("errorBanner").hidden || $("errorText").textContent !== clean;
     $("errorText").textContent = clean;
     $("errorBanner").hidden = false;
+    // An open sheet makes the page, banner included, inert: screen readers
+    // would never hear it, so say it through the live region instead.
+    if (changed && topSheet()) announce(clean);
+  }
+
+  // -- gateway reachability ---------------------------------------------------
+  // navigator.onLine says nothing about the gateway: a phone on 5G whose home
+  // gateway went down still looks online. Two failed status polls in a row
+  // put the banner up; the next answer takes it down.
+  const GATEWAY_DOWN_AFTER = 2;
+  // A connect or disconnect switches routes, which can drop a request or
+  // two: only failures past this many count toward the banner (waitForTransition).
+  const TRANSITION_DROPS_OK = 3;
+
+  function gatewayDown() {
+    return state.gatewayFailures >= GATEWAY_DOWN_AFTER;
+  }
+
+  function renderNetBanner() {
+    const offline = state.browserOffline;
+    const down = !offline && gatewayDown();
+    const text = t(offline ? "net.offline" : "net.unreachable");
+    const appeared = (offline || down) && $("offlineBanner").hidden;
+    $("offlineBanner").hidden = !(offline || down);
+    $("offlineText").textContent = text;
+    document.body.classList.toggle("is-offline", offline || down);
+    // Inert behind an open sheet, like the error banner (see showError).
+    if (appeared && topSheet()) announce(text);
+  }
+
+  function noteGateway(ok) {
+    const wasDown = gatewayDown();
+    state.gatewayFailures = ok ? 0 : state.gatewayFailures + 1;
+    if (ok && state.errorSource === "network") showError("");
+    if (wasDown !== gatewayDown()) {
+      renderNetBanner();
+      if (wasDown) announce(t("net.online"));
+    }
+  }
+
+  function setBrowserOffline(offline) {
+    state.browserOffline = Boolean(offline);
+    renderNetBanner();
   }
 
   function drawSparkline() {
@@ -856,7 +1022,10 @@
       (state.platform === "ios" || state.platform === "macos");
     $("noticeRecheckBtn").hidden = (gatewayDirect || relayOutdated) && !deviceBypassed && !checkFailed;
     if (deviceBypassed) {
-      $("deviceNoticeText").textContent = t(onPhone ? "notice.bypassedPhone" : "notice.bypassedDevice", {
+      // An iPhone on the relay profile has no Hiddify to turn on.
+      const bypassKey = !onPhone ? "notice.bypassedDevice"
+        : relayPrimary() ? "notice.bypassedPhoneRelay" : "notice.bypassedPhone";
+      $("deviceNoticeText").textContent = t(bypassKey, {
         device: state.verify.ip,
         country: countryName,
         vpn: st.ip,
@@ -879,7 +1048,10 @@
       $("noticeRotateBtn").hidden = true;
       noticeEl.hidden = false;
     } else if (gatewayDirect) {
-      $("deviceNoticeText").textContent = t(st.relay_enabled ? "notice.gatewayDirectRelay" : "notice.gatewayDirectApp");
+      // The relay profile exists only on iPhone, iPad and Mac: an Android
+      // phone on a relay-enabled gateway is in a VPN app.
+      const viaRelay = Boolean(st.relay_enabled) && state.platform !== "android";
+      $("deviceNoticeText").textContent = t(viaRelay ? "notice.gatewayDirectRelay" : "notice.gatewayDirectApp");
       noticeEl.className = "device-notice";
       // Phone Setup reinstalls the profile when iOS reports "Unknown server error".
       $("noticeSetupBtn").hidden = false;
@@ -980,9 +1152,14 @@
     renderTunnelBanner();
     renderSetupProgress();
 
+    // A running tunnel clears the gateway's own error, never one an action
+    // just reported (e.g. Disconnect that got no answer). "Taking longer than
+    // expected" goes once the gateway settles the way that action asked.
+    const settledAsAsked = state.errorSource === "transition" && !state.action &&
+      !st.connecting && !st.disconnecting && running === state.transitionExpect;
     if (st.error) {
-      showError(st.error);
-    } else if (running) {
+      showError(st.error, "status");
+    } else if ((running && state.errorSource === "status") || settledAsAsked) {
       showError("");
     }
     renderQuickPills();
@@ -1628,11 +1805,13 @@
       try {
         state.status = await api("/api/status");
         failures = 0;
+        noteGateway(true);
         renderStatus();
         if (!state.status.connecting && !state.status.disconnecting) return true;
       } catch (err) {
         if (err instanceof UnauthorizedError) return false;
         failures += 1; // route switches can drop a request or two; keep polling
+        if (failures > TRANSITION_DROPS_OK) noteGateway(false);
         if (failures > 20) return false;
       }
     }
@@ -1642,6 +1821,7 @@
   async function runTransition(action, path, body, expectRunning) {
     if (state.action) return;
     state.action = action;
+    state.transitionExpect = null;
     showError("");
     renderStatus();
     renderCountries();
@@ -1655,8 +1835,13 @@
       }
       const settled = await waitForTransition(action === "disconnecting");
       const st = state.status;
-      if (st.error) showError(st.error);
-      else if (!settled) showError(t("err.slow"));
+      if (st.error) showError(st.error, "status");
+      else if (!settled && gatewayDown()) showError(t("net.unreachable"), "network");
+      else if (!settled) {
+        // Cleared by renderStatus once a later poll sees it end as asked.
+        state.transitionExpect = expectRunning;
+        showError(t("err.slow"), "transition");
+      }
       else if (Boolean(st.running) === expectRunning) showError("");
     } finally {
       state.action = null;
@@ -1678,7 +1863,12 @@
     if (state.action) return;
     state.selectedCountry = code;
     writeStore("freevpn_country", code);
-    const chosen = provider || (state.selectedProvider === "all" ? "auto" : state.selectedProvider);
+    // The provider filter only applies where that provider has servers: the
+    // power button and quick pills may name a country it does not cover.
+    const row = state.countries.find((c) => c.code === code);
+    const filterFits = state.selectedProvider !== "all" &&
+      (!row || (row.providers || []).includes(state.selectedProvider));
+    const chosen = provider || (filterFits ? state.selectedProvider : "auto");
     return runTransition("connecting", "/api/connect", {
       country: code,
       provider: chosen,
@@ -1704,36 +1894,99 @@
 
   async function pollStatus() {
     if (document.hidden || !$("tokenModal").hidden) return;
+    if (!state.action && (!state.loaded || !state.catalogLoaded)) {
+      // The first load came back incomplete (slow or unreachable gateway):
+      // finish it now instead of leaving "Loading regions..." up for good.
+      return loadAll({ retry: true });
+    }
     try {
       if (!state.action) {
         state.status = await api("/api/status");
+        noteGateway(true);
         renderStatus();
         maybeForceSetup();
       }
-    } catch (_) {}
+    } catch (err) {
+      if (!(err instanceof UnauthorizedError)) noteGateway(false);
+    }
     const busy = state.status.connecting || state.status.disconnecting;
     schedulePoll(busy ? POLL_BUSY_MS : POLL_IDLE_MS);
   }
 
-  async function loadAll() {
+  // Each part renders as soon as it is known: a slow /api/status must not
+  // throw away the country list that did arrive (and the other way round).
+  // Boot, Refresh, unlock and "online" load everything; the status poll
+  // passes retry while that first load is still incomplete.
+  let loadAllInflight = null;
+  function loadAll({ retry = false } = {}) {
+    if (!loadAllInflight) {
+      loadAllInflight = loadAllOnce(retry === true).finally(() => { loadAllInflight = null; });
+    }
+    return loadAllInflight;
+  }
+
+  // How long a catalog part that failed waits before the poll asks again.
+  const CATALOG_RETRY_MS = [5000, 10000, 20000, 40000, 60000];
+
+  async function loadAllOnce(retry) {
+    const settle = (p) => p.then((value) => ({ value }), (error) => ({ error }));
+    // A retry polls status as usual and refetches only the catalog parts
+    // still missing, once their backoff is over.
+    const catalogDue = !retry || Date.now() >= state.catalogRetryAt;
+    const part = (loaded, path) =>
+      (catalogDue && !(retry && loaded) ? settle(api(path)) : Promise.resolve({ skipped: true }));
+    const [st, provs, countries] = await Promise.all([
+      settle(api("/api/status")),
+      part(state.providersLoaded, "/api/providers"),
+      part(state.countriesLoaded, "/api/countries"),
+    ]);
+    const failed = [st, provs, countries].find((r) => r.error);
+    if (failed && failed.error instanceof UnauthorizedError) return;
     try {
-      const [st, provs, countries] = await Promise.all([
-        api("/api/status"),
-        api("/api/providers"),
-        api("/api/countries"),
-      ]);
-      state.status = st;
-      state.providers = provs.providers || [];
-      state.countries = countries.countries || [];
-      if (!st.error) showError("");
-      state.loaded = true;
-      renderStatus();
-      maybeForceSetup();
-      renderProviders();
-      renderCountries();
-      // Fill in measured latency in the background without blocking the UI.
-      pingCountries({ quiet: true });
+      if (provs.value) {
+        state.providers = provs.value.providers || [];
+        state.providersLoaded = true;
+      }
+      if (countries.value) {
+        state.countries = countries.value.countries || [];
+        state.countriesLoaded = true;
+      }
+      if (provs.error || countries.error) {
+        state.catalogFailures += 1;
+        state.catalogRetryAt = Date.now() +
+          CATALOG_RETRY_MS[Math.min(state.catalogFailures, CATALOG_RETRY_MS.length) - 1];
+      } else if (provs.value || countries.value) {
+        state.catalogFailures = 0;
+      }
+      state.catalogLoaded = state.providersLoaded && state.countriesLoaded;
+      const firstAnswer = !st.error && !state.loaded;
+      if (!st.error) {
+        state.status = st.value;
+        state.loaded = true;
+        noteGateway(true);
+        if (!failed && !st.value.error && state.catalogLoaded) showError("");
+        renderStatus();
+        maybeForceSetup();
+      } else {
+        noteGateway(false);
+      }
+      // A missing catalog part keeps its error up between backed-off retries;
+      // anything else goes with the next good status poll.
+      if (failed) showError(failed.error.message, failed === st || state.catalogLoaded ? "network" : "catalog");
+      if (provs.value) renderProviders();
+      if (countries.value) {
+        renderCountries();
+        renderQuickPills(true);
+        // Fill in measured latency in the background without blocking the UI.
+        pingCountries({ quiet: true });
+      }
+      // sheets.js fills its tiles once the gateway answers with this token:
+      // on every full load, but only on the first answer of a retried one.
+      if (!st.error && (!retry || firstAnswer)) document.dispatchEvent(new CustomEvent("freevpn:loaded"));
+      // A launch URL that arrived while the gateway was not answering yet.
+      if (state.loaded && state.pendingLaunch) runLaunch(state.pendingLaunch);
     } catch (err) {
+      // Never let a render bug stop the status poll for good.
       if (!(err instanceof UnauthorizedError)) showError(err.message);
     }
     schedulePoll(POLL_IDLE_MS);
@@ -2142,7 +2395,7 @@
     } else {
       const waitingForScan = isDesktopPlatform(state.platform) && !state.desktopShowSteps;
       $("phoneProgressText").textContent = st.running && p.bypassed
-        ? t("setup.notRouted")
+        ? t(relayPrimary() ? "setup.notRoutedRelay" : "setup.notRouted")
         : st.running && p.kind === "failed"
           ? t("setup.checkFailed")
           : waitingForScan
@@ -2683,6 +2936,8 @@
     places: P,
     announce,
     showError,
+    setBrowserOffline,
+    renderNetBanner,
     copyText,
     openSheet,
     closeSheet,
@@ -2721,7 +2976,18 @@
 
   (async function boot() {
     const launch = readLaunch();
-    cleanLaunchUrl(launch);
+    // Back from /install (or a reload) lands on the history entry Phone Setup
+    // pushed: reopen it there, on that same entry. Another sheet's entry is
+    // stepped back off (popstate skips any more under it), so the first Back
+    // press after the reload leaves instead of doing nothing.
+    const restored = history.state && history.state.freevpnSheet;
+    if (restored === "setupModal" && !launch.setup && !launch.pair && !launch.action) {
+      sheetHistory.adopt = "setupModal";
+      launch.setup = true;
+    } else if (restored) {
+      try { history.back(); } catch (_) {}
+    }
+    if (!sheetHistory.adopt) cleanLaunchUrl(launch);
     if (launch.pair) await claimPairing(launch.pair);
     await loadAll();
     const wanted = launch.pair || launch.setup || launch.action;

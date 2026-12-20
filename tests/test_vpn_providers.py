@@ -1744,6 +1744,57 @@ class TestStragglerGrace(unittest.TestCase):
         self.assertEqual([s.provider for s in servers], ["vpngate"])
         self.assertEqual(errors, {"riseup": "down"})
 
+    def test_providers_that_never_answer_hit_the_hard_deadline(self):
+        """Offline with a hung DNS lookup: every provider is out, none answers."""
+        registry = {
+            pid: _fake_provider(pid, [_nl_server(pid, "10.0.0.9")], gate=self.gate)
+            for pid in ("riseup", "coopvpn", "vpngate")
+        }
+        for kwargs in ({}, {"country": "NL"}, {"country": "NL", "straggler_grace": math.inf}):
+            with self.subTest(**kwargs):
+                with mock.patch.dict(vpn_providers.PROVIDERS, registry, clear=True), \
+                        mock.patch.object(vpn_providers, "FETCH_ALL_MIN_DEADLINE", 0.2):
+                    started = time.monotonic()
+                    servers, errors = vpn_providers.fetch_all_servers(timeout=0.01, **kwargs)
+                    elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+                self.assertEqual(servers, [])
+                self.assertEqual(sorted(errors), ["coopvpn", "riseup", "vpngate"])
+                self.assertIn("timed out", errors["riseup"])
+
+    def test_an_explicit_provider_that_never_answers_hits_the_hard_deadline(self):
+        """``vpn start/list --provider X`` with a hung DNS lookup is bounded too."""
+        registry = {
+            "riseup": _fake_provider("riseup", [_nl_server("riseup", "10.0.0.9")], gate=self.gate),
+            "coopvpn": _fake_provider("coopvpn", [_nl_server("coopvpn", "10.0.0.2")]),
+        }
+        for kwargs in ({}, {"country": "NL"}):
+            with self.subTest(**kwargs):
+                with mock.patch.dict(vpn_providers.PROVIDERS, registry, clear=True), \
+                        mock.patch.object(vpn_providers, "FETCH_ALL_MIN_DEADLINE", 0.2):
+                    started = time.monotonic()
+                    servers, errors = vpn_providers.fetch_all_servers(
+                        provider="riseup", timeout=0.01, **kwargs
+                    )
+                    elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0, "the fake blocks for 5 s; the deadline is 0.2 s")
+                self.assertEqual(servers, [])
+                self.assertEqual(list(errors), ["riseup"])
+                self.assertIn("timed out after 0.2s", errors["riseup"])
+
+    def test_an_explicit_provider_still_answers_and_fails_as_before(self):
+        registry = {
+            "riseup": _fake_provider("riseup", [_nl_server("riseup", "10.0.0.1")]),
+            "coopvpn": _fake_provider("coopvpn", error="down"),
+        }
+        with mock.patch.dict(vpn_providers.PROVIDERS, registry, clear=True):
+            servers, errors = vpn_providers.fetch_all_servers(provider="riseup", country="NL")
+            self.assertEqual([s.ip for s in servers], ["10.0.0.1"])
+            self.assertEqual(errors, {})
+            servers, errors = vpn_providers.fetch_all_servers(provider="coopvpn")
+            self.assertEqual(servers, [])
+            self.assertEqual(errors, {"coopvpn": "down"})
+
     def test_grace_policy(self):
         policy = vpn_providers._straggler_grace
         default = vpn_providers.DEFAULT_STRAGGLER_GRACE

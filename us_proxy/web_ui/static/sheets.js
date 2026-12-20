@@ -316,7 +316,7 @@
       return;
     }
     tile.hidden = false;
-    $("devicesTileSub").textContent = t("tools.devicesSub", {
+    $("devicesTileSub").textContent = t(cache.devices.length === 1 ? "tools.devicesSubOne" : "tools.devicesSub", {
       n: cache.devices.length,
       online: cache.devices.filter((d) => d.online).length,
     });
@@ -901,7 +901,7 @@
     }
     if ($("appVersion").dataset.version) loadVersion();
     if (!$("settingsSheet").hidden) renderShortcuts();
-    $("offlineText").textContent = t("net.offline");
+    if (A.renderNetBanner) A.renderNetBanner();
   });
 
   // ---------------------------------------------------------------- entry points
@@ -984,9 +984,9 @@
 
   // ---------------------------------------------------------------- offline + service worker
 
+  // app.js owns the banner: it also says when the gateway stops answering.
   function setOffline(offline) {
-    $("offlineBanner").hidden = !offline;
-    document.body.classList.toggle("is-offline", offline);
+    if (A.setBrowserOffline) A.setBrowserOffline(offline);
   }
   window.addEventListener("offline", () => setOffline(true));
   window.addEventListener("online", () => {
@@ -1003,6 +1003,11 @@
   }
 
   I18N.apply(document);
-  primeTiles();
-  loadVersion();
+  // Not at load: a /setup?pair= launch is still claiming its token then, and
+  // a tokenless request would open the token dialog over Phone Setup. app.js
+  // fires this whenever /api/status answers (boot, unlock, Refresh, online).
+  document.addEventListener("freevpn:loaded", () => {
+    primeTiles();
+    loadVersion();
+  });
 })();
