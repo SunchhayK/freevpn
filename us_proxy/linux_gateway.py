@@ -4771,7 +4771,13 @@ class LinuxVpnGateway:
             if self._history.active is None:
                 self._usage_last = None
                 return
-            rx, tx = self._egress_bytes()
+            try:
+                rx, tx = self._egress_bytes()
+            except (OSError, subprocess.SubprocessError):
+                # A fork refused under pids_limit (home mode reads iptables):
+                # keep the baseline and credit the bytes on the next sample.
+                # Raising here would strand a disconnect mid-way.
+                return
             last = self._usage_last
             self._usage_last = (rx, tx)
             if last is None or rx < last[0] or tx < last[1]:
@@ -5038,7 +5044,13 @@ class LinuxVpnGateway:
                 alive = bool(verified_running and not connecting and not disconnecting)
             else:
                 proc_alive = self._is_openvpn_running()
-                tun_up = self._is_tun_up() if proc_alive else False
+                try:
+                    tun_up = self._is_tun_up() if proc_alive else False
+                except (OSError, subprocess.SubprocessError):
+                    # `ip` could not run (fork refused under pids_limit, or it
+                    # hung): no verdict, so the last one stands rather than a
+                    # 500 or a healthy tunnel marked dropped.
+                    tun_up = proc_alive and verified_running
                 # Only report running when OpenVPN is alive, tun0 actually exists,
                 # egress was verified, and no connect/disconnect transition is active.
                 alive = bool(
@@ -5062,12 +5074,24 @@ class LinuxVpnGateway:
                 self._apply_firewall(vpn_running=False)
                 self._save_state()
 
-            bytes_in, bytes_out = self._egress_bytes() if alive else (0, 0)
+            try:
+                bytes_in, bytes_out = self._egress_bytes() if alive else (0, 0)
+            except (OSError, subprocess.SubprocessError):
+                bytes_in, bytes_out = 0, 0
             if alive:
                 mode = "home" if home_mode else "vpn"
             else:
                 mode = "idle"
-            wg = self.wireguard_stats()
+            try:
+                wg = self.wireguard_stats()
+            except (OSError, subprocess.SubprocessError):
+                wg = {
+                    "wg_ready": self._wg_ready,
+                    "wg_peer_connected": False,
+                    "wg_last_handshake": 0,
+                    "wg_rx_bytes": 0,
+                    "wg_tx_bytes": 0,
+                }
             return {
                 "ok": True,
                 "running": alive,

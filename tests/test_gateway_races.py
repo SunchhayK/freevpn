@@ -287,3 +287,57 @@ class TestBootWithAStaleProvider(unittest.TestCase):
                 gw._async_thread.join(5)
             self.assertEqual(seen["country"], "US")
             self.assertIsNone(seen["provider"])
+
+
+class TestForkFailuresAreNotVerdicts(unittest.TestCase):
+    """Under pids_limit a fork can be refused (EAGAIN) or a tool can hang:
+    status must still answer and a disconnect must still finish."""
+
+    def test_status_answers_and_keeps_the_tunnel_when_ip_cannot_run(self):
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = make_gateway(tmp)
+            gw.bootstrap()
+            with mock.patch.object(vpn_providers, "fetch_all_servers",
+                                   return_value=([make_server("riseup", "198.51.100.10")], {})), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                self.assertTrue(gw.connect(country="US", timeout=5.0)["running"])
+            for exc in (BlockingIOError(11, "Resource temporarily unavailable"),
+                        subprocess.TimeoutExpired(["ip"], 15)):
+                with self.subTest(exc=type(exc).__name__):
+                    def refused(argv, **_kw):
+                        raise exc
+
+                    gw._runner = refused
+                    try:
+                        with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                            st = gw.status()
+                    finally:
+                        gw._runner = runner
+                    self.assertTrue(st["running"])
+                    self.assertTrue(gw._state["running"])
+                    self.assertIsNotNone(gw._history.active)  # session not ended as "dropped"
+
+    def test_home_disconnect_finishes_when_iptables_cannot_fork(self):
+        from tests.test_linux_gateway import clean_home_env, make_home_gateway
+
+        clean_home_env(self)
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner, _box = make_home_gateway(tmp)
+            gw.bootstrap()
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                self.assertTrue(gw.connect(country="KH")["running"])
+            real = gw._runner
+
+            def no_counters(argv, **kw):
+                if argv[:2] == ["iptables", "-nvx"]:
+                    raise BlockingIOError(11, "Resource temporarily unavailable")
+                return real(argv, **kw)
+
+            gw._runner = no_counters
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=False):
+                st = gw.disconnect()
+            self.assertFalse(st["running"])
+            self.assertFalse(st["disconnecting"])
+            self.assertIsNone(gw._history.active)
