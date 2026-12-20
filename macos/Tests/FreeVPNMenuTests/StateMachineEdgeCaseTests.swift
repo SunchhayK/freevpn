@@ -748,3 +748,30 @@ final class StateMachineEdgeCaseTests: XCTestCase {
         XCTAssertEqual(h.store.menuBarAccessibilityLabel, "FreeVPN, Internet blocked by the kill switch")
     }
 }
+
+final class SingleInstancePolicyTests: XCTestCase {
+    func testHandsOffOnlyToAnotherLiveCopy() {
+        typealias C = SingleInstancePolicy.Candidate
+        let me: pid_t = 200
+        XCTAssertNil(SingleInstancePolicy.instanceToHandOffTo(bundleIdentifier: "com.usproxy.freevpn", candidates: [C(pid: me)], currentPID: me))
+        XCTAssertEqual(
+            SingleInstancePolicy.instanceToHandOffTo(bundleIdentifier: "com.usproxy.freevpn", candidates: [C(pid: me), C(pid: 150)], currentPID: me),
+            150
+        )
+        // `swift run` has no bundle: never hands off.
+        XCTAssertNil(SingleInstancePolicy.instanceToHandOffTo(bundleIdentifier: nil, candidates: [C(pid: 150)], currentPID: me))
+        XCTAssertNil(SingleInstancePolicy.instanceToHandOffTo(bundleIdentifier: "", candidates: [C(pid: 150)], currentPID: me))
+        // Quit and relaunched while the exited copy is still listed: handing
+        // off to it would leave no FreeVPN running at all.
+        XCTAssertNil(SingleInstancePolicy.instanceToHandOffTo(
+            bundleIdentifier: "com.usproxy.freevpn",
+            candidates: [C(pid: 150, isTerminated: true), C(pid: me)],
+            currentPID: me
+        ))
+        XCTAssertEqual(SingleInstancePolicy.instanceToHandOffTo(
+            bundleIdentifier: "com.usproxy.freevpn",
+            candidates: [C(pid: 150, isTerminated: true), C(pid: 160), C(pid: me)],
+            currentPID: me
+        ), 160)
+    }
+}
