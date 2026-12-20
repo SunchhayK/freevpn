@@ -201,6 +201,10 @@ public final class TrafficMeter: ObservableObject {
 
     /// Fastest link a wrap can be believed on: 10 Gbit/s.
     static let maxPlausibleBytesPerSec: Double = 1_250_000_000
+    /// The longest gap the wrap test scales with. Samples are a second
+    /// apart; a longer gap is sleep or a stalled tick, and scaling with it
+    /// let any reset pass as a wrap once the gap passed about 3.4 s.
+    static let maxWrapWindow: TimeInterval = 2
 
     private func computeDelta(previous: UInt64, current: UInt64, is32Bit: Bool, elapsed: TimeInterval) -> UInt64 {
         if current >= previous {
@@ -210,8 +214,10 @@ public final class TrafficMeter: ObservableObject {
             // A 32-bit counter that went down either wrapped past 4 GiB or was
             // reset (OpenVPN recreated the utun under the same name). Only a
             // counter that was close to the top can have wrapped in one sample.
+            // Past a short gap there is no telling the two apart, and a reset
+            // read as a wrap is a 4 GiB spike, so the window stays short.
             let wrapped = (UInt64(UInt32.max) - previous) + current + 1
-            if Double(wrapped) <= Self.maxPlausibleBytesPerSec * elapsed {
+            if Double(wrapped) <= Self.maxPlausibleBytesPerSec * min(elapsed, Self.maxWrapWindow) {
                 return wrapped
             }
         }

@@ -94,6 +94,40 @@ final class TrafficMeterTests: XCTestCase {
         XCTAssertEqual(meter.sessionBytesOut, 51_000)
     }
 
+    /// The same reset, but noticed after a long gap (sleep, a stalled tick).
+    /// Scaling the plausible wrap with the gap let any drop pass as a 4 GiB
+    /// wrap once the gap passed about 3.4 s.
+    func testCounterResetAfterALongGapIsNotAWrap() {
+        final class CounterBox: @unchecked Sendable {
+            var current = InterfaceCounters(bytesIn: 80_000_000, bytesOut: 9_000_000, is32BitCounter: true)
+        }
+        let box = CounterBox()
+        let meter = TrafficMeter { _ in box.current }
+        meter.sample(running: true, tunnelIf: "utun5", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1000)
+        box.current = InterfaceCounters(bytesIn: 80_100_000, bytesOut: 9_050_000, is32BitCounter: true)
+        meter.sample(running: true, tunnelIf: "utun5", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1001)
+
+        box.current = InterfaceCounters(bytesIn: 3_000, bytesOut: 1_000, is32BitCounter: true)
+        meter.sample(running: true, tunnelIf: "utun5", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1601)
+
+        XCTAssertEqual(meter.sessionBytesIn, 103_000)
+        XCTAssertEqual(meter.sessionBytesOut, 51_000)
+        XCTAssertLessThan(meter.downloadBytesPerSec, 10)
+    }
+
+    /// A real wrap is still a wrap after a gap: the counter was near the top.
+    func testWrapAfterALongGapIsStillAWrap() {
+        final class CounterBox: @unchecked Sendable {
+            var current = InterfaceCounters(bytesIn: UInt64(UInt32.max) - 99, bytesOut: 100, is32BitCounter: true)
+        }
+        let box = CounterBox()
+        let meter = TrafficMeter { _ in box.current }
+        meter.sample(running: true, tunnelIf: "utun3", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1000)
+        box.current = InterfaceCounters(bytesIn: 400, bytesOut: 300, is32BitCounter: true)
+        meter.sample(running: true, tunnelIf: "utun3", connectedAt: 1000, fallbackBytesIn: 0, fallbackBytesOut: 0, now: 1030)
+        XCTAssertEqual(meter.sessionBytesIn, 500)
+    }
+
     /// The interface vanishing for a moment switches the meter to the CLI's
     /// byte counts, which count from a different zero. Differencing one
     /// against the other produced a spike; the switch now only re-baselines.
