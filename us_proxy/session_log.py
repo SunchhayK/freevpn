@@ -57,7 +57,7 @@ def read_json(path: Path, default: Any) -> Any:
     """``path`` parsed as JSON, or ``default`` when it is missing or damaged."""
     try:
         text = Path(path).read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return default
     try:
         return json.loads(text)
