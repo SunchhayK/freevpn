@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
-from . import linux_gateway, metrics, mobileconfig, qr, web_routes
+from . import linux_gateway, metrics, mobileconfig, qr, vpn_providers, web_routes
 
 __all__ = ["DEFAULT_WEB_PORT", "create_server", "run_gateway_server"]
 
@@ -471,6 +471,59 @@ def _query_value(query: Dict[str, List[str]], name: str) -> Optional[str]:
     """First ``name=`` value of a ``parse_qs`` result, or None when absent."""
     values = query.get(name)
     return values[0] if values else None
+
+
+#: ``send_error`` wording, matching the API's own JSON errors.
+_ERROR_TEXT: Dict[int, str] = {HTTPStatus.NOT_FOUND: "Not found", HTTPStatus.NOT_IMPLEMENTED: "Method not allowed"}
+_TRUTHY = ("1", "true", "yes", "on")
+_FALSY = ("0", "false", "no", "off")
+
+
+def _body_str(body: Dict[str, Any], name: str) -> Optional[str]:
+    """A JSON string field; None when absent, null or empty."""
+    value = body.get(name)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return value
+
+
+def _body_bool(body: Dict[str, Any], name: str, default: Optional[bool]) -> Optional[bool]:
+    """A JSON boolean field. ``bool("false")`` is True, so strings and
+    numbers are read by meaning and anything else is refused."""
+    value = body.get(name)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in _TRUTHY + _FALSY:
+        return value.strip().lower() in _TRUTHY
+    raise ValueError(f"{name} must be true or false")
+
+
+def _body_int(body: Dict[str, Any], name: str, default: int, *, maximum: int = 10_000) -> int:
+    """A non-negative whole-number JSON field (bools, floats and junk refused)."""
+    value = body.get(name)
+    if value is None or value == "":
+        return default
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+        raise ValueError(f"{name} must be a whole number from 0 to {maximum}")
+    return value
+
+
+def _query_int(query: Dict[str, List[str]], name: str, default: int) -> int:
+    raw = (_query_value(query, name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer") from None
 
 
 def _early_data(header_value: str) -> bytes:
@@ -1070,6 +1123,31 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         self.status_sent = int(code)
         super().send_response(code, message)
 
+    def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
+        """Every error is ``{"ok": false, "error": ...}``, never BaseHTTPRequestHandler's
+        HTML page: unknown paths, unsupported methods (501), malformed request
+        lines (400), oversized headers (431) and request-line timeouts alike."""
+        try:
+            short = _ERROR_TEXT.get(code) or self.responses[HTTPStatus(code)][0]
+        except (ValueError, KeyError):
+            short = "Error"
+        self.close_connection = True
+        body = json.dumps({"ok": False, "error": short}).encode("utf-8")
+        self.send_response(code, message)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            self.send_header("Allow", "GET, POST")
+        # Called before the request line parsed too (400, 414): command may be ''.
+        if getattr(self, "command", "") != "HEAD":
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
     def _read_json_body(self) -> Dict[str, Any]:
         # Any failure here leaves unread bytes on the socket, so callers close
         # the connection (see _reject_body) instead of parsing them as a request.
@@ -1077,7 +1155,9 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or "0")
         except ValueError:
             raise ValueError("Content-Length must be an integer") from None
-        if length <= 0:
+        if length < 0:
+            raise ValueError("Content-Length must be an integer")
+        if length == 0:
             return {}
         if length > 65536:
             raise ValueError("Request body too large")
@@ -1090,7 +1170,11 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 break
             chunks.append(chunk)
             remaining -= len(chunk)
-        data = json.loads(b"".join(chunks).decode("utf-8"))
+        try:
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        except (ValueError, RecursionError):
+            # No parser detail (byte offsets, codec names) in the answer.
+            raise ValueError("Invalid JSON body") from None
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object")
         return data
@@ -1105,6 +1189,9 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         if isinstance(exc, linux_gateway.UnknownDeviceError):
             message = str(exc.args[0] if exc.args else exc)
             self._send_json({"ok": False, "error": message}, HTTPStatus.NOT_FOUND)
+        elif isinstance(exc, vpn_providers.VpnProviderError):
+            # A provider's server list could not be fetched or parsed: upstream trouble.
+            self._send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_GATEWAY)
         elif isinstance(exc, (ValueError, linux_gateway.LinuxGatewayError)):
             # Bad input / known gateway failure (UnicodeDecodeError and
             # JSONDecodeError are ValueErrors): the message is safe to show.
@@ -1227,7 +1314,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/servers":
                 country = (query.get("country") or ["US"])[0]
                 prov = _query_value(query, "provider")
-                limit = int((query.get("limit") or ["25"])[0])
+                limit = max(1, min(200, _query_int(query, "limit", 25)))
                 probe = (query.get("probe") or ["0"])[0] in ("1", "true", "yes")
                 self._send_json(
                     gw.list_servers(country=country, provider=prov, limit=limit, probe=probe)
@@ -1327,6 +1414,7 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True, "token": self.server.auth_token})
 
     def do_POST(self) -> None:
+        self.status_sent = 0
         if self._reject_unknown_host():
             return
         parsed = urllib.parse.urlparse(self.path)
@@ -1378,48 +1466,54 @@ class GatewayRequestHandler(BaseHTTPRequestHandler):
                 # device is logged out and must pair again.
                 self._send_json({"ok": True, "token": self.server.rotate_token()})
             elif path == "/api/connect":
-                connect = gw.connect_async if body.get("async") else gw.connect
+                connect = gw.connect_async if _body_bool(body, "async", False) else gw.connect
                 # No provider (or "auto"/"all") connects in Auto lowest-latency mode.
                 res = connect(
-                    country=str(body.get("country") or "US"),
-                    provider=body.get("provider") or None,
-                    server_id=body.get("server_id") or None,
-                    killswitch=body.get("killswitch"),
-                    index=int(body.get("index") or 0),
+                    country=_body_str(body, "country") or "US",
+                    provider=_body_str(body, "provider"),
+                    server_id=_body_str(body, "server_id"),
+                    killswitch=_body_bool(body, "killswitch", None),
+                    index=_body_int(body, "index", 0),
                 )
                 self._send_json(self._attach_client_status(res))
             elif path == "/api/disconnect":
-                if body.get("async"):
+                if _body_bool(body, "async", False):
                     self._send_json(self._attach_client_status(gw.disconnect_async()))
                 else:
                     self._send_json(self._attach_client_status(gw.disconnect()))
             elif path == "/api/rotate":
-                rotate = gw.rotate_async if body.get("async") else gw.rotate
+                rotate = gw.rotate_async if _body_bool(body, "async", False) else gw.rotate
                 # Omitted provider keeps the current mode (Auto or pinned);
                 # "auto"/"all" switches to Auto; an id pins that provider.
                 res = rotate(
-                    country=body.get("country") or None,
-                    provider=body.get("provider") or None,
+                    country=_body_str(body, "country"),
+                    provider=_body_str(body, "provider"),
                 )
                 self._send_json(self._attach_client_status(res))
             elif path == "/api/probe":
-                if body.get("country"):
+                country = _body_str(body, "country")
+                if country:
                     self._send_json(
                         gw.probe_country(
-                            str(body["country"]),
-                            provider=body.get("provider") or None,
-                            force=bool(body.get("force", True)),
+                            country,
+                            provider=_body_str(body, "provider"),
+                            force=bool(_body_bool(body, "force", True)),
                         )
                     )
                 else:
+                    countries = body.get("countries") or None
+                    if countries is not None and not (
+                        isinstance(countries, list) and all(isinstance(c, str) for c in countries)
+                    ):
+                        raise ValueError("countries must be a list of country codes")
                     self._send_json(
                         gw.probe_countries(
-                            countries=body.get("countries") or None,
-                            force=bool(body.get("force", False)),
+                            countries=countries[:64] if countries else None,
+                            force=bool(_body_bool(body, "force", False)),
                         )
                     )
             elif path == "/api/killswitch":
-                enabled = bool(body.get("enabled", True))
+                enabled = bool(_body_bool(body, "enabled", True))
                 self._send_json(self._attach_client_status(gw.set_killswitch(enabled)))
             elif path == "/api/speedtest":
                 self._send_json(gw.speedtest())
