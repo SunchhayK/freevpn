@@ -194,28 +194,6 @@ private struct MenuBarStatusLabel: View {
     }
 
     private var accessibilityText: String {
-        "FreeVPN, \(stateTitle)"
-    }
-
-    private var stateTitle: String {
-        let country = store.countryName(for: store.activeCountryCode)
-        switch store.phase {
-        case .connected:
-            return "Connected to \(country)"
-        case .connecting:
-            return "Connecting to \(country)"
-        case .disconnecting:
-            return "Disconnecting"
-        case .rotating:
-            return "Changing server"
-        case .disconnected:
-            if store.status.killSwitchBlocked {
-                return "Internet blocked by the kill switch"
-            }
-            if store.reconnectState.isActive {
-                return "Reconnecting to \(country)"
-            }
-            return store.networkOnline ? "Disconnected" : "Offline"
-        }
+        store.menuBarAccessibilityLabel
     }
 }

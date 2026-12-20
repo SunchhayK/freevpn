@@ -116,7 +116,16 @@ public enum ConnectionEventClassifier {
                     ? .rotated(from: before, to: after) : nil
             case .connect:
                 return moved ? .connected(after, reconnected: false) : nil
-            case .poll, .disconnect:
+            case .poll:
+                // A new OpenVPN process the app did not start: a terminal
+                // `vpn start --switch`, or `vpn watch` reconnecting. Only the
+                // pid counts here; a poll whose exit lookup failed can come
+                // back with an empty country for the very same tunnel.
+                if let old = previous.pid, let new = current.pid, old != new {
+                    return .connected(after, reconnected: false)
+                }
+                return nil
+            case .disconnect:
                 return nil
             }
         case (false, false):
