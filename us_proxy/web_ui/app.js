@@ -165,6 +165,14 @@
     browserOffline: false,
     // /api/providers and /api/countries both answered at least once.
     catalogLoaded: false,
+    providersLoaded: false,
+    countriesLoaded: false,
+    // Backoff for refetching a catalog part that failed (see loadAllOnce).
+    catalogFailures: 0,
+    catalogRetryAt: 0,
+    // What a connect, rotate or disconnect that ran out of time was after
+    // (see runTransition): true = running, false = stopped.
+    transitionExpect: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -401,7 +409,13 @@
       sheetHistory.skipPops -= 1;
       return;
     }
-    if (sheetHistory.depth <= 0) return;
+    if (sheetHistory.depth <= 0) {
+      // An entry whose sheet a reload closed: step over it so Back leaves.
+      if (history.state && history.state.freevpnSheet) {
+        try { history.back(); } catch (_) {}
+      }
+      return;
+    }
     sheetHistory.depth -= 1;
     const top = topSheet();
     if (!top) return;
@@ -511,8 +525,10 @@
   }
 
   // source: "status" (st.error, cleared by the next good status), "network"
-  // (cleared once the gateway answers again) or "action" (stays until the
-  // next action or a tap on ✕).
+  // (cleared once the gateway answers again), "catalog" (providers or
+  // countries failed, cleared once both load), "transition" (a connect or
+  // disconnect ran out of time, cleared once it ends as asked) or "action"
+  // (stays until the next action or a tap on ✕).
   function showError(msg, source = "action") {
     const clean = (msg || "").trim();
     state.errorSource = clean ? source : "";
@@ -521,8 +537,12 @@
       $("errorBanner").hidden = true;
       return;
     }
+    const changed = $("errorBanner").hidden || $("errorText").textContent !== clean;
     $("errorText").textContent = clean;
     $("errorBanner").hidden = false;
+    // An open sheet makes the page, banner included, inert: screen readers
+    // would never hear it, so say it through the live region instead.
+    if (changed && topSheet()) announce(clean);
   }
 
   // -- gateway reachability ---------------------------------------------------
@@ -530,6 +550,9 @@
   // gateway went down still looks online. Two failed status polls in a row
   // put the banner up; the next answer takes it down.
   const GATEWAY_DOWN_AFTER = 2;
+  // A connect or disconnect switches routes, which can drop a request or
+  // two: only failures past this many count toward the banner (waitForTransition).
+  const TRANSITION_DROPS_OK = 3;
 
   function gatewayDown() {
     return state.gatewayFailures >= GATEWAY_DOWN_AFTER;
@@ -538,9 +561,13 @@
   function renderNetBanner() {
     const offline = state.browserOffline;
     const down = !offline && gatewayDown();
+    const text = t(offline ? "net.offline" : "net.unreachable");
+    const appeared = (offline || down) && $("offlineBanner").hidden;
     $("offlineBanner").hidden = !(offline || down);
-    $("offlineText").textContent = t(offline ? "net.offline" : "net.unreachable");
+    $("offlineText").textContent = text;
     document.body.classList.toggle("is-offline", offline || down);
+    // Inert behind an open sheet, like the error banner (see showError).
+    if (appeared && topSheet()) announce(text);
   }
 
   function noteGateway(ok) {
@@ -1126,10 +1153,13 @@
     renderSetupProgress();
 
     // A running tunnel clears the gateway's own error, never one an action
-    // just reported (e.g. Disconnect that got no answer).
+    // just reported (e.g. Disconnect that got no answer). "Taking longer than
+    // expected" goes once the gateway settles the way that action asked.
+    const settledAsAsked = state.errorSource === "transition" && !state.action &&
+      !st.connecting && !st.disconnecting && running === state.transitionExpect;
     if (st.error) {
       showError(st.error, "status");
-    } else if (running && state.errorSource === "status") {
+    } else if ((running && state.errorSource === "status") || settledAsAsked) {
       showError("");
     }
     renderQuickPills();
@@ -1780,8 +1810,8 @@
         if (!state.status.connecting && !state.status.disconnecting) return true;
       } catch (err) {
         if (err instanceof UnauthorizedError) return false;
-        noteGateway(false);
         failures += 1; // route switches can drop a request or two; keep polling
+        if (failures > TRANSITION_DROPS_OK) noteGateway(false);
         if (failures > 20) return false;
       }
     }
@@ -1791,6 +1821,7 @@
   async function runTransition(action, path, body, expectRunning) {
     if (state.action) return;
     state.action = action;
+    state.transitionExpect = null;
     showError("");
     renderStatus();
     renderCountries();
@@ -1806,7 +1837,11 @@
       const st = state.status;
       if (st.error) showError(st.error, "status");
       else if (!settled && gatewayDown()) showError(t("net.unreachable"), "network");
-      else if (!settled) showError(t("err.slow"));
+      else if (!settled) {
+        // Cleared by renderStatus once a later poll sees it end as asked.
+        state.transitionExpect = expectRunning;
+        showError(t("err.slow"), "transition");
+      }
       else if (Boolean(st.running) === expectRunning) showError("");
     } finally {
       state.action = null;
@@ -1862,7 +1897,7 @@
     if (!state.action && (!state.loaded || !state.catalogLoaded)) {
       // The first load came back incomplete (slow or unreachable gateway):
       // finish it now instead of leaving "Loading regions..." up for good.
-      return loadAll();
+      return loadAll({ retry: true });
     }
     try {
       if (!state.action) {
@@ -1880,48 +1915,80 @@
 
   // Each part renders as soon as it is known: a slow /api/status must not
   // throw away the country list that did arrive (and the other way round).
+  // Boot, Refresh, unlock and "online" load everything; the status poll
+  // passes retry while that first load is still incomplete.
   let loadAllInflight = null;
-  function loadAll() {
+  function loadAll({ retry = false } = {}) {
     if (!loadAllInflight) {
-      loadAllInflight = loadAllOnce().finally(() => { loadAllInflight = null; });
+      loadAllInflight = loadAllOnce(retry === true).finally(() => { loadAllInflight = null; });
     }
     return loadAllInflight;
   }
 
-  async function loadAllOnce() {
+  // How long a catalog part that failed waits before the poll asks again.
+  const CATALOG_RETRY_MS = [5000, 10000, 20000, 40000, 60000];
+
+  async function loadAllOnce(retry) {
     const settle = (p) => p.then((value) => ({ value }), (error) => ({ error }));
+    // A retry polls status as usual and refetches only the catalog parts
+    // still missing, once their backoff is over.
+    const catalogDue = !retry || Date.now() >= state.catalogRetryAt;
+    const part = (loaded, path) =>
+      (catalogDue && !(retry && loaded) ? settle(api(path)) : Promise.resolve({ skipped: true }));
     const [st, provs, countries] = await Promise.all([
       settle(api("/api/status")),
-      settle(api("/api/providers")),
-      settle(api("/api/countries")),
+      part(state.providersLoaded, "/api/providers"),
+      part(state.countriesLoaded, "/api/countries"),
     ]);
     const failed = [st, provs, countries].find((r) => r.error);
     if (failed && failed.error instanceof UnauthorizedError) return;
-    if (!provs.error) state.providers = provs.value.providers || [];
-    if (!countries.error) state.countries = countries.value.countries || [];
-    state.catalogLoaded = state.catalogLoaded || (!provs.error && !countries.error);
-    if (!st.error) {
-      state.status = st.value;
-      state.loaded = true;
-      noteGateway(true);
-      if (!failed && !st.value.error) showError("");
-      renderStatus();
-      maybeForceSetup();
-    } else {
-      noteGateway(false);
+    try {
+      if (provs.value) {
+        state.providers = provs.value.providers || [];
+        state.providersLoaded = true;
+      }
+      if (countries.value) {
+        state.countries = countries.value.countries || [];
+        state.countriesLoaded = true;
+      }
+      if (provs.error || countries.error) {
+        state.catalogFailures += 1;
+        state.catalogRetryAt = Date.now() +
+          CATALOG_RETRY_MS[Math.min(state.catalogFailures, CATALOG_RETRY_MS.length) - 1];
+      } else if (provs.value || countries.value) {
+        state.catalogFailures = 0;
+      }
+      state.catalogLoaded = state.providersLoaded && state.countriesLoaded;
+      const firstAnswer = !st.error && !state.loaded;
+      if (!st.error) {
+        state.status = st.value;
+        state.loaded = true;
+        noteGateway(true);
+        if (!failed && !st.value.error && state.catalogLoaded) showError("");
+        renderStatus();
+        maybeForceSetup();
+      } else {
+        noteGateway(false);
+      }
+      // A missing catalog part keeps its error up between backed-off retries;
+      // anything else goes with the next good status poll.
+      if (failed) showError(failed.error.message, failed === st || state.catalogLoaded ? "network" : "catalog");
+      if (provs.value) renderProviders();
+      if (countries.value) {
+        renderCountries();
+        renderQuickPills(true);
+        // Fill in measured latency in the background without blocking the UI.
+        pingCountries({ quiet: true });
+      }
+      // sheets.js fills its tiles once the gateway answers with this token:
+      // on every full load, but only on the first answer of a retried one.
+      if (!st.error && (!retry || firstAnswer)) document.dispatchEvent(new CustomEvent("freevpn:loaded"));
+      // A launch URL that arrived while the gateway was not answering yet.
+      if (state.loaded && state.pendingLaunch) runLaunch(state.pendingLaunch);
+    } catch (err) {
+      // Never let a render bug stop the status poll for good.
+      if (!(err instanceof UnauthorizedError)) showError(err.message);
     }
-    if (failed) showError(failed.error.message, "network");
-    if (!provs.error) renderProviders();
-    if (!countries.error) {
-      renderCountries();
-      renderQuickPills(true);
-      // Fill in measured latency in the background without blocking the UI.
-      pingCountries({ quiet: true });
-    }
-    // sheets.js fills its tiles once the gateway answers with this token.
-    if (!st.error) document.dispatchEvent(new CustomEvent("freevpn:loaded"));
-    // A launch URL that arrived while the gateway was not answering yet.
-    if (state.loaded && state.pendingLaunch) runLaunch(state.pendingLaunch);
     schedulePoll(POLL_IDLE_MS);
   }
 
@@ -2910,14 +2977,15 @@
   (async function boot() {
     const launch = readLaunch();
     // Back from /install (or a reload) lands on the history entry Phone Setup
-    // pushed: reopen it there, on that same entry. Other sheets' entries are
-    // dropped.
+    // pushed: reopen it there, on that same entry. Another sheet's entry is
+    // stepped back off (popstate skips any more under it), so the first Back
+    // press after the reload leaves instead of doing nothing.
     const restored = history.state && history.state.freevpnSheet;
     if (restored === "setupModal" && !launch.setup && !launch.pair && !launch.action) {
       sheetHistory.adopt = "setupModal";
       launch.setup = true;
     } else if (restored) {
-      try { history.replaceState(null, ""); } catch (_) {}
+      try { history.back(); } catch (_) {}
     }
     if (!sheetHistory.adopt) cleanLaunchUrl(launch);
     if (launch.pair) await claimPairing(launch.pair);

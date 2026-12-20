@@ -13,6 +13,7 @@ A second loopback port takes control commands, e.g.::
 
     curl 'http://127.0.0.1:8798/set?connect_delay=3&phone_direct_active=1'
     curl 'http://127.0.0.1:8798/set?status_delay=20'      # slow /api/status
+    curl 'http://127.0.0.1:8798/set?providers_delay=16'   # /api/providers times out
     curl 'http://127.0.0.1:8798/set?setup_version=2'      # force Phone Setup
     curl 'http://127.0.0.1:8798/down'                      # gateway goes away
     curl 'http://127.0.0.1:8798/up'                        # and comes back
@@ -73,6 +74,7 @@ class Sim:
             "disconnect_delay": 1.0,
             "status_delay": 0.0,
             "countries_delay": 0.0,
+            "providers_delay": 0.0,
             "connect_fail": "",
             "phone_direct_active": False,
             "relay_profile_outdated": False,
@@ -187,6 +189,7 @@ class DevGateway:
         return cfg
 
     def list_providers(self) -> Dict[str, Any]:
+        time.sleep(float(self._sim.knobs["providers_delay"]))
         return {"ok": True, "providers": PROVIDERS}
 
     def list_countries(self, *, provider: Optional[str] = None) -> Dict[str, Any]:
