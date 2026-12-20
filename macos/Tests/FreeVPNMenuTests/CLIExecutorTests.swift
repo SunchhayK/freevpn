@@ -156,20 +156,33 @@ final class CLIExecutorTests: XCTestCase {
             setrlimit(RLIMIT_NOFILE, &restore)
         }
 
-        // Leave 0..5 free slots so each failure point (first pipe, second
-        // pipe, spawn) is hit at least once.
+        // A guessed headroom relative to a descriptor count is not reliable:
+        // other threads of the test runner open and close descriptors
+        // meanwhile (on CI the limit then never bit). Instead, lower the limit
+        // a little and fill the table ourselves until open() refuses, so the
+        // next pipe()/posix_spawn is guaranteed to hit it; then free a few
+        // slots at a time so each failure point (first pipe, second pipe,
+        // spawn) and finally a successful call are all exercised.
+        var limited = original
+        limited.rlim_cur = rlim_t(max(openDescriptorCount() + 24, 32))
+        XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &limited), 0)
+        var fillers: [Int32] = []
+        defer { fillers.forEach { close($0) } }
+        while fillers.count < 4096 {
+            let fd = open("/dev/null", O_RDONLY)
+            if fd < 0 { break }
+            fillers.append(fd)
+        }
+        XCTAssertFalse(fillers.isEmpty, "could not fill the descriptor table")
+
         var launchFailures: [String] = []
-        for headroom in 0...5 {
-            let inUse = openDescriptorCount()
-            var limited = original
-            limited.rlim_cur = rlim_t(max(inUse - 1 + headroom, 8))
-            XCTAssertEqual(setrlimit(RLIMIT_NOFILE, &limited), 0)
+        var successes = 0
+        for headroom in 0...6 {
+            // Free exactly `headroom` slots (the first pass leaves none).
+            if headroom > 0, let fd = fillers.popLast() { close(fd) }
             let result = await outcome(within: 8) {
                 try await exec.execute(arguments: ["{}"])
             }
-            var restore = original
-            setrlimit(RLIMIT_NOFILE, &restore)
-
             guard let result else {
                 return XCTFail("execute() hung with \(headroom) free descriptor slot(s)")
             }
@@ -177,17 +190,19 @@ final class CLIExecutorTests: XCTestCase {
             case .success(let out):
                 // Enough room after all: the output must be the real one.
                 XCTAssertEqual(out.stdoutString, "{}", "headroom \(headroom)")
+                successes += 1
             case .failure(let error):
                 guard case CLIError.launchFailed = error else {
                     return XCTFail("headroom \(headroom): expected .launchFailed, got \(error)")
                 }
                 launchFailures.append(UserFacingError.technicalDetail(error))
                 let text = UserFacingError.describe(error)
-                XCTAssertFalse(text.contains("couldn’t") || text.contains("couldn't"), text)
+                XCTAssertFalse(text.contains("couldn\u{2019}t") || text.contains("couldn't"), text)
                 XCTAssertTrue(text.contains("FreeVPN"), text)
             }
         }
         XCTAssertFalse(launchFailures.isEmpty, "the limit never bit; the test proved nothing")
+        XCTAssertGreaterThan(successes, 0, "with 6 slots free a call must succeed again")
         print("descriptor exhaustion outcomes:", launchFailures)
     }
 
