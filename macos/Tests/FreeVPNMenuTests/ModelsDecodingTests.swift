@@ -169,6 +169,33 @@ final class ModelsDecodingTests: XCTestCase {
         XCTAssertEqual(blocked.displayIP, "")
     }
 
+    func testTunnelStateMarksARelayThatIsReconnecting() throws {
+        func status(_ extra: String) throws -> VPNStatusResponse {
+            let json = """
+            {"ok": true, "running": true, "pid": 7, "country": "JP", "egress": "UNKNOWN", "servers": []\(extra)}
+            """
+            return try JSONDecoder().decode(VPNStatusResponse.self, from: Data(json.utf8))
+        }
+        // An older CLI sends no tunnel_state: the pid alone still counts as connected.
+        XCTAssertEqual(try status("").tunnelState, "")
+        XCTAssertFalse(try status("").relayReconnecting)
+        XCTAssertFalse(try status(", \"tunnel_state\": \"CONNECTED\"").relayReconnecting)
+        XCTAssertTrue(try status(", \"tunnel_state\": \"RECONNECTING\"").relayReconnecting)
+        XCTAssertTrue(try status(", \"tunnel_state\": \"WAIT\"").relayReconnecting)
+        // A null or odd value cannot fail the decode.
+        XCTAssertFalse(try status(", \"tunnel_state\": null").relayReconnecting)
+        XCTAssertFalse(try status(", \"tunnel_state\": 3").relayReconnecting)
+        // Nothing running is never "reconnecting", whatever the state says.
+        let down = try JSONDecoder().decode(
+            VPNStatusResponse.self,
+            from: Data(#"{"ok": true, "running": false, "tunnel_state": "RECONNECTING", "servers": []}"#.utf8)
+        )
+        XCTAssertFalse(down.relayReconnecting)
+        // The state rides along when a bare poll is merged over the last detailed one.
+        let merged = try status(", \"tunnel_state\": \"RECONNECTING\"").preservingDetails(from: VPNStatusResponse(running: true, ip: "1.2.3.4"))
+        XCTAssertTrue(merged.relayReconnecting)
+    }
+
     func testDecodeStopAndSpeedTestResponses() throws {
         let stopJSON = Data("""
         {"ok": true, "stopped": true, "was_running": true, "firewall": false, "error": null}

@@ -514,6 +514,9 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
     /// "switched", "rotated", "rollback"; "" while running or after a crash.
     public let stopReason: String
     public let stoppedAt: Double?
+    /// OpenVPN's own state ("CONNECTED", "RECONNECTING", "WAIT", …) from
+    /// its management socket; "" from an older CLI or when nothing runs.
+    public let tunnelState: String
     public let error: String?
 
     public init(
@@ -551,6 +554,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         autoProvider: Bool? = nil,
         stopReason: String = "",
         stoppedAt: Double? = nil,
+        tunnelState: String = "",
         error: String? = nil
     ) {
         self.ok = ok
@@ -594,6 +598,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         self.autoProvider = autoProvider ?? requestedProvider.isEmpty
         self.stopReason = stopReason
         self.stoppedAt = stoppedAt
+        self.tunnelState = tunnelState
         self.error = error
     }
 
@@ -617,6 +622,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         case autoProvider = "auto_provider"
         case stopReason = "stop_reason"
         case stoppedAt = "stopped_at"
+        case tunnelState = "tunnel_state"
     }
 
     public init(from decoder: Decoder) throws {
@@ -662,6 +668,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
         autoProvider = try container.decodeIfPresent(Bool.self, forKey: .autoProvider) ?? requestedProvider.isEmpty
         stopReason = try container.decodeIfPresent(String.self, forKey: .stopReason) ?? ""
         stoppedAt = container.lenientDouble(forKey: .stoppedAt)
+        tunnelState = (try? container.decodeIfPresent(String.self, forKey: .tunnelState)) ?? ""
         error = try container.decodeIfPresent(String.self, forKey: .error)
     }
 
@@ -695,6 +702,13 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
 
     public var killSwitchBlocked: Bool {
         !running && firewall
+    }
+
+    /// OpenVPN is alive but not connected to its relay (after sleep or a
+    /// relay reset it retries inside one process for up to a minute). The
+    /// pid alone would call this Protected; no traffic flows meanwhile.
+    public var relayReconnecting: Bool {
+        running && !tunnelState.isEmpty && tunnelState != "CONNECTED"
     }
 
     /// Stop reasons a person (or a deliberate switch / rotate) writes. A tunnel
@@ -740,6 +754,7 @@ public struct VPNStatusResponse: Codable, Sendable, Equatable {
             helperInstalled: helperInstalled ?? previous.helperInstalled,
             requestedProvider: requestedProvider,
             autoProvider: autoProvider,
+            tunnelState: tunnelState,
             error: error
         )
     }

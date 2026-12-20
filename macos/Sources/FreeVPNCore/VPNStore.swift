@@ -353,6 +353,9 @@ public final class VPNStore: ObservableObject {
     private var menuBarStateTitle: String {
         switch phase {
         case .connected:
+            if status.relayReconnecting {
+                return "Reconnecting to \(countryName(for: activeCountryCode))"
+            }
             return "Connected to \(countryName(for: activeCountryCode))"
         case .connecting:
             // The pick, not the tunnel being replaced: during a switch

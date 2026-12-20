@@ -20,6 +20,9 @@ public struct HeroConnectionCard: View {
     private var offline: Bool { !store.networkOnline && !running && !transitioning }
     /// Tunnel is up but the Mac has no network underneath it.
     private var runningOffline: Bool { running && !store.networkOnline && !transitioning }
+    /// OpenVPN is up but between relays (after sleep or a relay reset): no
+    /// traffic flows, so the card must not read Protected.
+    private var relayReconnecting: Bool { store.status.relayReconnecting && !runningOffline && !transitioning }
     /// Auto-reconnect is counting down or waiting for the network.
     private var reconnectPending: Bool { store.reconnectState.isActive && !running && !transitioning }
     /// Connecting while the old tunnel is still up: a country switch.
@@ -42,14 +45,14 @@ public struct HeroConnectionCard: View {
 
     private var stateColor: Color {
         if offline { return palette.textMuted }
-        if transitioning || runningOffline || blockedByKillSwitch || reconnectPending { return palette.amber }
+        if transitioning || runningOffline || blockedByKillSwitch || reconnectPending || relayReconnecting { return palette.amber }
         return running ? palette.emerald : palette.textMuted
     }
 
     private var stateSymbol: String {
         if offline || runningOffline { return "wifi.slash" }
         if transitioning { return "shield.lefthalf.filled" }
-        if reconnectPending { return "arrow.triangle.2.circlepath" }
+        if reconnectPending || relayReconnecting { return "arrow.triangle.2.circlepath" }
         if blockedByKillSwitch { return "lock.shield.fill" }
         return running ? "lock.shield.fill" : "shield.slash.fill"
     }
@@ -57,7 +60,7 @@ public struct HeroConnectionCard: View {
     private var title: String {
         if offline || runningOffline { return "No internet" }
         // The retry is the live state; the kill switch becomes the badge beside it.
-        if reconnectPending { return "Reconnecting…" }
+        if reconnectPending || relayReconnecting { return "Reconnecting…" }
         if blockedByKillSwitch { return "Internet blocked" }
         switch store.phase {
         case .connected: return "Protected"
@@ -76,6 +79,9 @@ public struct HeroConnectionCard: View {
         }
         if runningOffline {
             return "\(store.activeCountryDisplayName) · Waiting for network"
+        }
+        if relayReconnecting {
+            return "\(store.activeCountryDisplayName) · Waiting for the relay"
         }
         if offline {
             return "Waiting for a network connection"

@@ -82,6 +82,13 @@ public enum UserFacingError {
         if lower.contains("found 0 candidate") || lower.contains("no servers") || lower.contains("no usable server") {
             return "No servers are available for that country right now. Retry, or try another country or provider."
         }
+        if lower.contains("connect cancelled") || lower.contains("a stop was requested") {
+            return "The connection was cancelled before it finished."
+        }
+        if lower.contains("(sigterm)") || lower.contains("was stopped before it finished")
+            || lower.contains("was interrupted before it finished") {
+            return "The us-proxy tool was stopped before it finished. Try again."
+        }
         if lower.contains("is already running") {
             return "Another tunnel is already running. Disconnect it first, then try again."
         }

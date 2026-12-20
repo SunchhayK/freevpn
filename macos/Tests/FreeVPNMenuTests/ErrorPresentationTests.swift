@@ -18,6 +18,21 @@ final class ErrorPresentationTests: XCTestCase {
         )
     }
 
+    func testCancelledAndTerminatedStartsReadAsPlainSentences() {
+        XCTAssertEqual(
+            UserFacingError.describe(message: "connect cancelled: a stop was requested"),
+            "The connection was cancelled before it finished."
+        )
+        XCTAssertEqual(
+            UserFacingError.describe(message: "vpn start was stopped before it finished (SIGTERM)"),
+            "The us-proxy tool was stopped before it finished. Try again."
+        )
+        XCTAssertEqual(
+            UserFacingError.describe(message: "vpn rotate was interrupted before it finished"),
+            "The us-proxy tool was stopped before it finished. Try again."
+        )
+    }
+
     func testTracebackIsReducedToItsLastLine() {
         let raw = "Traceback (most recent call last):\n  File \"x.py\", line 1\nValueError: bad thing"
         XCTAssertEqual(UserFacingError.describe(message: raw), "The us-proxy tool hit an internal error: ValueError: bad thing")

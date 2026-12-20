@@ -713,6 +713,16 @@ final class StateMachineEdgeCaseTests: XCTestCase {
         await connect.value
         XCTAssertEqual(h.store.menuBarAccessibilityLabel, "FreeVPN, Connected to United States")
 
+        // OpenVPN alive but between relays: not "Connected".
+        h.cli.setRaw("status", """
+        {"ok": true, "running": true, "pid": 4242, "country": "US", "country_name": "United States",
+         "egress": "UNKNOWN", "tunnel_state": "RECONNECTING", "servers": []}
+        """)
+        await h.store.pollStatus()
+        XCTAssertTrue(h.store.status.relayReconnecting)
+        XCTAssertEqual(h.store.menuBarAccessibilityLabel, "FreeVPN, Reconnecting to United States")
+        h.cli.setRaw("status", nil)
+
         // Switch: the old US tunnel stays up until the start returns.
         let switchGate = h.cli.hold { $0.count > 1 && $0[1] == "start" }
         let switchTask = Task { await h.store.connect(countryCode: "JP") }
