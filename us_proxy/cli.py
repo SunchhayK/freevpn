@@ -2730,7 +2730,7 @@ def main(args: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     user_config.propagate_global_arguments(parser)
     user_config.install_suggestions(parser)
-    json_argv = _json_contract_argv(argv)
+    json_argv = _json_contract_argv(argv, parser)
     try:
         parsed = parser.parse_args(argv)
     except SystemExit as exc:
@@ -2827,10 +2827,50 @@ class _Terminated(BaseException):
     """
 
 
-def _json_contract_argv(argv: Sequence[str]) -> bool:
+#: Global options that take a separate value, for when no parser is at hand.
+_GLOBAL_VALUE_OPTIONS = frozenset({"--profile", "--config", "--log-level", "--log-format"})
+
+
+def _top_level_command(
+    argv: Sequence[str], parser: Optional[argparse.ArgumentParser] = None
+) -> Optional[str]:
+    """The command word of ``argv``, skipping the global options before it.
+
+    ``--profile work vpn status`` names ``vpn``, not ``work``: an option that
+    takes a value consumes the next word unless it is spelled ``--opt=value``.
+    Unique abbreviations (``--prof work``) count, as argparse accepts them.
+    """
+    if parser is not None:
+        takes_value = {
+            string
+            for string, action in parser._option_string_actions.items()  # noqa: SLF001
+            if action.nargs != 0
+        }
+        known = set(parser._option_string_actions)  # noqa: SLF001
+    else:
+        takes_value = set(_GLOBAL_VALUE_OPTIONS)
+        known = set(takes_value)
+    words = iter(argv)
+    for word in words:
+        if word == "--":
+            return next(words, None)
+        if not word.startswith("-") or word == "-":
+            return word
+        if "=" in word:
+            continue
+        if word.startswith("--") and word not in known:
+            matches = [string for string in known if string.startswith(word)]
+            word = matches[0] if len(matches) == 1 else word
+        if word in takes_value:
+            next(words, None)
+    return None
+
+
+def _json_contract_argv(
+    argv: Sequence[str], parser: Optional[argparse.ArgumentParser] = None
+) -> bool:
     """Whether ``argv`` asks a contract command for JSON (before parsing)."""
-    words = [word for word in argv if not word.startswith("-")]
-    return "--json" in argv and bool(words) and words[0] in _JSON_CONTRACT_COMMANDS
+    return "--json" in argv and _top_level_command(argv, parser) in _JSON_CONTRACT_COMMANDS
 
 
 def _json_contract_applies(parsed: argparse.Namespace) -> bool:

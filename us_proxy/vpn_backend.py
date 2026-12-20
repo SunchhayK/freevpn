@@ -422,6 +422,46 @@ def _process_comm(pid: int) -> str:
     return (completed.stdout or "").strip()
 
 
+#: How much later than ``openvpn.pid`` was written its process may have
+#: started and still be the one that wrote it.  OpenVPN starts first and
+#: writes the file after; ``ps`` reports whole seconds, so honest pids land
+#: within a second.  A pid reused after a reboot started at least a boot later.
+PID_START_SLACK = 5.0
+
+_ETIME_RE = re.compile(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)")
+
+
+def _process_started_at(pid: int) -> Optional[float]:
+    """Wall-clock time ``pid`` started, or ``None`` when it cannot be told.
+
+    macOS only.  XNU stamps ``p_start`` with the wall clock at fork and never
+    moves it, and ``ps`` reports ``etime`` as now minus that stamp, so
+    ``now - etime`` is the stamp itself: a clock step after the process
+    started shifts both terms alike.  (Linux ``ps`` derives ``etime`` from
+    the uptime, which a clock step does not move, so the result would shift
+    by the step there.)
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        completed = subprocess.run(
+            ["ps", "-o", "etime=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=3.0,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    now = time.time()
+    match = _ETIME_RE.fullmatch((getattr(completed, "stdout", "") or "").strip())
+    if completed.returncode != 0 or match is None:
+        return None
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return now - (((days * 24 + hours) * 60 + minutes) * 60 + seconds)
+
+
 # OpenVPN profile sanitisation is shared with the root helper and the Linux
 # gateway; see ``ovpn_sanitize`` for the single implementation.
 REQUIRED_INLINE_BLOCKS = ovpn_sanitize.REQUIRED_INLINE_BLOCKS
@@ -1231,29 +1271,40 @@ class VpnBackend:
             pid = int(text.split()[0])
         except (IndexError, ValueError):
             return None
-        if pid <= 0 or self._pid_file_predates_boot():
+        if pid <= 0 or self._pid_file_is_stale(pid):
             return None
         return pid
 
-    def _pid_file_predates_boot(self) -> bool:
-        """True when ``openvpn.pid`` was written before the current boot.
+    def _pid_file_is_stale(self, pid: int) -> bool:
+        """True when ``openvpn.pid`` names a process that did not write it.
 
-        No process survives a reboot, so such a pid names whatever the new
-        boot handed that number to.  Treating it as ours made ``vpn stop``
-        refuse ("does not look like OpenVPN") until the file was deleted by
-        hand, or, with an unreadable command name, trusted a stranger's pid.
-        Unknown boot time (not macOS, sysctl failed) skips the check.
+        A pid file that survived a reboot names whatever the new boot handed
+        that number to.  Treating it as ours made ``vpn stop`` refuse ("does
+        not look like OpenVPN") until the file was deleted by hand, or, with
+        an unreadable command name, trusted a stranger's pid.
+
+        A live process that started after the file was written is not its
+        writer.  That compares two stamps taken when OpenVPN started, so a
+        later clock step cannot change the verdict.  ``kern.boottime`` alone
+        could: XNU moves it with every ``settimeofday`` step, so a forward
+        step made a live tunnel's pid file look older than the boot and the
+        backend lost sight of its own tunnel.  The boot time is consulted
+        only when the start time cannot be read (a dead pid, no ``ps``), and
+        an unknown boot time too (not macOS, sysctl failed) skips the check.
         """
+        try:
+            mtime = self.pid_file.stat().st_mtime
+        except OSError:
+            return False
+        started = _process_started_at(pid) if _pid_alive(pid) else None
+        if started is not None:
+            return started > mtime + PID_START_SLACK
         if self._boot_time is None:
             try:
                 self._boot_time = float(_boot_id() or 0.0)
             except ValueError:
                 self._boot_time = 0.0
         if not self._boot_time:
-            return False
-        try:
-            mtime = self.pid_file.stat().st_mtime
-        except OSError:
             return False
         return mtime < self._boot_time
 

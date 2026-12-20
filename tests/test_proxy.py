@@ -1096,6 +1096,9 @@ class LeakProtectionHarness(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout="", stderr="")  # no counters
             if command == ["/usr/sbin/sysctl", "-n", "kern.boottime"]:
                 return SimpleNamespace(returncode=0, stdout=self.BOOTTIME, stderr="")
+            if command[:3] == ["ps", "-o", "etime="]:
+                # The fake OpenVPN started just now, after nothing older.
+                return SimpleNamespace(returncode=0, stdout="00:00\n", stderr="")
             raise AssertionError(f"unexpected subprocess call: {command}")
 
         patched = mock.patch.object(vpn_backend.subprocess, "run", side_effect=run)
