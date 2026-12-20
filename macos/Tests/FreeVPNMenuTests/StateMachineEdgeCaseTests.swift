@@ -670,6 +670,21 @@ final class StateMachineEdgeCaseTests: XCTestCase {
         XCTAssertFalse(h3.store.loadingServersFor.contains("JP"))
     }
 
+    /// A probe where one provider's feed failed lists only the others. The
+    /// country row used to take that shorter list as its providers, so the
+    /// provider filter then hid the country until the next full refresh.
+    func testAProbeMissingAProviderDoesNotHideTheCountryFromThatFilter() async {
+        let h = makeHarness()
+        h.cli.setRaw("countries", #"{"ok": true, "countries": [{"code": "JP", "name": "Japan", "region": "Asia-Pacific", "servers": 9, "providers": ["vpngate", "riseup"]}]}"#)
+        h.cli.setRaw("list", #"{"ok": true, "country": "JP", "servers": [{"id": "jp-1", "provider": "vpngate"}], "providers": [{"id": "vpngate", "name": "VPNGate", "servers": 7, "best_ping_ms": 80, "measured_ping_ms": 80}], "provider_errors": {"riseup": "timeout"}}"#)
+        await h.store.fetchCountries()
+        await h.store.toggleExpandedCountry("JP")
+        XCTAssertEqual(h.store.countries.first?.bestPingMs, 80, "the probe still refreshes the row")
+
+        h.store.selectedProviderId = "riseup"
+        XCTAssertEqual(h.store.filteredCountries.map(\.code), ["JP"])
+    }
+
     // MARK: Menu bar label and VoiceOver
 
     func testMenuBarVoiceOverTextNamesTheRightCountryInEveryPhase() async {

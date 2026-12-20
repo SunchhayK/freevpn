@@ -284,12 +284,17 @@ public struct CountryInfo: Codable, Identifiable, Sendable, Equatable, Hashable 
     /// A copy carrying freshly probed per-provider latency (fastest first).
     public func withProviderLatency(_ details: [CountryProviderInfo]) -> CountryInfo {
         guard let best = details.first else { return self }
+        // Probed providers first (fastest first), then any the probe did not
+        // return: a provider whose feed failed during the probe still serves
+        // this country, and dropping it hid the row from that provider filter.
+        let probed = details.map(\.id)
+        let missing = providers.filter { id in !probed.contains { $0.caseInsensitiveCompare(id) == .orderedSame } }
         return CountryInfo(
             code: code,
             name: name,
             region: region,
             servers: servers,
-            providers: details.map(\.id),
+            providers: probed + missing,
             bestPingMs: best.bestPingMs ?? bestPingMs,
             bestSpeedMbps: bestSpeedMbps,
             providerDetails: details,

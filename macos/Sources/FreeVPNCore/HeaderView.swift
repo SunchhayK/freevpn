@@ -81,16 +81,18 @@ public struct HeaderView: View {
 
         Divider()
 
+        // Not while a connect runs: it may be showing its own password prompt,
+        // as the Settings and Diagnostics buttons already allow for.
         if store.isOneClickEnabled {
             Button("Turn Off One-Click Connect") {
                 Task { await store.disableOneClick() }
             }
-            .disabled(store.isConfiguringHelper)
+            .disabled(store.isConfiguringHelper || store.phase.isTransitioning)
         } else {
             Button(store.needsHelperUpdate ? "Update One-Click Connect…" : "Turn On One-Click Connect…") {
                 Task { await store.enableOneClick() }
             }
-            .disabled(store.isConfiguringHelper)
+            .disabled(store.isConfiguringHelper || store.phase.isTransitioning)
         }
 
         Divider()

@@ -330,7 +330,9 @@ final class ModelsDecodingTests: XCTestCase {
         ])
         XCTAssertEqual(refreshed.bestProvider, "riseup")
         XCTAssertEqual(refreshed.bestPingMs, 18)
-        XCTAssertEqual(refreshed.providers, ["riseup"])
+        // Probed first; providers the probe did not return (a feed that failed
+        // mid-probe) stay listed so a provider filter still finds the country.
+        XCTAssertEqual(refreshed.providers, ["riseup", "coopvpn", "vpngate"])
     }
 
     /// One number written as 25.6 or "1194" (a state file from an older CLI,
