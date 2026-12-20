@@ -494,6 +494,33 @@ final class StateMachineEdgeCaseTests: XCTestCase {
         XCTAssertEqual(h.cli.startCalls.count, 1)
     }
 
+    /// Same setting, but the Mac goes offline during the first retry's wait.
+    /// Starting with no network cannot work, and the setting said not to wait
+    /// for the network: the loop ends quietly instead of burning its attempts
+    /// and posting "Could not reconnect".
+    func testGoingOfflineMidBackoffEndsTheLoopQuietlyWhenNetworkReturnReconnectIsOff() async {
+        let h = makeHarness { $0.reconnectWhenNetworkReturns = false }
+        await h.store.connect(countryCode: "US")
+        h.cli.setTunnel(running: false)
+        await h.store.pollStatus()
+        let waiting = await waitFor { h.sleeper.waitingCount == 1 }
+        XCTAssertTrue(waiting, "state: \(h.store.reconnectState)")
+
+        h.store.handleNetworkChange(online: false)
+        h.sleeper.releaseNext()
+        let ended = await waitFor { h.store.reconnectState == .idle }
+        XCTAssertTrue(ended, "state: \(h.store.reconnectState)")
+        try? await Task.sleep(for: .milliseconds(40))
+        while h.sleeper.waitingCount > 0 { h.sleeper.releaseNext(); try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(h.cli.startCalls.count, 1, "started with no network")
+        XCTAssertFalse(h.notifier.events.contains { if case .reconnectFailed = $0 { return true }; return false })
+
+        h.store.handleNetworkChange(online: true)
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(h.cli.startCalls.count, 1, "the network's return reconnected anyway")
+        XCTAssertEqual(h.store.reconnectState, .idle)
+    }
+
     /// Wi-Fi blinks off and on while the first retry waits: the retry still happens.
     func testNetworkFlappingDuringTheBackoffStillReconnects() async {
         let h = makeHarness()

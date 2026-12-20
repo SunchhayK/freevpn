@@ -1439,8 +1439,17 @@ extension VPNStore {
                 reconnectTarget = nil
                 return
             }
-            if !networkOnline && settings.reconnectWhenNetworkReturns {
-                reconnectState = .waitingForNetwork(country: country)
+            if !networkOnline {
+                if settings.reconnectWhenNetworkReturns {
+                    reconnectState = .waitingForNetwork(country: country)
+                } else {
+                    // A start cannot work offline, and the setting says not
+                    // to wait for the network: end quietly, as a drop first
+                    // seen offline does, instead of failing every attempt.
+                    reconnectState = .idle
+                    reconnectTarget = nil
+                    reconnectTask = nil
+                }
                 return
             }
 
