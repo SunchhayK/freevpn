@@ -457,6 +457,10 @@ final class StateMachineEdgeCaseTests: XCTestCase {
         }
         XCTAssertEqual(country, "JP")
         XCTAssertLessThanOrEqual(h.cli.startCalls.count, 1 + h.store.reconnectPolicy.maxAttempts)
+        // Notifications share one slot: the give-up must be the one left showing.
+        guard case .reconnectFailed? = h.notifier.events.last else {
+            return XCTFail("the drop notice replaced the give-up: \(h.notifier.events.suffix(2))")
+        }
     }
 
     /// A tunnel that ran a good while after reconnecting earns a fresh budget.

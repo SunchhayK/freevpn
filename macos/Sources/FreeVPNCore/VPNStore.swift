@@ -1239,6 +1239,9 @@ extension VPNStore {
             // The tunnel changed identity; a speed test measured the old one.
             speedTestResult = nil
         }
+        // Before the reconnect is scheduled: a reconnect that gives up at once
+        // posts its own notice, which must land after (and replace) this one.
+        notify(event)
         switch event {
         case .connected(let snap, _):
             finishActiveSession(at: now, reason: .switched)
@@ -1257,7 +1260,6 @@ extension VPNStore {
         case .reconnectFailed:
             break
         }
-        notify(event)
     }
 
     private func finishActiveSession(at date: Date, reason: ConnectionSession.EndReason) {
@@ -1302,9 +1304,10 @@ extension VPNStore {
             return
         }
         guard settings.autoReconnectEnabled else { return }
-        reconnectTarget = ReconnectTarget(snapshot: snapshot, providerId: providerId)
+        let target = ReconnectTarget(snapshot: snapshot, providerId: providerId)
+        reconnectTarget = target
         guard firstAttempt <= reconnectPolicy.maxAttempts else {
-            giveUpReconnecting(target: reconnectTarget!, attempts: reconnectPolicy.maxAttempts)
+            giveUpReconnecting(target: target, attempts: reconnectPolicy.maxAttempts)
             return
         }
         startReconnectLoop(firstAttempt: firstAttempt)
