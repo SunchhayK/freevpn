@@ -389,8 +389,11 @@ private final class CLIProcessRun: @unchecked Sendable {
 
     private func deadlinePassed() {
         guard continuation != nil else { return }
+        // The command already exited in time and only EOF is pending: it was
+        // not late. The drain timer set at exit settles it with its output.
+        guard exitStatus == nil else { return }
         timedOut = true
-        if exitStatus == nil, let process, process.isRunning {
+        if let process, process.isRunning {
             process.terminate()
             let pid = process.processIdentifier
             // A command that ignores SIGTERM (stuck in a privileged helper
