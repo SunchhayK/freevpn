@@ -17,6 +17,7 @@ import base64
 import io
 import json
 import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -215,6 +216,11 @@ class TestRedundantStopKeepsTheStopReason(BackendCase):
 
 
 class TestStaleMarkersAfterAReboot(BackendCase):
+    def _unknown_start_time(self):
+        patcher = mock.patch.object(vpn_backend, "_process_started_at", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_a_stop_request_stamped_in_the_future_does_not_cancel_starts(self):
         backend, _ = self._backend()
         backend.ensure_state_dir()
@@ -244,7 +250,10 @@ class TestStaleMarkersAfterAReboot(BackendCase):
         self.assertTrue(result["running"], result.get("error"))
 
     def test_a_pid_file_from_before_the_boot_is_not_ours(self):
+        # The fallback for a start time ``ps`` cannot tell; the start-time
+        # verdict itself is pinned in TestPidFileAcrossClockSteps.
         backend, _ = self._backend()
+        self._unknown_start_time()
         backend.ensure_state_dir()
         backend.pid_file.write_text("4242\n")
         old = time.time() - 7200
@@ -261,6 +270,7 @@ class TestStaleMarkersAfterAReboot(BackendCase):
 
     def test_a_pid_file_from_this_boot_is_read(self):
         backend, _ = self._backend()
+        self._unknown_start_time()
         backend.ensure_state_dir()
         backend.pid_file.write_text("4242\n")
         with mock.patch.object(vpn_backend, "_boot_id", return_value=str(int(time.time() - 3600))):
@@ -268,6 +278,173 @@ class TestStaleMarkersAfterAReboot(BackendCase):
         fresh, _ = self._backend()
         with mock.patch.object(vpn_backend, "_boot_id", return_value=""):
             self.assertEqual(fresh.read_pid(), 4242, "unknown boot time skips the check")
+
+
+class TestPidFileAcrossClockSteps(BackendCase):
+    """``openvpn.pid`` against the process start time, not ``kern.boottime``.
+
+    XNU moves ``kern.boottime`` with every wall-clock step, so a forward step
+    after OpenVPN wrote its pid file made a live tunnel look pre-boot.  The
+    fake host below answers ``ps -o etime=`` and ``sysctl kern.boottime`` the
+    way macOS does after such a step.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.started_at = None  # wall stamp of pid 4242's start (None: no process)
+        self.boottime = None  # what ``kern.boottime`` reports now (None: sysctl fails)
+        self.ps_missing = False
+        self.calls = []
+        real_run = subprocess.run
+
+        def fake_run(args, *a, **kw):
+            argv = list(args)
+            if argv[:1] == ["ps"] and "etime=" in argv:
+                self.calls.append("ps")
+                if self.ps_missing:
+                    raise FileNotFoundError(2, "No such file or directory", "ps")
+                if self.started_at is None:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="")
+                elapsed = int(time.time() - self.started_at)
+                days, rest = divmod(elapsed, 86400)
+                hours, rest = divmod(rest, 3600)
+                minutes, seconds = divmod(rest, 60)
+                text = f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+                return SimpleNamespace(
+                    returncode=0, stdout=f"  {days}-{text}\n" if days else f"  {text}\n", stderr=""
+                )
+            if argv[:1] == ["/usr/sbin/sysctl"]:
+                if self.boottime is None:
+                    return SimpleNamespace(returncode=1, stdout="", stderr="unknown oid")
+                stamp = int(self.boottime)
+                return SimpleNamespace(
+                    returncode=0, stdout=f"{{ sec = {stamp}, usec = 0 }} Mon Dec 21\n", stderr=""
+                )
+            return real_run(args, *a, **kw)
+
+        for patcher in (
+            mock.patch.object(vpn_backend.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(vpn_backend.sys, "platform", "darwin"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _pid_file(self, backend, written_at):
+        backend.ensure_state_dir()
+        backend.pid_file.write_text("4242\n")
+        os.utime(backend.pid_file, (written_at, written_at))
+
+    def _terms(self, runner):
+        return [
+            batch for batch in runner.calls
+            if "-TERM 4242" in " ".join(" ".join(command) for command in batch)
+        ]
+
+    def test_a_forward_clock_step_does_not_hide_a_live_tunnel(self):
+        # Booted with the RTC 2 min behind: OpenVPN started at uptime 40 s and
+        # wrote its pid file a second later; at uptime 60 s timed stepped the
+        # clock forward 2 min, and kern.boottime moved forward with it.
+        backend, runner = self._backend()
+        now, step, uptime = time.time(), 120.0, 100.0
+        pre_step = now - step - uptime  # wall clock at boot, before the step
+        self.started_at = pre_step + 40
+        self._pid_file(backend, pre_step + 41)
+        self.boottime = now - uptime
+        self.assertLess(backend.pid_file.stat().st_mtime, self.boottime, "looks pre-boot")
+        self.assertEqual(backend.read_pid(), 4242)
+        self.assertEqual(backend.running_pid(), 4242)
+        # ``vpn stop`` stops it instead of recording a drop it never signalled.
+        backend.write_state({"running": True, "pid": 4242, "server": "219.100.37.109"})
+        self.assertTrue(backend.stop(timeout=0.0))
+        self.assertTrue(self._terms(runner), "the live tunnel was signalled")
+        self.assertEqual(backend.read_state()["stop_reason"], "stopped")
+
+    def test_a_backward_step_keeps_a_live_tunnel_too(self):
+        backend, _ = self._backend()
+        now = time.time()
+        self.started_at = now + 300 - 1  # stamped before the clock went back 5 min
+        self._pid_file(backend, now + 300)
+        self.boottime = now - 3600
+        self.assertEqual(backend.read_pid(), 4242)
+
+    def test_a_pid_reused_after_a_reboot_is_not_ours(self):
+        backend, runner = self._backend()
+        now = time.time()
+        self._pid_file(backend, now - 7200)
+        self.started_at = now - 60  # whatever the new boot handed 4242 to
+        for boottime in (now - 3600, None):
+            with self.subTest(boottime=boottime):
+                self.boottime = boottime
+                fresh, _ = self._backend()
+                self.assertIsNone(fresh.read_pid(), "decided without kern.boottime")
+                self.assertIsNone(fresh.running_pid())
+        backend.write_state({"running": True, "pid": 4242, "server": "219.100.37.109"})
+        self.assertFalse(backend.stop(timeout=0.0))
+        self.assertEqual(backend.read_state()["stop_reason"], "lost")
+        self.assertFalse(self._terms(runner), "a stranger's pid is never signalled")
+
+    def test_without_ps_the_boot_time_still_catches_a_file_from_before_the_boot(self):
+        self.ps_missing = True
+        now = time.time()
+        self.boottime = now - 3600
+        before, _ = self._backend()
+        self._pid_file(before, now - 7200)
+        self.assertIsNone(before.read_pid())
+        after, _ = self._backend()
+        self._pid_file(after, now - 60)
+        self.assertEqual(after.read_pid(), 4242)
+        self.assertIn("ps", self.calls, "the start time was asked for first")
+
+    def test_a_dead_pid_is_not_asked_about(self):
+        backend, _ = self._backend()
+        self._pid_file(backend, time.time() - 60)
+        self.boottime = time.time() - 3600
+        self.alive["pid"] = False
+        self.assertEqual(backend.read_pid(), 4242)
+        self.assertNotIn("ps", self.calls)
+
+
+class TestProcessStartTime(unittest.TestCase):
+    def _run(self, stdout="", returncode=0, error=None):
+        def fake(*a, **kw):
+            if error is not None:
+                raise error
+            return SimpleNamespace(returncode=returncode, stdout=stdout, stderr="")
+
+        return mock.patch.object(vpn_backend.subprocess, "run", side_effect=fake)
+
+    def test_etime_forms(self):
+        cases = {
+            "  00:07\n": 7,
+            "12:34": 12 * 60 + 34,
+            "01:02:03": 3723,
+            "1-02:03:04": 93784,
+            "123-00:00:00": 123 * 86400,
+        }
+        with mock.patch.object(vpn_backend.sys, "platform", "darwin"), \
+                mock.patch.object(vpn_backend.time, "time", return_value=1_000_000.0):
+            for text, seconds in cases.items():
+                with self.subTest(text=text), self._run(text):
+                    self.assertEqual(vpn_backend._process_started_at(4242), 1_000_000.0 - seconds)
+
+    def test_unknown_start_time(self):
+        with mock.patch.object(vpn_backend.sys, "platform", "darwin"):
+            for kwargs in (
+                {"stdout": "", "returncode": 1},
+                {"stdout": "garbage"},
+                {"stdout": "Mon Dec 21"},
+                {"error": FileNotFoundError(2, "No such file", "ps")},
+                {"error": subprocess.TimeoutExpired("ps", 3.0)},
+            ):
+                with self.subTest(**{k: str(v) for k, v in kwargs.items()}), self._run(**kwargs):
+                    self.assertIsNone(vpn_backend._process_started_at(4242))
+
+    def test_not_macos(self):
+        # Linux ``ps`` derives etime from the uptime, which a clock step does
+        # not move: the stamp would shift by the step, so it is not used.
+        with mock.patch.object(vpn_backend.sys, "platform", "linux"), self._run("00:07") as run:
+            self.assertIsNone(vpn_backend._process_started_at(4242))
+        run.assert_not_called()
 
 
 class TestReconnectingTunnel(BackendCase):
