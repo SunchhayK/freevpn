@@ -571,7 +571,8 @@ class TestMobileWebFixes(unittest.TestCase):
         self.assertNotRegex(tail, r"^\s*primeTiles\(\);\s*loadVersion\(\);", "no tile fetch at load")
         self.assertIn('document.addEventListener("freevpn:loaded", () => {\n    primeTiles();\n    loadVersion();', tail)
         once = self._fn("loadAllOnce")
-        self.assertIn('if (!st.error) document.dispatchEvent(new CustomEvent("freevpn:loaded"));', once)
+        self.assertIn('if (!st.error && (!retry || firstAnswer)) document.dispatchEvent(new CustomEvent("freevpn:loaded"));',
+                      once)
         # A request sent before the token arrived is retried once with it.
         fetcher = self._fn("authedFetch")
         self.assertIn("const sent = state.token;", fetcher)
@@ -594,6 +595,20 @@ class TestMobileWebFixes(unittest.TestCase):
         self.assertIn('sheetHistory.adopt = "setupModal";', boot)
         self.assertLess(boot.index("sheetHistory.adopt"), boot.index("cleanLaunchUrl(launch)"))
 
+    def test_reload_with_a_sheet_open_does_not_eat_a_back_press(self):
+        # A reload kept another sheet's entry with no sheet behind it: the
+        # first Back popped onto the same page and did nothing.
+        boot = self.app[self.app.index("(async function boot() {"):]
+        restored = boot[boot.index("} else if (restored) {"):]
+        restored = restored[:restored.index("\n    }\n")]
+        self.assertIn("history.back();", restored)
+        self.assertNotIn("replaceState", restored)
+        pop = self.app[self.app.index('window.addEventListener("popstate", () => {'):]
+        pop = pop[:pop.index("\n  });\n")]
+        stale = pop[pop.index("if (sheetHistory.depth <= 0) {"):pop.index("sheetHistory.depth -= 1;")]
+        self.assertIn("if (history.state && history.state.freevpnSheet) {", stale)
+        self.assertIn("history.back();", stale)
+
     def test_sheets_trap_focus(self):
         layers = self._fn("syncSheetLayers")
         self.assertIn('app.toggleAttribute("inert", open.length > 0);', layers)
@@ -606,29 +621,85 @@ class TestMobileWebFixes(unittest.TestCase):
         top = self._fn("topSheet")
         self.assertLess(top.index('$("tokenModal").hidden'), top.index("sheetStack.length - 1"))
 
+    def test_banners_are_announced_while_a_sheet_makes_them_inert(self):
+        # Both banners live inside the inert .app: an error raised from a
+        # sheet (or the gateway going away under one) went unannounced.
+        html = (WEB_UI / "index.html").read_text(encoding="utf-8")
+        app_at = html.index('<div class="app">')
+        for el in ('id="errorBanner"', 'id="offlineBanner"'):
+            self.assertGreater(html.index(el), app_at, el)
+        self.assertLess(html.index('id="liveRegion"'), app_at)
+        err = self._fn("showError")
+        self.assertIn("if (changed && topSheet()) announce(clean);", err)
+        net = self._fn("renderNetBanner")
+        self.assertIn('const appeared = (offline || down) && $("offlineBanner").hidden;', net)
+        self.assertIn("if (appeared && topSheet()) announce(text);", net)
+
     def test_unreachable_gateway_is_shown(self):
         self.assertIn("const GATEWAY_DOWN_AFTER = 2;", self.app)
         banner = self._fn("renderNetBanner")
         self.assertIn('t(offline ? "net.offline" : "net.unreachable")', banner)
         self.assertIn('if (ok && state.errorSource === "network") showError("");', self._fn("noteGateway"))
         status = self.app[self.app.index("function renderStatus()"):]
-        self.assertIn('} else if (running && state.errorSource === "status") {\n      showError("");', status)
+        self.assertIn('} else if ((running && state.errorSource === "status") || settledAsAsked) {\n      showError("");',
+                      status)
         self.assertIn('showError(t("net.unreachable"), "network")', self._fn("runTransition"))
         poll = self._fn("pollStatus")
         self.assertIn("noteGateway(true);", poll)
         self.assertIn("if (!(err instanceof UnauthorizedError)) noteGateway(false);", poll)
+        # Route switches drop a poll or two mid-connect: no banner for those.
+        wait = self._fn("waitForTransition")
+        self.assertIn("if (failures > TRANSITION_DROPS_OK) noteGateway(false);", wait)
+        self.assertEqual(wait.count("noteGateway(false)"), 1)
+        self.assertIn("const TRANSITION_DROPS_OK = 3;", self.app)
         # sheets.js routes online/offline through app.js instead of its own text.
         self.assertIn("A.setBrowserOffline(offline)", self.sheets)
+
+    def test_slow_banner_goes_once_the_action_ends_as_asked(self):
+        # "Taking longer than expected" stayed over a connect that came up on
+        # a later poll: it was an "action" error, which nothing clears.
+        run = self._fn("runTransition")
+        self.assertIn("state.transitionExpect = expectRunning;", run)
+        self.assertIn('showError(t("err.slow"), "transition");', run)
+        self.assertNotIn('else if (!settled) showError(t("err.slow"));', run)
+        status = self.app[self.app.index("function renderStatus()"):]
+        self.assertIn('const settledAsAsked = state.errorSource === "transition" && !state.action &&\n'
+                      '      !st.connecting && !st.disconnecting && running === state.transitionExpect;', status)
 
     def test_first_load_keeps_what_arrived(self):
         once = self._fn("loadAllOnce")
         self.assertIn("const settle = (p) => p.then((value) => ({ value }), (error) => ({ error }));", once)
         self.assertNotRegex(once, r"Promise\.all\(\[\s*api\(")
-        self.assertIn("if (!countries.error) {\n      renderCountries();", once)
+        self.assertIn("if (countries.value) {\n        renderCountries();", once)
         poll = self._fn("pollStatus")
         self.assertIn("if (!state.action && (!state.loaded || !state.catalogLoaded)) {", poll)
-        self.assertIn("return loadAll();", poll)
-        self.assertIn("loadAllInflight = loadAllOnce()", self._fn("loadAll"))
+        self.assertIn("return loadAll({ retry: true });", poll)
+        self.assertIn("loadAllInflight = loadAllOnce(retry === true)", self._fn("loadAll"))
+
+    def test_incomplete_catalog_retry_is_cheap_and_backs_off(self):
+        # Each idle poll re-ran the whole first load while /api/providers kept
+        # failing: status, providers, countries, a country-list rebuild, a
+        # /api/probe POST and freevpn:loaded (devices, usage, version) again.
+        once = self._fn("loadAllOnce")
+        self.assertIn("const catalogDue = !retry || Date.now() >= state.catalogRetryAt;", once)
+        self.assertIn("(catalogDue && !(retry && loaded) ? settle(api(path)) : Promise.resolve({ skipped: true }));",
+                      once)
+        self.assertIn('part(state.providersLoaded, "/api/providers"),', once)
+        self.assertIn('part(state.countriesLoaded, "/api/countries"),', once)
+        self.assertIn("CATALOG_RETRY_MS[Math.min(state.catalogFailures, CATALOG_RETRY_MS.length) - 1];", once)
+        self.assertIn("state.catalogLoaded = state.providersLoaded && state.countriesLoaded;", once)
+        # Re-render and re-probe only for a part that just arrived.
+        self.assertIn("if (countries.value) {\n        renderCountries();", once)
+        self.assertIn("const CATALOG_RETRY_MS = [5000, 10000, 20000, 40000, 60000];", self.app)
+        # Refresh is wired straight to loadAll: a click event must not turn it into a retry.
+        self.assertIn('$("refreshBtn").onclick = loadAll;', self.app)
+
+    def test_a_render_error_never_stops_the_status_poll(self):
+        once = self._fn("loadAllOnce")
+        body = once[once.index("    try {\n"):]
+        self.assertIn("} catch (err) {", body)
+        self.assertTrue(body.rstrip().endswith("schedulePoll(POLL_IDLE_MS);"), body[-200:])
+        self.assertLess(body.index("} catch (err) {"), body.rindex("schedulePoll(POLL_IDLE_MS);"))
 
     def test_android_never_gets_ios_settings_advice(self):
         status = self.app[self.app.index("function renderStatus()"):]
