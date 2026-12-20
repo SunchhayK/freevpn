@@ -814,6 +814,10 @@ class LinuxVpnGateway:
                 if isinstance(raw.get("bad_servers"), list):
                     self._state["bad_servers"] = list(raw["bad_servers"])
                 requested = self._normalize_provider(raw.get("requested_provider"))
+                if requested is not None and requested != HOME_PROVIDER_ID and (
+                    requested not in vpn_providers.PROVIDERS
+                ):
+                    requested = None  # a provider this version no longer has: back to Auto
                 self._requested_provider = requested
                 self._state["requested_provider"] = requested or ""
                 self._state["auto_provider"] = requested is None
@@ -2947,6 +2951,19 @@ class LinuxVpnGateway:
             return None
         return cleaned
 
+    def _known_provider(self, provider: Optional[str]) -> Optional[str]:
+        """:meth:`_normalize_provider`, refusing ids no provider (or the Home
+        Server exit) answers to with ``ValueError`` before any state changes.
+
+        A PWA can keep a provider pinned in localStorage after an update
+        removed it; dialing it used to stop the running tunnel first.
+        """
+        prov = self._normalize_provider(provider)
+        if prov is None or prov == HOME_PROVIDER_ID or prov in vpn_providers.PROVIDERS:
+            return prov
+        known = ", ".join([*vpn_providers.PROVIDERS, HOME_PROVIDER_ID])
+        raise ValueError(f"Unknown VPN provider {prov[:40]!r}; choose from: auto, {known}")
+
     def _probe_enabled(self) -> bool:
         return self._prober is not None or self._runner is _default_runner
 
@@ -2990,7 +3007,7 @@ class LinuxVpnGateway:
         force: bool = False,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
-        prov = self._normalize_provider(provider)
+        prov = self._known_provider(provider)
         with_home = prov in (None, HOME_PROVIDER_ID) and self._home_available(target)
         if prov == HOME_PROVIDER_ID:
             # The home exit is never probed over OpenVPN UDP/TCP: it is local.
@@ -3035,7 +3052,7 @@ class LinuxVpnGateway:
         }
 
     def list_countries(self, *, provider: Optional[str] = None) -> Dict[str, Any]:
-        prov = self._normalize_provider(provider)
+        prov = self._known_provider(provider)
         if prov == HOME_PROVIDER_ID:
             countries: List[Dict[str, Any]] = []
             errors: Dict[str, str] = {}
@@ -3719,6 +3736,84 @@ class LinuxVpnGateway:
         _resume: bool = False,
         _automatic: bool = False,
     ) -> Dict[str, Any]:
+        """Connect to ``country``; see :meth:`_connect`.
+
+        Bad input (unknown country or provider) raises ``ValueError`` before
+        anything changes. Any other failure past that point still settles
+        the state before it propagates: ``connecting`` is cleared and the
+        error recorded, or the PWA would spin on "Connecting..." forever and
+        the watchdog, which waits for a connect in flight, would never step in.
+        """
+        gen = self._connect_gen
+        geo.normalize_country(country)
+        self._known_provider(provider)
+        try:
+            return self._connect(
+                gen=gen,
+                country=country,
+                provider=provider,
+                server_id=server_id,
+                killswitch=killswitch,
+                index=index,
+                timeout=timeout,
+                _from_rotate=_from_rotate,
+                _end_reason=_end_reason,
+                _resume=_resume,
+                _automatic=_automatic,
+            )
+        except Exception as exc:
+            self._settle_failed_connect(gen, exc)
+            raise
+
+    def _settle_failed_connect(self, gen: int, exc: BaseException) -> None:
+        """Leave a consistent state after ``connect`` raised mid-flight."""
+        with self._lock:
+            if self._connect_cancelled(gen) or not self._state.get("connecting"):
+                return  # disconnect() owns the state now, or the tunnel came up
+            running_vpn = self._is_openvpn_running()
+        if running_vpn:
+            self._stop_openvpn_process()
+            self._route_changed()
+        if isinstance(exc, (ValueError, LinuxGatewayError, vpn_providers.VpnProviderError)):
+            message = str(exc)
+        else:
+            message = "Connect failed unexpectedly; see the gateway log."
+            print(f"connect failed: {type(exc).__name__}", flush=True)
+        with self._lock:
+            if self._connect_cancelled(gen):
+                return
+            self._state.update(
+                {
+                    "running": False,
+                    "connecting": False,
+                    "status_detail": "",
+                    "pid": None,
+                    "tunnel_if": "",
+                    "egress": EGRESS_DOWN,
+                    "error": message,
+                }
+            )
+            try:
+                self._apply_firewall(vpn_running=False)
+            except Exception:
+                pass  # recorded in firewall_error and retried by the watchdog
+            self._save_state()
+
+    def _connect(
+        self,
+        *,
+        gen: int,
+        country: str = "US",
+        provider: Optional[str] = None,
+        server_id: Optional[str] = None,
+        killswitch: Optional[bool] = None,
+        index: int = 0,
+        timeout: float = CONNECT_TIMEOUT,
+        _from_rotate: bool = False,
+        _end_reason: Optional[str] = None,
+        _resume: bool = False,
+        _automatic: bool = False,
+    ) -> Dict[str, Any]:
         """Connect to ``country``; Auto mode (no ``provider``) picks the fastest provider.
 
         Before dialing, a few relays per provider are latency-probed in
@@ -3742,7 +3837,6 @@ class LinuxVpnGateway:
         OpenVPN it started and returns without touching the state that
         :meth:`disconnect` then settles.
         """
-        gen = self._connect_gen
         target = geo.normalize_country(country)
         prov = self._normalize_provider(provider)
         if not _automatic and not _resume and not self._wd_reconnecting:
@@ -4368,6 +4462,10 @@ class LinuxVpnGateway:
         The Home Server exit has a single direct route, so rotating it is a
         no-op that reports :data:`HOME_ROTATE_MESSAGE`.
         """
+        if country:
+            geo.normalize_country(country)
+        if provider is not None:
+            self._known_provider(provider)
         noop = self._home_rotate_noop(country, provider)
         if noop is not None:
             return noop
@@ -4458,7 +4556,7 @@ class LinuxVpnGateway:
         _automatic: bool = False,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country)
-        prov = self._normalize_provider(provider)
+        prov = self._known_provider(provider)
         if not _automatic and not _resume:
             self._clear_relay_block()
         detail = f"Fetching {geo.country_name(target)} servers..."
@@ -4513,6 +4611,8 @@ class LinuxVpnGateway:
         provider: Optional[str] = None,
     ) -> Dict[str, Any]:
         target = geo.normalize_country(country) if country else None
+        if provider is not None:
+            self._known_provider(provider)
         noop = self._home_rotate_noop(target, provider)
         if noop is not None:
             return noop

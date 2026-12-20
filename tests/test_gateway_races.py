@@ -89,3 +89,85 @@ class TestWatchdogYieldsToUser(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestConnectNeverStrandsState(unittest.TestCase):
+    """A connect that cannot proceed must not tear down the tunnel, and one
+    that fails mid-flight must not leave ``connecting`` set forever."""
+
+    def _connected(self, tmp):
+        gw, runner = make_gateway(tmp)
+        gw.bootstrap()
+        with mock.patch.object(vpn_providers, "fetch_all_servers",
+                               return_value=([make_server("riseup", "198.51.100.10")], {})), \
+                mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+            self.assertTrue(gw.connect(country="US", timeout=5.0)["running"])
+        return gw, runner
+
+    def test_unknown_provider_is_refused_before_the_tunnel_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+            with mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                for call in (
+                    lambda: gw.connect(country="US", provider="removed-provider"),
+                    lambda: gw.connect_async(country="US", provider="removed-provider"),
+                    lambda: gw.rotate(provider="removed-provider"),
+                    lambda: gw.rotate_async(provider="removed-provider"),
+                ):
+                    with self.assertRaisesRegex(ValueError, "Unknown VPN provider"):
+                        call()
+                st = gw.status()
+            self.assertTrue(st["running"])
+            self.assertFalse(st["connecting"])
+            self.assertTrue(runner.pid_file.exists())  # OpenVPN was never stopped
+            self.assertIsNone(gw._requested_provider)
+            self.assertFalse(gw._user_disconnected)
+
+    def test_listings_refuse_unknown_provider_with_value_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner = make_gateway(tmp)
+            for call in (
+                lambda: gw.list_countries(provider="nope"),
+                lambda: gw.list_servers(country="US", provider="nope"),
+                lambda: gw.probe_country("US", provider="nope"),
+            ):
+                with self.assertRaisesRegex(ValueError, "Unknown VPN provider"):
+                    call()
+
+    def test_unexpected_failure_mid_connect_settles_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=RuntimeError("boom /secret")), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                with self.assertRaises(RuntimeError):
+                    gw.connect(country="US")
+                st = gw.status()
+            self.assertFalse(st["connecting"])
+            self.assertFalse(st["running"])
+            self.assertIn("unexpectedly", st["error"])
+            self.assertNotIn("secret", st["error"])
+            # The watchdog is no longer locked out by a phantom connect in flight.
+            self.assertFalse(gw._watchdog_busy())
+
+    def test_failure_after_a_disconnect_leaves_the_disconnect_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, runner = self._connected(tmp)
+
+            def fetch_then_user_disconnects(**_kw):
+                gw._cancel_connects()  # what disconnect() does first
+                raise RuntimeError("boom")
+
+            with mock.patch.object(vpn_providers, "fetch_all_servers", side_effect=fetch_then_user_disconnects), \
+                    mock.patch.object(linux_gateway, "_pid_alive", return_value=True):
+                with self.assertRaises(RuntimeError):
+                    gw.connect(country="US")
+            self.assertIsNone(gw._state["error"])  # disconnect() settles it, not us
+
+    def test_stale_provider_in_state_file_falls_back_to_auto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gw, _runner = make_gateway(tmp)
+            gw.ovpn_dir.mkdir(parents=True, exist_ok=True)
+            gw.state_file.write_text('{"requested_provider": "removed-provider"}', encoding="utf-8")
+            gw2, _r = make_gateway(tmp)
+            self.assertIsNone(gw2._requested_provider)
+            self.assertTrue(gw2.status()["auto_provider"])
