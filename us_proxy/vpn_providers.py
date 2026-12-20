@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import geo
 from . import latency
@@ -89,6 +89,10 @@ CREDS_CACHE_TTL = 86400.0  # 24 hours
 #: before :func:`fetch_all_servers` returns without them.  The stragglers keep
 #: running in the background and refresh their disk caches for the next call.
 DEFAULT_STRAGGLER_GRACE = 2.5
+#: ``fetch_all_servers`` gives up on providers that have not answered after
+#: ``max(timeout * FACTOR, MIN)`` seconds, grace or not.
+FETCH_ALL_DEADLINE_FACTOR = 4.0
+FETCH_ALL_MIN_DEADLINE = 30.0
 #: Default concurrency for :func:`resolve_configs_parallel`.
 RESOLVE_MAX_WORKERS = 6
 
@@ -1706,8 +1710,11 @@ def fetch_all_servers(
     and refresh their disk caches, so the next call usually has them.  The
     default (``None``) applies :data:`DEFAULT_STRAGGLER_GRACE` when several
     providers are asked for one ``country`` with ``use_cache`` on, and waits
-    for every provider otherwise.  ``math.inf`` always waits for all of them.
-    A provider left behind appears in neither result.
+    for every provider otherwise.  ``math.inf`` always waits for all of them,
+    up to the hard deadline (``FETCH_ALL_DEADLINE_FACTOR`` times ``timeout``,
+    at least ``FETCH_ALL_MIN_DEADLINE``).  A straggler left behind once others
+    answered appears in neither result; providers still out at the hard
+    deadline with nothing returned are reported in ``provider_errors``.
     """
     wanted = (
         geo.normalize_country(country)
@@ -1762,20 +1769,32 @@ def fetch_all_servers(
 
         pending = len(provs)
         cutoff: Optional[float] = None
+        # However the grace resolves, a provider that never returns (a DNS
+        # lookup has no timeout of its own) must not hold up ``vpn list``,
+        # ``vpn countries`` or a connect past the app's time budget.
+        hard_limit = max(float(timeout) * FETCH_ALL_DEADLINE_FACTOR, FETCH_ALL_MIN_DEADLINE)
+        hard_deadline = time.monotonic() + hard_limit
+        answered: Set[str] = set()
         while pending:
-            wait: Optional[float] = None
-            if cutoff is not None:
-                wait = cutoff - time.monotonic()
-                if wait <= 0:
-                    break
+            limit_at = hard_deadline if cutoff is None else min(cutoff, hard_deadline)
+            wait = limit_at - time.monotonic()
+            if wait <= 0:
+                break
             try:
                 pid, rows, err = done.get(timeout=wait)
             except queue.Empty:
                 break
             pending -= 1
+            answered.add(pid)
             _record(pid, rows, err)
             if cutoff is None and grace is not None and rows:
                 cutoff = time.monotonic() + grace
+        if pending and cutoff is None:
+            # Nobody returned relays and the hard deadline passed: the ones
+            # still out count as failed, so "every provider failed" holds.
+            for prov in provs:
+                if prov.id not in answered and prov.id not in errors:
+                    errors[prov.id] = f"provider fetch timed out after {hard_limit:g}s"
 
     ordered_buckets = [buckets.get(prov.id, []) for prov in provs]
     if len(provs) == 1:

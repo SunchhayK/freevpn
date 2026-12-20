@@ -1744,6 +1744,24 @@ class TestStragglerGrace(unittest.TestCase):
         self.assertEqual([s.provider for s in servers], ["vpngate"])
         self.assertEqual(errors, {"riseup": "down"})
 
+    def test_providers_that_never_answer_hit_the_hard_deadline(self):
+        """Offline with a hung DNS lookup: every provider is out, none answers."""
+        registry = {
+            pid: _fake_provider(pid, [_nl_server(pid, "10.0.0.9")], gate=self.gate)
+            for pid in ("riseup", "coopvpn", "vpngate")
+        }
+        for kwargs in ({}, {"country": "NL"}, {"country": "NL", "straggler_grace": math.inf}):
+            with self.subTest(**kwargs):
+                with mock.patch.dict(vpn_providers.PROVIDERS, registry, clear=True), \
+                        mock.patch.object(vpn_providers, "FETCH_ALL_MIN_DEADLINE", 0.2):
+                    started = time.monotonic()
+                    servers, errors = vpn_providers.fetch_all_servers(timeout=0.01, **kwargs)
+                    elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 2.0)
+                self.assertEqual(servers, [])
+                self.assertEqual(sorted(errors), ["coopvpn", "riseup", "vpngate"])
+                self.assertIn("timed out", errors["riseup"])
+
     def test_grace_policy(self):
         policy = vpn_providers._straggler_grace
         default = vpn_providers.DEFAULT_STRAGGLER_GRACE
