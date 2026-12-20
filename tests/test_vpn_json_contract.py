@@ -396,6 +396,45 @@ class TestReadOnlyCommands(ContractCase):
         self.assertEqual(payload["error_code"], "invalid_arguments")
         self.assertIn("usage", err)
 
+    def test_global_options_before_the_command_still_answer_in_json(self):
+        # A global option's value ("no-such-profile", "warning") is not the
+        # command: the answer must not depend on where the options are typed.
+        cases = (
+            (["--profile", "no-such-profile", "vpn", "status", "--no-egress", "--json"],
+             "config_error"),
+            (["vpn", "status", "--no-egress", "--json", "--profile", "no-such-profile"],
+             "config_error"),
+            (["--profile=no-such-profile", "vpn", "status", "--no-egress", "--json"],
+             "config_error"),
+            (["--log-level", "warning", "--profile", "no-such-profile", "-v", "vpn",
+              "status", "--no-egress", "--json"], "config_error"),
+            (["--profile", "work", "vpn", "start", "--index", "not-a-number", "--json"],
+             "invalid_arguments"),
+            (["vpn", "start", "--index", "not-a-number", "--json", "--profile", "work"],
+             "invalid_arguments"),
+            (["--config", "/nonexistent/x.toml", "doctor", "--bogus", "--json"],
+             "invalid_arguments"),
+        )
+        for argv, error_code in cases:
+            with self.subTest(argv=argv):
+                code, out, _err = run_cli(argv)
+                payload = self.assertVpnContract(argv, code, out)
+                self.assertEqual(payload["error_code"], error_code)
+                self.assertEqual(code, 2)
+
+    def test_the_contract_is_decided_by_the_command_not_by_a_value(self):
+        detect = cli._json_contract_argv
+        parser = cli.build_parser()
+        self.assertTrue(detect(["--profile", "work", "vpn", "status", "--json"], parser))
+        self.assertTrue(detect(["--log-format", "json", "leaktest", "--json"], parser))
+        # A value that happens to read "vpn" belongs to its option; the
+        # command after it is not a contract command.
+        self.assertFalse(detect(["--profile", "vpn", "status", "--json"], parser))
+        self.assertFalse(detect(["vpn", "status"], parser), "no --json, no contract")
+        self.assertFalse(detect(["start", "--json"], parser))
+        # Without a parser the documented global options are still known.
+        self.assertTrue(detect(["--config", "c.toml", "vpn", "list", "--json"]))
+
     def test_text_mode_and_vpn_watch_are_untouched(self):
         with mock.patch.object(cli.privileged_helper, "helper_status", return_value={
             "ok": True, "installed": False, "up_to_date": False, "version": "",
