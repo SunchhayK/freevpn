@@ -92,6 +92,50 @@ final class ErrorPresentationTests: XCTestCase {
         }
     }
 
+    /// The red banner in the bug report read "The data couldn't be read
+    /// because it isn't in the correct format." Foundation's stock sentences
+    /// never reach the popover; the detail stays for Diagnostics.
+    func testSystemErrorTextNeverReachesThePopover() throws {
+        let decodeError: Error
+        do {
+            _ = try JSONDecoder().decode(VPNStatusResponse.self, from: Data())
+            return XCTFail("empty data decoded")
+        } catch {
+            decodeError = error
+        }
+        let leaked = [
+            UserFacingError.describe(CLIError.invalidJSON(decodeError.localizedDescription)),
+            UserFacingError.describe(decodeError),
+            UserFacingError.describe(NSError(domain: NSPOSIXErrorDomain, code: 9)),
+            UserFacingError.describe(NSError(domain: NSCocoaErrorDomain, code: 4)),
+            UserFacingError.describe(message: "The operation couldn\u{2019}t be completed. (NSPOSIXErrorDomain error 24.)"),
+            UserFacingError.describe(CLIError.backendError("The data couldn't be read because it isn't in the correct format.")),
+        ]
+        for text in leaked {
+            XCTAssertFalse(UserFacingError.isSystemBoilerplate(text), text)
+            XCTAssertFalse(text.contains("Domain"), text)
+        }
+        XCTAssertEqual(
+            UserFacingError.describe(CLIError.emptyOutput(command: "vpn start")),
+            "The us-proxy tool returned nothing. It may have been interrupted; try again."
+        )
+        XCTAssertTrue(UserFacingError.describe(CLIError.launchFailed("pipe failed: Too many open files (errno 24)"))
+            .hasPrefix("FreeVPN could not start its us-proxy tool."))
+        // Diagnostics still gets the real cause.
+        XCTAssertTrue(UserFacingError.technicalDetail(CLIError.launchFailed("pipe failed: Too many open files (errno 24)"))
+            .contains("errno 24"))
+    }
+
+    func testEmptyStdoutFromACleanExitIsEmptyOutputNotInvalidJSON() async {
+        let exec = ProcessCLIExecutor(cliPath: "/usr/bin/true", timeoutPolicy: { _ in 5 })
+        do {
+            _ = try await exec.runJSON(["vpn", "start"], as: VPNStatusResponse.self)
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertEqual(error as? CLIError, .emptyOutput(command: "vpn start"))
+        }
+    }
+
     func testTimeoutBudgetsPerCommand() {
         XCTAssertEqual(CLITimeouts.seconds(for: ["vpn", "start", "--country", "US", "--json"]), 300)
         XCTAssertEqual(CLITimeouts.seconds(for: ["vpn", "status", "--no-egress", "--json"]), 30)

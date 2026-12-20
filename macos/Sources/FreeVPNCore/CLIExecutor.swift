@@ -32,6 +32,11 @@ public enum CLIError: Error, LocalizedError, Equatable {
     case backendError(String)
     /// The command ran past its budget and was terminated.
     case timedOut(command: String, seconds: Int)
+    /// The system would not start the command (no free file descriptors,
+    /// not executable, out of processes). The detail is for Diagnostics.
+    case launchFailed(String)
+    /// The command exited cleanly but printed nothing at all.
+    case emptyOutput(command: String)
 
     public var errorDescription: String? {
         switch self {
@@ -52,6 +57,10 @@ public enum CLIError: Error, LocalizedError, Equatable {
             return message
         case .timedOut(let command, let seconds):
             return "\(command) took longer than \(seconds) s and was stopped."
+        case .launchFailed(let detail):
+            return "Could not start us-proxy: \(detail)"
+        case .emptyOutput(let command):
+            return "us-proxy \(command) exited without printing anything."
         }
     }
 }
@@ -192,15 +201,25 @@ public final class ProcessCLIExecutor: CLIExecuting, Sendable {
     public let cliPath: String?
     private let timeoutPolicy: @Sendable ([String]) -> TimeInterval
     private let pathResolver: @Sendable () -> String?
+    /// How long a command that ignored SIGTERM gets before SIGKILL, and how
+    /// long after that the call gives up on it outright.
+    private let killGrace: TimeInterval
+    /// How long to keep reading after the command exited. A process it
+    /// started that kept stdout open must not hold the call hostage.
+    private let drainGrace: TimeInterval
 
     public init(
         cliPath: String? = CLIPathLocator.resolveCLIPath(),
         timeoutPolicy: @escaping @Sendable ([String]) -> TimeInterval = { CLITimeouts.seconds(for: $0) },
-        pathResolver: @escaping @Sendable () -> String? = { CLIPathLocator.resolveCLIPath() }
+        pathResolver: @escaping @Sendable () -> String? = { CLIPathLocator.resolveCLIPath() },
+        killGrace: TimeInterval = 5,
+        drainGrace: TimeInterval = 2
     ) {
         self.cliPath = cliPath
         self.timeoutPolicy = timeoutPolicy
         self.pathResolver = pathResolver
+        self.killGrace = killGrace
+        self.drainGrace = drainGrace
     }
 
     /// The path given at launch, or a fresh lookup when that one is missing, so
@@ -213,6 +232,9 @@ public final class ProcessCLIExecutor: CLIExecuting, Sendable {
         return pathResolver()
     }
 
+    /// Always resolves: with the output, or with an error, within the
+    /// command's budget plus `killGrace` twice over, whatever the child does
+    /// and even when the system refuses to start it.
     public func execute(arguments: [String]) async throws -> CLIOutput {
         guard let resolvedPath = usablePath else {
             // Name the path that was tried, for Diagnostics.
@@ -220,98 +242,221 @@ public final class ProcessCLIExecutor: CLIExecuting, Sendable {
                 cliPath ?? CLIPathLocator.bundledPath(bundleURL: Bundle.main.bundleURL)
             )
         }
-        let timeout = timeoutPolicy(arguments)
-        let commandLabel = arguments.prefix(2).joined(separator: " ")
+        let run = CLIProcessRun(
+            path: resolvedPath,
+            arguments: arguments,
+            timeout: timeoutPolicy(arguments),
+            killGrace: killGrace,
+            drainGrace: drainGrace,
+            commandLabel: arguments.prefix(2).joined(separator: " ")
+        )
+        return try await withCheckedThrowingContinuation { continuation in
+            run.start(continuation)
+        }
+    }
+}
 
-        return try await Task.detached(priority: .userInitiated) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: resolvedPath)
-            process.arguments = arguments
+/// One child process and everything it holds: two pipes, two read sources,
+/// the timers. All state changes happen on `queue`, the continuation resumes
+/// exactly once, and `finish` releases every descriptor and breaks every
+/// reference cycle no matter which path got there first.
+private final class CLIProcessRun: @unchecked Sendable {
+    private let path: String
+    private let arguments: [String]
+    private let timeout: TimeInterval
+    private let killGrace: TimeInterval
+    private let drainGrace: TimeInterval
+    private let commandLabel: String
+    private let queue = DispatchQueue(label: "com.usproxy.freevpn.cli-run")
 
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+    private var continuation: CheckedContinuation<CLIOutput, Error>?
+    private var process: Process?
+    private var stdoutSource: DispatchSourceRead?
+    private var stderrSource: DispatchSourceRead?
+    private var stdout = Data()
+    private var stderr = Data()
+    private var stdoutOpen = false
+    private var stderrOpen = false
+    private var exitStatus: Int32?
+    private var timedOut = false
+    private var timers: [DispatchSourceTimer] = []
 
-            return try await withCheckedThrowingContinuation { continuation in
-                let group = DispatchGroup()
-                final class Box: @unchecked Sendable {
-                    let lock = NSLock()
-                    var stdout = Data()
-                    var stderr = Data()
-                    var timedOut = false
-                    var timeoutItem: DispatchWorkItem?
+    init(path: String, arguments: [String], timeout: TimeInterval, killGrace: TimeInterval,
+         drainGrace: TimeInterval, commandLabel: String) {
+        self.path = path
+        self.arguments = arguments
+        self.timeout = timeout
+        self.killGrace = killGrace
+        self.drainGrace = drainGrace
+        self.commandLabel = commandLabel
+    }
+
+    func start(_ continuation: CheckedContinuation<CLIOutput, Error>) {
+        queue.async { self.launch(continuation) }
+    }
+
+    private func launch(_ continuation: CheckedContinuation<CLIOutput, Error>) {
+        self.continuation = continuation
+
+        // Our own pipes, so a failure is an error and not an object with dead
+        // descriptors that later reads as empty output from a clean exit.
+        var outFDs: [Int32] = [-1, -1]
+        var errFDs: [Int32] = [-1, -1]
+        guard pipe(&outFDs) == 0 else {
+            return finish(.failure(CLIError.launchFailed(Self.posixMessage(errno, "pipe"))))
+        }
+        guard pipe(&errFDs) == 0 else {
+            let code = errno
+            outFDs.forEach { close($0) }
+            return finish(.failure(CLIError.launchFailed(Self.posixMessage(code, "pipe"))))
+        }
+        // No other child (a concurrent call's) may inherit these: a write end
+        // held elsewhere would keep this call's reader waiting for EOF.
+        for fd in outFDs + errFDs { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = arguments
+        process.standardOutput = FileHandle(fileDescriptor: outFDs[1], closeOnDealloc: false)
+        process.standardError = FileHandle(fileDescriptor: errFDs[1], closeOnDealloc: false)
+        // Strong captures throughout: the sources, timers and this handler
+        // keep the run alive while it is in flight, and `finish` cancels or
+        // clears every one of them, so nothing outlives the call.
+        process.terminationHandler = { proc in
+            let status = proc.terminationStatus
+            self.queue.async { self.processExited(status) }
+        }
+        self.process = process
+
+        do {
+            try process.run()
+        } catch {
+            (outFDs + errFDs).forEach { close($0) }
+            return finish(.failure(CLIError.launchFailed(Self.launchMessage(error))))
+        }
+        // The child has its copies; ours would keep EOF from ever arriving.
+        close(outFDs[1])
+        close(errFDs[1])
+
+        stdoutOpen = true
+        stderrOpen = true
+        stdoutSource = makeReader(fd: outFDs[0], isStdout: true)
+        stderrSource = makeReader(fd: errFDs[0], isStdout: false)
+
+        if timeout > 0 {
+            schedule(after: timeout) { $0.deadlinePassed() }
+        }
+    }
+
+    private func makeReader(fd: Int32, isStdout: Bool) -> DispatchSourceRead {
+        _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        source.setEventHandler {
+            var buffer = [UInt8](repeating: 0, count: 65_536)
+            while true {
+                let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+                if count > 0 {
+                    if isStdout { self.stdout.append(contentsOf: buffer[0..<count]) }
+                    else { self.stderr.append(contentsOf: buffer[0..<count]) }
+                    continue
                 }
-                let box = Box()
-
-                let timeoutItem = DispatchWorkItem {
-                    box.lock.lock()
-                    box.timedOut = true
-                    box.lock.unlock()
-                    guard process.isRunning else { return }
-                    process.terminate()
-                    // A command that ignores SIGTERM (stuck in a privileged
-                    // helper call) still has to let go of the app.
-                    DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
-                        if process.isRunning {
-                            kill(process.processIdentifier, SIGKILL)
-                        }
-                    }
-                }
-
-                box.timeoutItem = timeoutItem
-
-                process.terminationHandler = { proc in
-                    group.wait()
-                    box.lock.lock()
-                    box.timeoutItem?.cancel()
-                    let timedOut = box.timedOut
-                    let stdout = box.stdout
-                    let stderr = box.stderr
-                    box.lock.unlock()
-                    if timedOut {
-                        continuation.resume(
-                            throwing: CLIError.timedOut(command: commandLabel, seconds: Int(timeout))
-                        )
-                    } else {
-                        continuation.resume(
-                            returning: CLIOutput(exitCode: proc.terminationStatus, stdout: stdout, stderr: stderr)
-                        )
-                    }
-                }
-
-                // Enter before launching: a command that exits at once must
-                // not find the group empty and report before its output is read.
-                group.enter()
-                group.enter()
-                do {
-                    try process.run()
-                } catch {
-                    group.leave()
-                    group.leave()
-                    continuation.resume(throwing: error)
-                    return
-                }
-
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                    box.lock.lock()
-                    box.stdout = data
-                    box.lock.unlock()
-                    group.leave()
-                }
-                DispatchQueue.global(qos: .userInitiated).async {
-                    let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                    box.lock.lock()
-                    box.stderr = data
-                    box.lock.unlock()
-                    group.leave()
-                }
-                if timeout > 0 {
-                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
-                }
+                if count < 0 && (errno == EAGAIN || errno == EINTR) { return }
+                // EOF, or an error that will not go away.
+                source.cancel()
+                return
             }
-        }.value
+        }
+        // The descriptor is closed here and only here, once the source is done with it.
+        source.setCancelHandler {
+            close(fd)
+            if isStdout { self.stdoutOpen = false } else { self.stderrOpen = false }
+            self.settleIfDone()
+        }
+        source.resume()
+        return source
+    }
+
+    private func processExited(_ status: Int32) {
+        guard continuation != nil else { return }
+        exitStatus = status
+        if stdoutOpen || stderrOpen {
+            // Usually EOF is a moment away. If something the command started
+            // kept stdout open, take what arrived and stop waiting.
+            schedule(after: drainGrace) { $0.stopReading() }
+        }
+        settleIfDone()
+    }
+
+    private func deadlinePassed() {
+        guard continuation != nil else { return }
+        timedOut = true
+        if exitStatus == nil, let process, process.isRunning {
+            process.terminate()
+            let pid = process.processIdentifier
+            // A command that ignores SIGTERM (stuck in a privileged helper
+            // call) still has to let go of the app.
+            schedule(after: killGrace) { run in
+                if run.exitStatus == nil { kill(pid, SIGKILL) }
+            }
+        }
+        // Even if no termination is ever reported, the call ends here.
+        schedule(after: killGrace * 2) { run in
+            run.finish(.failure(CLIError.timedOut(command: run.commandLabel, seconds: Int(run.timeout))))
+        }
+        settleIfDone()
+    }
+
+    private func stopReading() {
+        stdoutSource?.cancel()
+        stderrSource?.cancel()
+    }
+
+    private func settleIfDone() {
+        guard continuation != nil, let status = exitStatus, !stdoutOpen, !stderrOpen else { return }
+        if timedOut {
+            finish(.failure(CLIError.timedOut(command: commandLabel, seconds: Int(timeout))))
+        } else {
+            finish(.success(CLIOutput(exitCode: status, stdout: stdout, stderr: stderr)))
+        }
+    }
+
+    private func finish(_ result: Result<CLIOutput, Error>) {
+        guard let continuation else { return }
+        self.continuation = nil
+        timers.forEach { $0.cancel() }
+        timers.removeAll()
+        stopReading()
+        stdoutSource = nil
+        stderrSource = nil
+        process?.terminationHandler = nil
+        process = nil
+        continuation.resume(with: result)
+    }
+
+    /// Wall-clock timers: a budget means real time, sleep included, so a call
+    /// started before the Mac slept does not run on for its whole budget again.
+    private func schedule(after seconds: TimeInterval, _ action: @escaping (CLIProcessRun) -> Void) {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(wallDeadline: .now() + seconds)
+        timer.setEventHandler { action(self) }
+        timers.append(timer)
+        timer.resume()
+    }
+
+    private static func posixMessage(_ code: Int32, _ call: String) -> String {
+        "\(call) failed: \(String(cString: strerror(code))) (errno \(code))"
+    }
+
+    private static func launchMessage(_ error: Error) -> String {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain {
+            return posixMessage(Int32(nsError.code), "posix_spawn")
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain {
+            return posixMessage(Int32(underlying.code), "posix_spawn")
+        }
+        return "\(nsError.domain) \(nsError.code)"
     }
 }
 
@@ -319,12 +464,16 @@ public extension CLIExecuting {
     func runJSON<T: Decodable>(_ arguments: [String], as type: T.Type) async throws -> T {
         let output = try await execute(arguments: arguments)
         let decoder = JSONDecoder()
+        let command = arguments.prefix(2).joined(separator: " ")
 
-        if !output.stdout.isEmpty {
-            if let decoded = try? decoder.decode(T.self, from: output.stdout) {
-                return decoded
+        var firstFailure: Error?
+        for candidate in CLIJSON.candidates(in: output.stdout) {
+            do {
+                return try decoder.decode(T.self, from: candidate)
+            } catch {
+                if firstFailure == nil { firstFailure = error }
             }
-            if let errEnvelope = try? decoder.decode(ErrorEnvelope.self, from: output.stdout),
+            if let errEnvelope = try? decoder.decode(ErrorEnvelope.self, from: candidate),
                let msg = errEnvelope.error, !msg.isEmpty {
                 throw CLIError.backendError(msg)
             }
@@ -334,16 +483,100 @@ public extension CLIExecuting {
             let detail = output.stderrString.isEmpty ? output.stdoutString : output.stderrString
             throw CLIError.nonZeroExit(code: output.exitCode, message: detail)
         }
-
-        do {
-            return try decoder.decode(T.self, from: output.stdout)
-        } catch {
-            throw CLIError.invalidJSON(error.localizedDescription)
+        if output.stdoutString.isEmpty {
+            throw CLIError.emptyOutput(command: command)
         }
+        throw CLIError.invalidJSON(CLIJSON.detail(for: firstFailure, stdout: output.stdout))
+    }
+}
+
+/// Finds the JSON object in a CLI's stdout. `--json` output is one object,
+/// but a library may print a warning line before it, or a stray line after.
+enum CLIJSON {
+    static func candidates(in stdout: Data) -> [Data] {
+        let bytes = [UInt8](stdout)
+        guard !bytes.isEmpty else { return [] }
+        var result = [stdout]
+        let newline = UInt8(ascii: "\n")
+        let open = UInt8(ascii: "{")
+        let close = UInt8(ascii: "}")
+        // The end of the last line whose last non-space byte is "}".
+        var end = bytes.count
+        while end > 0, bytes[end - 1] == newline || bytes[end - 1] == UInt8(ascii: " ")
+            || bytes[end - 1] == UInt8(ascii: "\r") || bytes[end - 1] == UInt8(ascii: "\t") {
+            end -= 1
+        }
+        if end > 0, bytes[end - 1] != close, let lastClose = bytes[..<end].lastIndex(of: close) {
+            end = lastClose + 1
+        }
+        for index in bytes.indices where bytes[index] == open && (index == 0 || bytes[index - 1] == newline) {
+            guard index < end else { break }
+            let slice = Data(bytes[index..<end])
+            if slice != stdout { result.append(slice) }
+        }
+        return result
+    }
+
+    /// The technical detail Diagnostics shows: what the decoder said and how
+    /// the output began. Never shown in the popover.
+    static func detail(for error: Error?, stdout: Data) -> String {
+        var reason = "unreadable output"
+        if let error = error as? DecodingError {
+            switch error {
+            case .dataCorrupted(let context): reason = context.debugDescription
+            case .keyNotFound(let key, _): reason = "missing key '\(key.stringValue)'"
+            case .typeMismatch(_, let context): reason = "type mismatch: \(context.debugDescription)"
+            case .valueNotFound(_, let context): reason = "missing value: \(context.debugDescription)"
+            @unknown default: reason = "\(error)"
+            }
+        }
+        let preview = String(decoding: stdout.prefix(120), as: UTF8.self)
+            .replacingOccurrences(of: "\n", with: " ")
+        return "\(reason); output began: \(preview)"
     }
 }
 
 private struct ErrorEnvelope: Decodable {
     let ok: Bool?
     let error: String?
+}
+
+/// A deadline around any CLI call, independent of the executor. The real
+/// executor already resolves within its budget; this keeps the store from
+/// ever depending on that, whatever `CLIExecuting` it was given.
+enum CLIDeadline {
+    private final class Gate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var open = true
+        func claim() -> Bool {
+            lock.withLock {
+                defer { open = false }
+                return open
+            }
+        }
+    }
+
+    /// The operation's result, or `CLIError.timedOut` once `seconds` of wall
+    /// time have passed. A late result is dropped; the operation is told to
+    /// cancel but may keep running.
+    static func run<T: Sendable>(
+        seconds: TimeInterval,
+        command: String,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        guard seconds > 0 else { return try await operation() }
+        let gate = Gate()
+        return try await withCheckedThrowingContinuation { continuation in
+            let task = Task.detached {
+                let result: Result<T, Error>
+                do { result = .success(try await operation()) } catch { result = .failure(error) }
+                if gate.claim() { continuation.resume(with: result) }
+            }
+            DispatchQueue.global().asyncAfter(wallDeadline: .now() + seconds) {
+                guard gate.claim() else { return }
+                task.cancel()
+                continuation.resume(throwing: CLIError.timedOut(command: command, seconds: Int(seconds.rounded())))
+            }
+        }
+    }
 }
